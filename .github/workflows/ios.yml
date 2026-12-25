@@ -12,7 +12,7 @@ permissions:
 
 env:
   # Keep simulator verification and the signing build on the same package commit.
-  MUDMOUTH_REV: 976e8c131edd371c14804cba1adad5ed9b40c610
+  MUDMOUTH_REV: 77e44337d3e982249acdadd1c944a686c765a1e6
 
 concurrency:
   # Every develop push must reach the deployment queue. PR runs still supersede

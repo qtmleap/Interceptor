@@ -117,7 +117,8 @@ final class HistoryLockContentionTests: XCTestCase {
         XCTAssertEqual(try count(Record.self, in: fixture), recorded)
     }
 
-    func testAStatusBackfillWaitsForAStuckLockOnlyOnceAndStillLists() throws {
+    /// Records of older versions are read one hold each, so a stuck holder must end the load at the first one.
+    func testAListOfOlderRecordsGivesUpOnAStuckLockOnceAndWritesNothing() throws {
         let fixture = try TuberoseFixture(testCase: self)
         let group = try fixture.insertGroup { records in
             for record in records {
@@ -129,10 +130,13 @@ final class HistoryLockContentionTests: XCTestCase {
         try holdLock(at: fixture.lockURL)
         let started = ContinuousClock.now
 
-        let summaries = try RecordSummary.load(host: group.host, in: fixture.container, lockURL: fixture.lockURL, lockTimeout: 1)
+        XCTAssertThrowsError(try RecordSummary.load(
+            host: group.host, in: fixture.container, lockURL: fixture.lockURL, lockTimeout: 1,
+        )) {
+            XCTAssertEqual($0 as? SharedStoreLockError, .lockTimeout)
+        }
 
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(2), "One wait, not one per record")
-        XCTAssertEqual(summaries.count, group.records.count)
         let stored = try ModelContext(fixture.container).fetch(FetchDescriptor<Record>())
         XCTAssertTrue(stored.allSatisfy { $0.cachedStatusCode == nil }, "Nothing is written without the lock")
     }

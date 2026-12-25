@@ -11,39 +11,65 @@ import SwiftUI
 @_spi(Advanced) import SwiftUIIntrospect
 
 struct ServiceTokenLink: View {
-    @EnvironmentObject private var client: Tuberose
-
     var body: some View {
         NavigationLink(destination: {
-            Form(content: {
-                Section(content: {
-                    ForEach(client.tokens, content: { token in
-                        NavigationLink(destination: {
-                            ServiceTokenView(token: token)
-                        }, label: {
-                            Text(token.host)
-                                .lineLimit(1)
-                        })
-                    })
-                }, header: {
-                    if !client.tokens.isEmpty {
-                        Text("HEADER_SERVICE_TOKENS")
-                    }
-                })
-            })
-            .overlay {
-                if client.tokens.isEmpty {
-                    ContentUnavailableView("EMPTY_TOKENS_TITLE", systemImage: "key.horizontal",
-                                           description: Text("EMPTY_TOKENS_DESCRIPTION"))
-                }
-            }
-            .navigationTitle(Text("TITLE_SERVICE_TOKENS"))
-            .navigationBarTitleDisplayMode(.inline)
+            ServiceTokenList()
         }, label: {
             Label(systemName: "lock.shield.fill", color: .teal, title: {
                 Text("LABEL_SERVICE_TOKENS")
             })
         })
+    }
+}
+
+/// The saved tokens. One that could not be refreshed stays listed, and an empty list is only shown as such after a
+/// refresh that did not fail.
+private struct ServiceTokenList: View {
+    @EnvironmentObject private var client: Tuberose
+
+    var body: some View {
+        Form(content: {
+            // With no tokens, the overlay says it instead.
+            if client.tokenRefreshError != nil, !client.tokens.isEmpty {
+                HStack {
+                    Label("Unable to Refresh Tokens", systemImage: "exclamationmark.triangle")
+                    Spacer(minLength: 8)
+                    Button("Retry", action: retry)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("tokens.retry")
+                }
+            }
+            Section(content: {
+                ForEach(client.tokens, content: { token in
+                    NavigationLink(destination: {
+                        ServiceTokenView(token: token)
+                    }, label: {
+                        Text(token.host)
+                            .lineLimit(1)
+                    })
+                })
+            }, header: {
+                if !client.tokens.isEmpty {
+                    Text("HEADER_SERVICE_TOKENS")
+                }
+            })
+        })
+        .overlay {
+            if client.tokens.isEmpty {
+                if let error = client.tokenRefreshError {
+                    LoadFailureView(title: "Unable to Refresh Tokens", message: error, retry: retry)
+                } else {
+                    ContentUnavailableView("EMPTY_TOKENS_TITLE", systemImage: "key.horizontal",
+                                           description: Text("EMPTY_TOKENS_DESCRIPTION"))
+                }
+            }
+        }
+        .navigationTitle(Text("TITLE_SERVICE_TOKENS"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func retry() {
+        Task { await client.refreshTokens() }
     }
 }
 

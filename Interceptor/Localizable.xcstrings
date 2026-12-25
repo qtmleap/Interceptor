@@ -6957,6 +6957,22 @@
         }
       }
     },
+    "Unable to Refresh Tokens": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Refresh Tokens"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トークンを更新できません"
+          }
+        }
+      }
+    },
     "Unable to Load Requests": {
       "localizations": {
         "en": {

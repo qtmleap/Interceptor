@@ -27,14 +27,24 @@ enum LoadPhase<Value> {
 /// Shown when there is nothing to display because reading it failed.
 struct LoadFailureView: View {
     let title: LocalizedStringKey
-    let error: any Error
+    let message: String
     let retry: () -> Void
+
+    init(title: LocalizedStringKey, message: String, retry: @escaping () -> Void) {
+        self.title = title
+        self.message = message
+        self.retry = retry
+    }
+
+    init(title: LocalizedStringKey, error: any Error, retry: @escaping () -> Void) {
+        self.init(title: title, message: error.localizedDescription, retry: retry)
+    }
 
     var body: some View {
         ContentUnavailableView {
             Label(title, systemImage: "exclamationmark.triangle")
         } description: {
-            Text(verbatim: error.localizedDescription)
+            Text(verbatim: message)
         } actions: {
             Button("Retry", action: retry)
                 .buttonStyle(.borderedProminent)

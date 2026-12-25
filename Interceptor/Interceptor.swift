@@ -20,6 +20,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         nonisolated(unsafe) let completionHandler = completionHandler
         Task { @MainActor in
             // A cold-launch tap can arrive before any view appears, so never depend on the injected reference.
+            // A failed refresh is kept in `tokenRefreshError`, which the token list shows.
             try? await (tuberose ?? .default).setToken(recordID: recordID)
             completionHandler()
         }

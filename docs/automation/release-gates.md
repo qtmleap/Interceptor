@@ -9,7 +9,7 @@ This section supersedes the statements below that describe the 2026-10-17 synthe
 - The approval screen lists every declared destination with a credential-sharing warning.
 - Webhook actions are not delivered.
 - Plugin catalog sync starts only after capture consent.
-- The in-app consent text, store description and review notes disclose plugin access and external sending. `CaptureAuthorization.version == 4` in pinned Mudmouth `976e8c131edd371c14804cba1adad5ed9b40c610` discloses the local diagnostics (plugin outcomes, and the host, reason category and time of failed exchanges), so users who agreed to an earlier version are prompted to agree again.
+- The in-app consent text, store description and review notes disclose plugin access and external sending. `CaptureAuthorization.version == 4` in pinned Mudmouth `77e44337d3e982249acdadd1c944a686c765a1e6` discloses the local diagnostics (plugin outcomes, and the host, reason category and time of failed exchanges), so users who agreed to an earlier version are prompted to agree again.
 - The plugin SDK in `qtmleap/Interceptor-Plugins` still validates only GET `outbound` declarations. A plugin that needs POST or PUT `fetch` needs that SDK update before it can be generated.
 
 The user authorized this existing repository/import/editor/synthetic-JavaScript foundation as a separate TestFlight 1.1.0 beta on 2026-10-17. Earlier references to the queued 1.0.1 (34) describe the original implementation snapshot. The stable 1.0.1 UI release and the 1.1.0 preview have separate build identities; never attach a 1.1.0 build to the App Store 1.0.1 version. At that date, live capture processing, consent v1 and privacy statements about webhook delivery were unchanged.
@@ -30,7 +30,7 @@ A future review submission must describe the actual execution surface and data f
 
 - Integrate the published PR23 UI head without rewriting existing commits; keep the native Close/Disagree sheet and add only the Plugins route and engine license integration.
 - App and PacketTunnel Debug/Release marketing versions are 1.1.0; test bundle versions stay unchanged. CI allocates build numbers.
-- Keep the Mudmouth pin at `976e8c131edd371c14804cba1adad5ed9b40c610` in native builds and both CI workflows/release config.
+- Keep the Mudmouth pin at `77e44337d3e982249acdadd1c944a686c765a1e6` in native builds and both CI workflows/release config.
 - Declare the catalog fstat use with C617.1, verify the bundled upstream license, and confirm AutomationRuntime is linked only into the app and its tests.
 - Keep PR23 upload ahead of PR18: do not advance develop to 1.1.0 before the separate 1.0.1 upload completes and its artifact is verified.
 - Use the [1.1.0 beta review notes](../app-review/review-notes-1.1.0-beta.md). Assign the preview to a separate beta group and retain earlier builds. Processing VALID alone is not external beta approval.

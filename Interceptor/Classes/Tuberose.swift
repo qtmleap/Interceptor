@@ -39,6 +39,13 @@ public final class Tuberose: ObservableObject {
     @Published
     private(set) var tokens: [AccessToken] = []
 
+    /// Why `tokens` may be behind what was captured; shown with a retry until a refresh succeeds.
+    @Published
+    var tokenRefreshError: String?
+
+    /// Numbers the refreshes, so that one overtaken by a later one does not report how it went.
+    private var latestTokenRefresh = 0
+
     /// Why capture last failed to start or stop; shown to the user until dismissed.
     @Published
     var lastConnectionError: String? {
@@ -207,6 +214,7 @@ public final class Tuberose: ObservableObject {
         lastDisconnectError = nil
         // The certificate server and the tunnel watch the shared consent and close themselves.
         tokens = []
+        tokenRefreshError = nil
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
@@ -233,24 +241,40 @@ public final class Tuberose: ObservableObject {
               let recordID = UUID(uuidString: rawID) else { return }
         var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == recordID })
         descriptor.fetchLimit = 1
-        let isRecorded = try await historyStorage.withHistoryContainer { container, _ in
-            try container.mainContext.fetch(descriptor).first != nil
+        let isRecorded: Bool
+        do {
+            isRecorded = try await historyStorage.withHistoryContainer { container, _ in
+                try container.mainContext.fetch(descriptor).first != nil
+            }
+        } catch {
+            noteTokenRefreshFailure(error)
+            throw error
         }
         guard isRecorded else { return }
         // A delayed notification must not overwrite a newer token with an older record.
         try await refreshTokensFromRecords()
     }
 
-    /// Reads and parses records off the main actor, then stores what changed.
+    /// Reads and parses records off the main actor, then stores what changed. A failure is also kept in
+    /// `tokenRefreshError`, and `tokens` stay as they were last loaded.
     func refreshTokensFromRecords(in context: ModelContext? = nil) async throws {
         try requireConsent()
         let since = lastProcessedRecordDate.merging(deletionDates) { max($0, $1) }
         // The defaults are used because the user may have removed or renamed a host since the capture.
         let paths = Dictionary(uniqueKeysWithValues: SSLProxyingListStore.defaultOptions.map { ($0.host, $0.paths.map(\.path)) })
-        let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens, historyLockURL] container, generation in
-            try await (scanTokens(context?.container ?? container, since, paths, historyLockURL), generation)
+        latestTokenRefresh += 1
+        let refresh = latestTokenRefresh
+        do {
+            let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens, historyLockURL] container, generation in
+                try await (scanTokens(context?.container ?? container, since, paths, historyLockURL), generation)
+            }
+            try applyScanResults(results, from: generation)
+            // What was read from a history that is gone by now says nothing about the current one.
+            if refresh == latestTokenRefresh, historyStorage.isCurrent(generation) { tokenRefreshError = nil }
+        } catch {
+            if refresh == latestTokenRefresh { noteTokenRefreshFailure(error) }
+            throw error
         }
-        try applyScanResults(results, from: generation)
     }
 
     /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile.
@@ -302,17 +326,18 @@ public final class Tuberose: ObservableObject {
         wasConsentGranted = isGranted
         guard isGranted else {
             tokens = []
+            tokenRefreshError = nil
             return
         }
         loadStoredTokens()
-        Task { try? await refreshTokensFromRecords() }
+        Task { await refreshTokens() }
     }
 
     @objc
     private func didBecomeActiveNotification() {
         guard isConsentGranted else { return }
         // Capture remains useful when notification permission is denied or no notification is tapped.
-        Task { try? await refreshTokensFromRecords() }
+        Task { await refreshTokens() }
         Task { await autoConnect() }
     }
 }
