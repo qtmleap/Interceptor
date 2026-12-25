@@ -7,8 +7,10 @@
 //
 
 import Mudmouth
+import SwiftData
 import SwiftUI
 @_spi(Advanced) import SwiftUIIntrospect
+import SwiftyLogger
 import TreeSitterJSONRunestone
 
 private struct DisclosureIndicator<Label: View>: View {
@@ -73,27 +75,6 @@ private struct SectionTitle: View {
     }
 }
 
-/// One name and value shown in a parameter list.
-private struct DisplayParameter {
-    let key: String
-    let value: String
-}
-
-/// A captured body as recorded, before any decoding.
-private struct CapturedBody {
-    let data: Data
-    let contentEncoding: String
-    let isTruncated: Bool
-
-    init(data: Data, headers: [HeaderField], isTruncated: Bool) {
-        self.data = data
-        contentEncoding = headers.filter { $0.name.caseInsensitiveCompare("Content-Encoding") == .orderedSame }
-            .map(\.value)
-            .joined(separator: ",")
-        self.isTruncated = isTruncated
-    }
-}
-
 /// Formats the body off the main actor, and only once it is actually opened.
 private struct BodyView: View {
     let captured: CapturedBody
@@ -109,6 +90,9 @@ private struct BodyView: View {
                         }
                         if content.isPreviewLimited {
                             notice("BODY_PREVIEW_LIMITED")
+                        }
+                        if content.isIncomplete {
+                            notice("BODY_INCOMPLETE", systemImage: "exclamationmark.triangle.fill")
                         }
                     }
                 }
@@ -129,8 +113,8 @@ private struct BodyView: View {
         }
     }
 
-    private func notice(_ key: LocalizedStringKey) -> some View {
-        Label(key, systemImage: "scissors")
+    private func notice(_ key: LocalizedStringKey, systemImage: String = "scissors") -> some View {
+        Label(key, systemImage: systemImage)
             .font(.footnote)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)
@@ -161,67 +145,72 @@ private struct BodyLink: View {
 }
 
 struct RecordView: View {
-    let record: Record
-    @State private var isExpanded: Bool = true
+    private enum Phase: Equatable {
+        case loading
+        case loaded(RecordDetail)
+        case unavailable
+    }
+
+    let recordID: UUID
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var client: Tuberose
+    @State private var phase = Phase.loading
     @State private var selection: Int = 0
     @State private var toast: FeedbackToast?
 
-    /// Keeps the wire order and every repeated name.
-    private func parameters(_ fields: [HeaderField]) -> [DisplayParameter] {
-        fields.map { DisplayParameter(key: $0.name, value: $0.value) }
+    init(recordID: UUID) {
+        self.recordID = recordID
     }
 
-    private func parameters(_ parameters: HTTP.Parameters) -> [DisplayParameter] {
-        parameters.values.map { DisplayParameter(key: $0.key, value: $0.value) }
+    private struct ReloadTrigger: Equatable {
+        let revision: Int
+        let isActive: Bool
     }
 
-    var RequestView: some View {
+    private func requestView(_ record: RecordDetail) -> some View {
         List(content: {
             SummaryRow(title: record.method, path: SensitivePathRedactor.redact(record.path))
                 .listRowSeparator(.hidden)
             DisclosureIndicator(label: {
                 SectionTitle("LABEL_RECORD_HEADER")
-            }, items: parameters(record.request.orderedHeaders), toast: $toast)
+            }, items: record.requestHeaders, toast: $toast)
                 .listRowSeparator(.hidden)
             if !record.queries.isEmpty {
                 DisclosureIndicator(label: {
                     SectionTitle("LABEL_RECORD_QUERY")
-                }, items: parameters(record.queries), toast: $toast)
+                }, items: record.queries, toast: $toast)
                     .listRowSeparator(.hidden)
             }
             if !record.cookies.isEmpty {
                 DisclosureIndicator(label: {
                     SectionTitle("LABEL_RECORD_COOKIE")
-                }, items: parameters(record.cookies), toast: $toast, isCookieList: true)
+                }, items: record.cookies, toast: $toast, isCookieList: true)
                     .listRowSeparator(.hidden)
             }
-            if let data = record.request.data, !data.isEmpty {
-                BodyLink(title: "LABEL_REQUEST_BODY", captured: CapturedBody(
-                    data: data, headers: record.request.orderedHeaders, isTruncated: record.request.isBodyTruncated,
-                ))
+            if let body = record.requestBody {
+                BodyLink(title: "LABEL_REQUEST_BODY", captured: body)
             }
         })
         .tag(0)
     }
 
-    var ResponseView: some View {
+    private func responseView(_ record: RecordDetail) -> some View {
         List(content: {
             SummaryRow(title: "\(record.code) \(record.phrase)", path: SensitivePathRedactor.redact(record.path))
                 .listRowSeparator(.hidden)
             DisclosureIndicator(label: {
                 SectionTitle("LABEL_RECORD_HEADER")
-            }, items: parameters(record.response.orderedHeaders), toast: $toast)
+            }, items: record.responseHeaders, toast: $toast)
                 .listRowSeparator(.hidden)
-            if !record.response.cookies.isEmpty {
+            if !record.responseCookies.isEmpty {
                 DisclosureIndicator(label: {
                     SectionTitle("LABEL_RECORD_SET_COOKIE")
-                }, items: parameters(record.response.cookies), toast: $toast, isCookieList: true)
+                }, items: record.responseCookies, toast: $toast, isCookieList: true)
                     .listRowSeparator(.hidden)
             }
-            if let data = record.response.data, !data.isEmpty {
-                BodyLink(title: "LABEL_RESPONSE_BODY", captured: CapturedBody(
-                    data: data, headers: record.response.orderedHeaders, isTruncated: record.response.isBodyTruncated,
-                ))
+            if let body = record.responseBody {
+                BodyLink(title: "LABEL_RESPONSE_BODY", captured: body)
             }
         })
         .tag(1)
@@ -244,27 +233,60 @@ struct RecordView: View {
     }
 
     var body: some View {
-        TabView(selection: $selection, content: {
-            RequestView
-            ResponseView
-        })
-        .toolbar(content: {
-            ToolbarItem(placement: .navigation, content: {
-                SegmentControl
-            })
-        })
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .feedbackToast($toast)
-        .listStyle(.plain)
-        //        .navigationTitle(record.path)
-        .navigationBarTitleDisplayMode(.inline)
+        content
+            .feedbackToast($toast)
+            .listStyle(.plain)
+            .navigationBarTitleDisplayMode(.inline)
+            // Runs on appear, and again after a return to the app or a deletion.
+            .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active)) {
+                await reload()
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch phase {
+            case .loading:
+                ProgressView()
+            case let .loaded(record):
+                TabView(selection: $selection, content: {
+                    requestView(record)
+                    responseView(record)
+                })
+                .toolbar(content: {
+                    ToolbarItem(placement: .navigation, content: {
+                        SegmentControl
+                    })
+                })
+                .tabViewStyle(.page(indexDisplayMode: .never))
+            case .unavailable:
+                ContentUnavailableView("Record No Longer Available", systemImage: "trash")
+        }
+    }
+
+    private func reload() async {
+        // The trigger also fires on the way out of the foreground.
+        guard scenePhase == .active else { return }
+        let (id, container) = (recordID, modelContext.container)
+        do {
+            let detail = try await Task.detached(priority: .userInitiated) {
+                try RecordDetail.load(id: id, in: container)
+            }.value
+            guard !Task.isCancelled else { return }
+            phase = detail.map(Phase.loaded) ?? .unavailable
+        } catch {
+            SwiftyLogger.error("Failed to load record: \(error)")
+            // A copy already on screen stays; a failed read does not mean the record is gone.
+            if phase == .loading { phase = .unavailable }
+        }
     }
 }
 
 #Preview {
     NavigationView(content: {
-        RecordsView(group: .init())
+        RecordView(recordID: UUID())
     })
+    .environmentObject(Tuberose.default)
     .introspect(.navigationSplitView, on: .iOS(.v17...), customize: { controller in
         controller.preferredDisplayMode = .oneBesideSecondary
         controller.preferredSplitBehavior = .displace

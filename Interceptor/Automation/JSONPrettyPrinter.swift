@@ -14,7 +14,17 @@ enum JSONPrettyPrinter {
         return output.count <= maxBytes ? String(decoding: output, as: UTF8.self) : text
     }
 
-    /// `raw` is known to be strictly valid JSON.
+    /// Indents any well-formed object or array, keeping duplicate keys, key order and number spellings as written.
+    /// `nil` for anything else, or when the result would exceed `maxBytes`.
+    static func formatLossless(_ data: Data, maxBytes: Int) -> String? {
+        var raw = Array(data)
+        if raw.starts(with: [0xEF, 0xBB, 0xBF]) { raw.removeFirst(3) }
+        guard raw.count <= maxBytes, String(bytes: raw, encoding: .utf8) != nil, JSONSyntax.isContainer(raw) else { return nil }
+        let output = layout(raw)
+        return output.count <= maxBytes ? String(decoding: output, as: UTF8.self) : nil
+    }
+
+    /// `raw` is known to be well-formed JSON.
     private static func layout(_ raw: [UInt8]) -> [UInt8] {
         var out = [UInt8](), depth = 0, index = 0
         out.reserveCapacity(raw.count * 2)

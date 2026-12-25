@@ -36,6 +36,15 @@ struct ContentView: View {
             }
         }
         .onAppear { stopCaptureIfUnauthorized() }
+        // Above the tabs, so a dropped tunnel is reported wherever the user is.
+        .alert("Capture Stopped", isPresented: Binding(
+            get: { client.lastDisconnectError != nil },
+            set: { if !$0 { client.lastDisconnectError = nil } },
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: client.lastDisconnectError ?? "")
+        }
         // Plugin startup syncs remote catalogs, so it waits for consent: now, or when consent is granted.
         .task(id: consentVersion) {
             guard CaptureAuthorization.isGranted else { return }
@@ -53,8 +62,8 @@ struct ContentView: View {
 
     /// Auto Connect stays off until these succeed, so each return to the app tries again.
     private func retryPendingRevocations() {
-        guard CaptureAuthorization.isGranted, let automation, !automation.pendingRevocations.isEmpty else { return }
-        Task { await automation.refreshActivation() }
+        guard CaptureAuthorization.isGranted, let automation, automation.needsRevocationReconciliation else { return }
+        Task { await automation.retryPendingRevocations() }
     }
 
     private func stopCaptureIfUnauthorized() {

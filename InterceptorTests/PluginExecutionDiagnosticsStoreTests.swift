@@ -41,7 +41,8 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(host.counts, ["executed": 2, "timedOut": 1])
         XCTAssertEqual(host.lastOutcome, .timedOut)
         XCTAssertEqual(host.lastAt, start.addingTimeInterval(2))
-        XCTAssertEqual(entries.first { $0.pluginID == "plugin|1" }?.lastOutcome, .failed)
+        let key = PluginExecutionDiagnosticsStore.key(forRevision: "plugin|1")
+        XCTAssertEqual(entries.first { $0.pluginID == key }?.lastOutcome, .failed)
     }
 
     func testEntryCountAndNameLengthAreBounded() {
@@ -71,22 +72,66 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(persisted.first.map { Set($0.keys) }, ["host", "pluginID", "counts", "lastAt", "lastOutcome"])
     }
 
-    func testLatestEntryPrefersTheNewestOwnOrDeclaredHost() {
-        func entry(_ host: String, _ pluginID: String?, at seconds: TimeInterval) -> PluginDiagnosticEntry {
-            PluginDiagnosticEntry(
-                host: host, pluginID: pluginID, counts: ["failed": 1],
-                lastAt: Date(timeIntervalSince1970: seconds), lastOutcome: .failed,
-            )
-        }
+    private func entry(_ host: String, _ revisionID: String?, at seconds: TimeInterval) -> PluginDiagnosticEntry {
+        PluginDiagnosticEntry(
+            host: host, pluginID: revisionID.map(PluginExecutionDiagnosticsStore.key(forRevision:)), counts: ["failed": 1],
+            lastAt: Date(timeIntervalSince1970: seconds), lastOutcome: .failed,
+        )
+    }
+
+    func testLatestEntryPrefersTheRevisionAndNeverTakesAnothers() {
         let entries = [
             entry("declared.example.com", nil, at: 10),
             entry("elsewhere.example.com", "mine", at: 20),
             entry("declared.example.com", "other", at: 30),
             entry("elsewhere.example.com", nil, at: 40),
         ]
+        let latest = { (revisionID: String) in
+            PluginDiagnosticEntry.latest(in: entries, revisionID: revisionID, hosts: ["declared.example.com"])
+        }
 
-        let latest = PluginDiagnosticEntry.latest(in: entries, revisionID: "mine", hosts: ["declared.example.com"])
+        XCTAssertEqual(latest("mine"), entries[1])
+        // Only the host-wide entry is left, and it carries no plugin ID so it can be labelled.
+        XCTAssertEqual(latest("none"), entries[0])
+        XCTAssertNil(PluginDiagnosticEntry.latest(in: [entries[2]], revisionID: "mine", hosts: ["declared.example.com"]))
+    }
 
-        XCTAssertEqual(latest, entries[1])
+    /// Official catalog IDs are longer than the 128 characters that used to be kept.
+    func testLongRevisionIDsMatchBetweenWriterAndReader() {
+        let prefix = "https://raw.githubusercontent.com/example/plugins/main/index.json|\(UUID().uuidString)|"
+        let first = prefix + String(repeating: "a", count: 64)
+        let second = prefix + String(repeating: "b", count: 64)
+        XCTAssertGreaterThan(first.count, 128)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        store.record(subject("a.example.com", first), .executed)
+        store.record(subject("a.example.com", second), .failed)
+
+        let entries = store.entries()
+
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(PluginDiagnosticEntry.latest(in: entries, revisionID: first, hosts: [])?.lastOutcome, .executed)
+        XCTAssertEqual(PluginDiagnosticEntry.latest(in: entries, revisionID: second, hosts: [])?.lastOutcome, .failed)
+    }
+
+    func testClearAlsoDiscardsWhatAnotherWriterStillBuffers() {
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        tunnel.record(subject("written.example.com"), .executed, at: start)
+        tunnel.flush()
+        tunnel.record(subject("buffered.example.com"), .executed, at: start.addingTimeInterval(1))
+
+        app.clear(at: start.addingTimeInterval(2))
+        tunnel.flush()
+
+        XCTAssertTrue(app.entries().isEmpty)
+        tunnel.record(subject("later.example.com"), .executed, at: start.addingTimeInterval(3))
+        XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"])
+    }
+
+    func testNothingIsWrittenWhileRecordingIsNotAllowed() {
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, isRecordingAllowed: { false })
+        store.record(subject("a.example.com"), .executed)
+        XCTAssertTrue(store.entries().isEmpty)
     }
 }

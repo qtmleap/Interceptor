@@ -45,7 +45,8 @@ final class AutomationController {
     private(set) var activationError: Error?
     private(set) var pendingRevocations = Set<String>()
     @ObservationIgnored private let pendingRevocationStore: PendingRevocationStore?
-    @ObservationIgnored private var hasUnreadableRevocations = false
+    /// Which revisions were pending is not known: the list is unreadable or a write of it failed earlier.
+    @ObservationIgnored private var hasUnknownRevocations = false
     private var activationErrorPreservesStore = false
     private let hasCaptureConsent: @Sendable () -> Bool
     private let stopCapture: @MainActor () -> Void
@@ -68,7 +69,7 @@ final class AutomationController {
          installationCoordinator: (any InstallationCoordinating)? = nil, installationAvailable: Bool = true,
          pendingRevocationStore: PendingRevocationStore? = nil,
          hasCaptureConsent: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
-         stopCapture: @escaping @MainActor () -> Void = { Mudmouth.default.stopVPNTunnel() })
+         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() })
     {
         self.packageCatalog = packageCatalog
         self.packageCatalogError = packageCatalogError
@@ -86,8 +87,10 @@ final class AutomationController {
         do {
             pendingRevocations = try pendingRevocationStore?.load() ?? []
         } catch {
-            hasUnreadableRevocations = true
+            hasUnknownRevocations = true
         }
+        // An earlier process may have lost an entry that never reached the list.
+        if pendingRevocationStore?.hasWriteFailure == true { hasUnknownRevocations = true }
     }
 
     var now: Date {
@@ -256,6 +259,30 @@ final class AutomationController {
         pendingRevocationReceipts.removeValue(forKey: id)
         // A failed removal keeps the revision blocked, which is the safe direction.
         try? pendingRevocationStore?.remove(id)
+        settleRevocationWriteFailure()
+    }
+
+    /// Lifts the block left by a failed write once nothing remains to revoke and the list can be written again.
+    private func settleRevocationWriteFailure() {
+        guard let pendingRevocationStore, pendingRevocationStore.hasWriteFailure,
+              !hasUnknownRevocations, pendingRevocations.isEmpty,
+              (try? pendingRevocationStore.replace([])) != nil else { return }
+        pendingRevocationStore.clearWriteFailure()
+    }
+
+    var needsRevocationReconciliation: Bool {
+        hasUnknownRevocations || !pendingRevocations.isEmpty || pendingRevocationStore?.hasWriteFailure == true
+    }
+
+    /// Run again on each return to the app; Auto Connect and plugins stay blocked until it succeeds.
+    func retryPendingRevocations() async {
+        guard needsRevocationReconciliation else { return }
+        // The grants to revoke must be known first.
+        if hasUnknownRevocations, activationSnapshot == nil {
+            guard await refreshCatalog() else { return }
+            if installationCoordinator == nil { activationSnapshot = try? await activationStore?.snapshot() }
+        }
+        await reconcilePersistedRevocations()
     }
 
     /// Returns whether the revision was not already pending.
@@ -265,15 +292,17 @@ final class AutomationController {
     }
 
     private func reconcilePersistedRevocations() async {
-        if hasUnreadableRevocations, let granted = activationSnapshot?.revisions.map(\.revisionID) {
+        if hasUnknownRevocations, let granted = activationSnapshot?.revisions.map(\.revisionID) {
             // Which revisions were pending is unknown, so every grant is revoked and needs approval again.
-            do { try pendingRevocationStore?.replace(Set(granted)) } catch { return }
             pendingRevocations.formUnion(granted)
-            hasUnreadableRevocations = false
+            // Should this fail, the flag it leaves makes the next launch start over.
+            try? pendingRevocationStore?.replace(pendingRevocations)
+            hasUnknownRevocations = false
         }
         if !pendingRevocations.isEmpty {
             await refreshActivation()
         }
+        settleRevocationWriteFailure()
     }
 
     private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, receipt: UInt64) {

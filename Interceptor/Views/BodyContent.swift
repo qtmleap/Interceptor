@@ -15,21 +15,24 @@ struct BodyContent: Equatable {
     let isUnavailable: Bool
     /// Set when the decoded body was cut off at `maxDecompressedBytes`.
     let isPreviewLimited: Bool
+    /// Set when the decoder failed partway, so what is shown is not the whole body.
+    let isIncomplete: Bool
 
     init(data: Data, contentEncoding: String? = nil) {
         let decoded: Data
         switch BodyDecoder.decode(data, contentEncoding: contentEncoding, limit: Self.maxDecompressedBytes) {
-            case let .decoded(output, isCapped):
+            case let .decoded(output, status):
                 decoded = output
-                isPreviewLimited = isCapped
+                isPreviewLimited = status == .capped
+                isIncomplete = status == .incompleteOrCorrupt
                 isUnavailable = false
             case let .unsupported(encoding):
                 text = String.localizedStringWithFormat(String(localized: "BODY_UNSUPPORTED_ENCODING"), encoding)
-                (isJSON, isUnavailable, isPreviewLimited) = (false, true, false)
+                (isJSON, isUnavailable, isPreviewLimited, isIncomplete) = (false, true, false, false)
                 return
             case let .failed(encoding):
                 text = String.localizedStringWithFormat(String(localized: "BODY_DECODE_FAILED"), encoding)
-                (isJSON, isUnavailable, isPreviewLimited) = (false, true, false)
+                (isJSON, isUnavailable, isPreviewLimited, isIncomplete) = (false, true, false, false)
                 return
         }
         if decoded.count <= Self.jsonHighlightByteLimit, let json = Self.prettyPrintedJSON(decoded) {
@@ -71,17 +74,9 @@ struct BodyContent: Equatable {
     }
 
     /// Accepts objects and arrays; bare fragments or expanded payloads over the highlight cap fall back to plain text.
+    /// Only whitespace changes, so numbers and repeated keys read exactly as sent.
     private static func prettyPrintedJSON(_ data: Data) -> String? {
-        guard let object = try? JSONSerialization.jsonObject(with: data),
-              let pretty = try? JSONSerialization.data(
-                  withJSONObject: object,
-                  options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes],
-              ),
-              pretty.count <= jsonHighlightByteLimit
-        else {
-            return nil
-        }
-        return String(data: pretty, encoding: .utf8)
+        JSONPrettyPrinter.formatLossless(data, maxBytes: jsonHighlightByteLimit)
     }
 
     /// Eight bytes per row keeps each line within a phone's width.

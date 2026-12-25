@@ -2,20 +2,45 @@ import Foundation
 
 /// Names whose values are credentials, shared by the parameter rows and the path redactor.
 enum SensitiveKeys {
-    /// Matched against the whole name, so words such as `monkey`, `encode` or `author` stay readable.
+    /// Matched against the whole normalized name, so words such as `monkey`, `encode` or `author` stay readable.
     private static let names: Set<String> = [
-        "access_token", "api-key", "apikey", "auth", "authorization", "client_secret", "code", "code_verifier", "cookie",
-        "id_token", "iksm_session", "key", "password", "proxy-authorization", "refresh_token", "secret", "session",
-        "session_id", "sessionid", "session_state", "session_token", "session_token_code", "session_token_code_verifier", "set-cookie",
-        "super_smash_session", "token", "x-api-key", "x-auth-token", "x-gamewebtoken", "_gtoken",
+        "access_key", "access_token", "api_key", "apikey", "auth", "auth_key", "authorization", "client_secret", "code",
+        "code_verifier", "cookie", "id_token", "iksm_session", "key", "password", "private_key", "proxy_authorization",
+        "refresh_token", "secret", "secret_key", "session", "session_id", "sessionid", "session_state", "session_token",
+        "session_token_code", "session_token_code_verifier", "set_cookie", "signing_key", "super_smash_session", "token",
+        "x_api_key", "x_auth_token", "x_gamewebtoken", "_gtoken",
     ]
+    /// A bare `_key` would also hide harmless names such as `sort_key` or `primary_key`, so only known kinds are listed.
     private static let suffixes = [
-        "_token", "-token", "_secret", "-secret", "_password", "-password", "_key", "-key", "_session", "-session",
+        "_token", "_secret", "_password", "_session", "_session_id", "_apikey", "_api_key", "_auth_key", "_secret_key",
+        "_private_key", "_access_key", "_signing_key", "_subscription_key", "_client_key", "_app_key",
     ]
 
     static func contains(_ name: String) -> Bool {
-        let name = name.lowercased()
-        return names.contains(name) || suffixes.contains { name.hasSuffix($0) }
+        // The unsplit spelling keeps names such as `X-GameWebToken` or `SessionID` that camel case would break apart.
+        [name.lowercased().replacingOccurrences(of: "-", with: "_"), normalized(name)].contains { candidate in
+            names.contains(candidate) || suffixes.contains { candidate.hasSuffix($0) }
+        }
+    }
+
+    /// `accessToken`, `Access-Token` and `APIKey` become `access_token`, `access_token` and `api_key`.
+    private static func normalized(_ name: String) -> String {
+        let characters = Array(name)
+        var result = ""
+        for (index, character) in characters.enumerated() {
+            if character == "-" {
+                result.append("_")
+                continue
+            }
+            if character.isUppercase, index > 0 {
+                let previous = characters[index - 1]
+                let startsWord = previous.isLowercase || previous.isNumber
+                    || (previous.isUppercase && index + 1 < characters.count && characters[index + 1].isLowercase)
+                if startsWord { result.append("_") }
+            }
+            result += character.lowercased()
+        }
+        return result
     }
 }
 

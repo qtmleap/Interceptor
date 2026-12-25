@@ -6748,6 +6748,102 @@
           }
         }
       }
+    },
+    "BODY_INCOMPLETE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incomplete or corrupt: only part of the body is shown"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文が不完全または破損しているため、一部のみ表示しています"
+          }
+        }
+      }
+    },
+    "CAPTURE_STATE_CHANGING": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture is still changing state. Try again in a moment."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャプチャの状態を切り替えています。少し待ってからもう一度お試しください。"
+          }
+        }
+      }
+    },
+    "Capture Stopped": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture Stopped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャプチャが停止しました"
+          }
+        }
+      }
+    },
+    "PLUGIN_RESULT_HOST_WIDE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For this host, any plugin"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このホスト全体の結果（他のプラグインを含む）"
+          }
+        }
+      }
+    },
+    "Record No Longer Available": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record No Longer Available"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この記録はもうありません"
+          }
+        }
+      }
+    },
+    "Restart Capture": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart Capture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャプチャを再起動"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

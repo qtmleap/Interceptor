@@ -23,6 +23,19 @@ final class SensitiveRedactionTests: XCTestCase {
         }
     }
 
+    func testCamelCaseSecretsAreMaskedAndOrdinaryKeysAreNot() {
+        for key in [
+            "accessToken", "refreshToken", "idToken", "authToken", "apiKey", "APIKey", "sessionId", "SessionID", "clientSecret",
+            "secretKey", "privateKey", "accessKey", "signingKey", "authKey", "X-Api-Key", "awsSecretAccessKey", "X-GameWebToken",
+        ] {
+            XCTAssertTrue(ParameterRow.isSensitive(key: key), key)
+        }
+        for key in ["sort_key", "sortKey", "primary_key", "primaryKey", "Sort-Key", "partition_key", "statusCode", "maxTokens", "keyName"] {
+            XCTAssertFalse(ParameterRow.isSensitive(key: key), key)
+        }
+        XCTAssertEqual(SensitivePathRedactor.redact("/a?accessToken=x&sort_key=name"), "/a?accessToken=•••&sort_key=name")
+    }
+
     func testRedactsOnlySensitiveQueryValues() {
         XCTAssertEqual(SensitivePathRedactor.redact("/cb?code=abc&page=1"), "/cb?code=•••&page=1")
         XCTAssertEqual(

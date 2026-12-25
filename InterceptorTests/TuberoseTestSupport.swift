@@ -8,6 +8,7 @@
 import Foundation
 @testable import Interceptor
 @testable import Mudmouth
+import NetworkExtension
 import SwiftData
 import XCTest
 
@@ -85,6 +86,45 @@ func assertThrowsErrorAsync(
     }
 }
 
+/// A VPN whose status the test sets.
+@MainActor
+final class FakeVPN {
+    var status = NEVPNStatus.disconnected
+    /// Returned one per read before `status` is used again.
+    var pending: [NEVPNStatus] = []
+    var disconnectError: (any Error)?
+    private(set) var reads = 0
+    private(set) var connects = 0
+    private(set) var disconnects = 0
+
+    var source: VPNStatusSource {
+        VPNStatusSource(
+            observed: { self.status },
+            current: { self.read() },
+            lastDisconnectError: { self.disconnectError },
+        )
+    }
+
+    var waiter: VPNStopWaiter {
+        VPNStopWaiter(attempts: 4, sleep: { _ in })
+    }
+
+    func connect() {
+        connects += 1
+        status = .connected
+    }
+
+    func disconnect() {
+        disconnects += 1
+    }
+
+    private func read() -> NEVPNStatus {
+        reads += 1
+        if !pending.isEmpty { status = pending.removeFirst() }
+        return status
+    }
+}
+
 /// Isolated dependencies for one test. The teardown block keeps the container alive until the test ends.
 @MainActor
 final class TuberoseFixture {
@@ -92,10 +132,13 @@ final class TuberoseFixture {
     let container: ModelContainer
     let consentStore: UserDefaults
     let preferences: UserDefaults
-    private let suites = (0 ..< 2).map { _ in "InterceptorTests.\(UUID().uuidString)" }
-    let pendingRevocations = PendingRevocationStore(
-        fileURL: URL.temporaryDirectory.appending(path: "pending-\(UUID().uuidString).json"),
+    private let suites = (0 ..< 3).map { _ in "InterceptorTests.\(UUID().uuidString)" }
+    let pendingRevocations: PendingRevocationStore
+    let diagnostics = PluginExecutionDiagnosticsStore(
+        fileURL: URL.temporaryDirectory.appending(path: "diagnostics-\(UUID().uuidString)/diagnostics.json"),
+        flushDelay: 60,
     )
+    let vpn = FakeVPN()
 
     var context: ModelContext {
         container.mainContext
@@ -106,6 +149,10 @@ final class TuberoseFixture {
         container = try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
         consentStore = try XCTUnwrap(UserDefaults(suiteName: suites[0]))
         preferences = try XCTUnwrap(UserDefaults(suiteName: suites[1]))
+        pendingRevocations = try PendingRevocationStore(
+            fileURL: URL.temporaryDirectory.appending(path: "pending-\(UUID().uuidString).json"),
+            defaults: XCTUnwrap(UserDefaults(suiteName: suites[2])),
+        )
         if consented { CaptureAuthorization.grant(in: consentStore) }
         testCase.addTeardownBlock { @MainActor in self.removeSuites() }
     }
@@ -117,6 +164,11 @@ final class TuberoseFixture {
             consentStore: consentStore ?? self.consentStore,
             preferences: preferences,
             pendingRevocations: pendingRevocations,
+            diagnostics: diagnostics,
+            vpn: vpn.source,
+            stopWaiter: vpn.waiter,
+            connect: { self.vpn.connect() },
+            disconnect: { self.vpn.disconnect() },
             observeLifecycle: observeLifecycle,
         )
         tuberose.useHistoryContainer(container)
@@ -149,5 +201,6 @@ final class TuberoseFixture {
         consentStore.removePersistentDomain(forName: suites[0])
         preferences.removePersistentDomain(forName: suites[1])
         try? pendingRevocations.replace([])
+        UserDefaults().removePersistentDomain(forName: suites[2])
     }
 }

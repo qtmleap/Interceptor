@@ -290,7 +290,7 @@ final class TokenAndViewLogicTests: XCTestCase {
                 record.capturedAt = now.addingTimeInterval(-age)
             }
         }
-        let displayed = RecordsView.sortedRecords(group.records)
+        let displayed = try RecordsView.sortedRecords(RecordSummary.load(host: group.host, in: fixture.container))
         XCTAssertEqual(displayed.map(\.id), [ids[2], ids[1], ids[0], ids[3]])
     }
 

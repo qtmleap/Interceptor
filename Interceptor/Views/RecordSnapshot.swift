@@ -1,0 +1,138 @@
+import Foundation
+import Mudmouth
+import SwiftData
+
+// History screens only ever hold these copies. The tunnel prunes old records while the app is open, and touching a
+// deleted model object traps.
+
+/// What one history row shows.
+struct RecordSummary: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let method: String
+    let path: String
+    let code: Int
+    let phrase: String
+    let timestamp: Date
+
+    private static let pageSize = 100
+
+    /// The host's records in a fresh context, unsorted. Bodies are not loaded.
+    static func load(host: String, in container: ModelContainer) throws -> [RecordSummary] {
+        var summaries: [RecordSummary] = []
+        var seen = Set<UUID>()
+        var offset = 0
+        while true {
+            try Task.checkCancellation()
+            let context = ModelContext(container)
+            var descriptor = FetchDescriptor<Record>(
+                predicate: #Predicate { $0.host?.host == host },
+                sortBy: [SortDescriptor(\Record.capturedAt, order: .reverse)],
+            )
+            descriptor.fetchLimit = pageSize
+            descriptor.fetchOffset = offset
+            let records = try context.fetch(descriptor)
+            // A record captured between two pages shifts them, so one can be met twice.
+            for record in records where seen.insert(record.id).inserted {
+                let status: (code: Int, phrase: String)
+                if let code = record.cachedStatusCode, let phrase = record.cachedStatusPhrase {
+                    status = (code, phrase)
+                } else if let stored = try storedStatus(of: record.id, in: container) {
+                    status = stored
+                } else {
+                    continue
+                }
+                summaries.append(RecordSummary(
+                    id: record.id, method: record.method, path: record.path,
+                    code: status.code, phrase: status.phrase, timestamp: record.capturedAt,
+                ))
+            }
+            guard records.count == pageSize else { return summaries }
+            offset += pageSize
+        }
+    }
+
+    /// For records saved before the status was copied. The response comes with its body, so each one gets its own
+    /// context and is released before the next, and the copy is stored so that this happens only once.
+    private static func storedStatus(of id: UUID, in container: ModelContainer) throws -> (code: Int, phrase: String)? {
+        try autoreleasepool {
+            var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })
+            descriptor.fetchLimit = 1
+            descriptor.relationshipKeyPathsForPrefetching = [\.response]
+            let context = ModelContext(container)
+            guard let record = try context.fetch(descriptor).first else { return nil }
+            let status = (code: Int(record.response.code), phrase: record.response.phrase)
+            record.cachedStatusCode = status.code
+            record.cachedStatusPhrase = status.phrase
+            // Losing this, to a pruning for instance, only means reading the response again next time.
+            try? context.save()
+            return status
+        }
+    }
+}
+
+/// One name and value shown in a parameter list.
+struct DisplayParameter: Equatable, Sendable {
+    let key: String
+    let value: String
+}
+
+/// A captured body as recorded, before any decoding.
+struct CapturedBody: Equatable, Sendable {
+    let data: Data
+    let contentEncoding: String
+    let isTruncated: Bool
+
+    init(data: Data, headers: [HeaderField], isTruncated: Bool) {
+        self.data = data
+        contentEncoding = headers.filter { $0.name.caseInsensitiveCompare("Content-Encoding") == .orderedSame }
+            .map(\.value)
+            .joined(separator: ",")
+        self.isTruncated = isTruncated
+    }
+}
+
+/// Everything the detail screen shows about one record. Lists keep the wire order and every repeated name.
+struct RecordDetail: Equatable, Sendable {
+    let method: String
+    let path: String
+    let code: Int
+    let phrase: String
+    let requestHeaders: [DisplayParameter]
+    let queries: [DisplayParameter]
+    let cookies: [DisplayParameter]
+    let requestBody: CapturedBody?
+    let responseHeaders: [DisplayParameter]
+    let responseCookies: [DisplayParameter]
+    let responseBody: CapturedBody?
+
+    /// `nil` once the record was pruned or deleted.
+    static func load(id: UUID, in container: ModelContainer) throws -> RecordDetail? {
+        var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        // Loaded together with the record, so a pruning in between cannot pull them away.
+        descriptor.relationshipKeyPathsForPrefetching = [\.request, \.response]
+        let context = ModelContext(container)
+        return try context.fetch(descriptor).first.map(RecordDetail.init)
+    }
+
+    private init(_ record: Record) {
+        let (request, response) = (record.request, record.response)
+        let fields = { (headers: [HeaderField]) in headers.map { DisplayParameter(key: $0.name, value: $0.value) } }
+        let values = { (parameters: HTTP.Parameters) in parameters.values.map { DisplayParameter(key: $0.key, value: $0.value) } }
+        let body = { (data: Data?, headers: [HeaderField], isTruncated: Bool) -> CapturedBody? in
+            guard let data, !data.isEmpty else { return nil }
+            return CapturedBody(data: data, headers: headers, isTruncated: isTruncated)
+        }
+        method = record.method
+        path = record.path
+        code = Int(response.code)
+        phrase = response.phrase
+        requestHeaders = fields(request.orderedHeaders)
+        queries = values(record.queries)
+        cookies = values(record.cookies)
+        requestBody = body(request.data, request.orderedHeaders, request.isBodyTruncated)
+        responseHeaders = fields(response.orderedHeaders)
+        responseCookies = values(response.cookies)
+        responseBody = body(response.data, response.orderedHeaders, response.isBodyTruncated)
+    }
+}

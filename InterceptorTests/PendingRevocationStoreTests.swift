@@ -14,17 +14,31 @@ import XCTest
 final class PendingRevocationStoreTests: XCTestCase {
     private var directory: URL!
 
+    private var defaults: UserDefaults!
+    private var suite: String!
+
     override func setUp() async throws {
+        suite = "InterceptorTests.\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         directory = URL.temporaryDirectory.appending(path: "PendingRevocation-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     override func tearDown() async throws {
+        try? setWritable(true)
         try? FileManager.default.removeItem(at: directory)
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    /// A read-only directory keeps the list readable while every write of it fails.
+    private func setWritable(_ writable: Bool) throws {
+        let nested = directory.appending(path: "nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: writable ? 0o700 : 0o500], ofItemAtPath: nested.path)
     }
 
     private var store: PendingRevocationStore {
-        PendingRevocationStore(fileURL: directory.appending(path: "nested/pending.json"))
+        PendingRevocationStore(fileURL: directory.appending(path: "nested/pending.json"), defaults: defaults)
     }
 
     func testPendingIDsSurviveANewInstanceAndCanBeRemoved() throws {
@@ -69,6 +83,86 @@ final class PendingRevocationStoreTests: XCTestCase {
         await tuberose.autoConnect { attempts += 1 }
         XCTAssertEqual(attempts, 1)
         XCTAssertNil(tuberose.lastConnectionError)
+    }
+
+    func testFailedWritesBlockEverythingUntilTheFlagIsCleared() throws {
+        try store.insert("plugin|a")
+        try setWritable(false)
+
+        XCTAssertThrowsError(try store.insert("plugin|b"))
+        XCTAssertTrue(store.hasWriteFailure)
+        XCTAssertTrue(store.blocks("never-listed"))
+        try setWritable(true)
+        store.clearWriteFailure()
+        XCTAssertFalse(store.blocks("never-listed"))
+
+        try setWritable(false)
+        XCTAssertThrowsError(try store.remove("plugin|a"))
+        XCTAssertTrue(store.hasPending)
+        XCTAssertTrue(store.hasWriteFailure)
+    }
+
+    func testAutoConnectIsRefusedAfterAFailedWrite() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose()
+        tuberose.activateOnForeground = true
+        var attempts = 0
+        let unwritable = URL(filePath: "/dev/null/pending.json")
+        let failing = PendingRevocationStore(fileURL: unwritable, defaults: defaults)
+        XCTAssertThrowsError(try failing.replace(["plugin|a"]))
+        // The flag is shared through the defaults, so another instance with a clean list sees it.
+        XCTAssertTrue(store.hasPending)
+
+        let blocked = Tuberose(
+            store: SSLProxyingListStore(defaults: fixture.preferences), storage: fixture.storage,
+            consentStore: fixture.consentStore, preferences: fixture.preferences, pendingRevocations: store,
+            diagnostics: fixture.diagnostics, vpn: fixture.vpn.source, observeLifecycle: false,
+        )
+        await blocked.autoConnect { attempts += 1 }
+        XCTAssertEqual(attempts, 0)
+        XCTAssertNotNil(blocked.lastConnectionError)
+
+        store.clearWriteFailure()
+        await blocked.autoConnect { attempts += 1 }
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testUnpersistedRevocationIsSettledWhenTheListCanBeWrittenAgain() async throws {
+        let setup = try ActiveGrant(in: directory)
+        let failing = Flag()
+        let controller = try setup.controller(store: store, failing: failing)
+        await controller.load()
+
+        failing.isSet = true
+        try setWritable(false)
+        let revoked = await controller.revokeActivation(id: setup.revisionID)
+        XCTAssertFalse(revoked)
+        XCTAssertTrue(store.hasWriteFailure)
+
+        failing.isSet = false
+        await controller.retryPendingRevocations()
+        XCTAssertTrue(controller.pendingRevocations.isEmpty, "The grant is revoked even while the list is unwritable")
+        XCTAssertTrue(store.hasWriteFailure, "The block stays until the list is written")
+
+        try setWritable(true)
+        XCTAssertTrue(controller.needsRevocationReconciliation)
+        await controller.retryPendingRevocations()
+        XCTAssertFalse(store.hasWriteFailure)
+        XCTAssertFalse(store.hasPending)
+        XCTAssertFalse(controller.needsRevocationReconciliation)
+    }
+
+    /// After a relaunch the unpersisted ID is gone, so the flag alone must revoke every grant.
+    func testLeftoverWriteFailureRevokesEveryGrantOnLaunch() async throws {
+        let setup = try ActiveGrant(in: directory)
+        defaults.set(true, forKey: PendingRevocationStore.writeFailedKey)
+        let controller = try setup.controller(store: store, failing: Flag())
+
+        await controller.load()
+
+        XCTAssertTrue(try setup.coordinator.state().activation.revisions.isEmpty)
+        XCTAssertFalse(store.hasWriteFailure)
+        XCTAssertEqual(try store.load(), [])
     }
 
     func testAutoConnectPublishesFailures() async throws {

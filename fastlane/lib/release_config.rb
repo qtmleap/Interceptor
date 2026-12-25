@@ -33,7 +33,7 @@ module ReleaseConfig
 
   # Pinned sibling checkouts that the project references by relative path: name => revision.
   SIBLINGS = {
-    "Mudmouth" => "6812c4b23613cddc56c223f84a48388505fca4a5"
+    "Mudmouth" => "7572a2e860c31313b43639839e5f88f9767714c2"
   }.freeze
 
   # Secret => file written (validated, never printed) into the temporary build copy only.

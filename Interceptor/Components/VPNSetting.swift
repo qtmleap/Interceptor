@@ -13,25 +13,24 @@ import SwiftUI
 
 struct VPNSetting: View {
     @EnvironmentObject private var client: Tuberose
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var isConnected: Bool = false
     @AppStorage(CaptureAuthorization.key, store: CaptureAuthorization.defaults) private var consentVersion = 0
     @State private var connectionError: String?
 
     var body: some View {
+        // Read here so the view observes the status.
+        let isRunning = client.isCaptureRunning
         Section(content: {
             Label(systemName: "wifi", color: .blue, title: {
-                Toggle(isOn: Binding(get: { isConnected }, set: { enabled in
+                Toggle(isOn: Binding(get: { isRunning }, set: { enabled in
                     Task {
                         do {
                             try await client.updateCapture(enabled: enabled)
-                            isConnected = client.isConnected
-                        } catch { connectionError = error.localizedDescription; isConnected = false }
+                        } catch { connectionError = error.localizedDescription }
                     }
                 }), label: {
                     Text("LABEL_VPN_IS_CONNECTED")
                 })
-                .disabled(client.isUpdatingConnection)
+                .disabled(client.isCaptureControlDisabled)
             })
             Label(systemName: "autostartstop", color: .blue, title: {
                 Toggle(isOn: client.$activateOnForeground, label: {
@@ -41,19 +40,9 @@ struct VPNSetting: View {
         }, header: {
             Text("TITLE_VPN_SETTINGS")
         })
-        .onAppear(perform: {
-            isConnected = client.isConnected
-        })
-        .onChange(of: scenePhase) {
-            isConnected = client.isConnected
-        }
-        .onChange(of: client.isConnected) {
-            isConnected = client.isConnected
-        }
         .disabled(consentVersion != CaptureAuthorization.version)
         .onChange(of: consentVersion) {
             if !CaptureAuthorization.isGranted {
-                isConnected = false
                 client.activateOnForeground = false
                 client.stopVPNTunnel()
             }

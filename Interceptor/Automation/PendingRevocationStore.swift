@@ -3,8 +3,27 @@ import Foundation
 /// Plugin revisions whose revocation could not be written. The app records them; the tunnel and Auto Connect treat
 /// every listed revision as revoked until reconciliation removes it.
 struct PendingRevocationStore: Sendable {
+    /// Set when the list itself could not be written. The list is then not trustworthy, so everything is blocked.
+    static let writeFailedKey = "pendingRevocationWriteFailed"
+
     /// `nil` without an App Group container, where no plugin can run either.
     let fileURL: URL?
+    /// App Group defaults, so the tunnel sees the flag. `UserDefaults` is thread-safe but not annotated `Sendable`.
+    private nonisolated(unsafe) let defaults: UserDefaults
+
+    init(fileURL: URL?, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard) {
+        self.fileURL = fileURL
+        self.defaults = defaults
+    }
+
+    var hasWriteFailure: Bool {
+        defaults.bool(forKey: Self.writeFailedKey)
+    }
+
+    /// Only for a caller that has settled every revocation and persisted the result.
+    func clearWriteFailure() {
+        defaults.removeObject(forKey: Self.writeFailedKey)
+    }
 
     static var shared: PendingRevocationStore {
         let directory = AutomationSharedConfiguration.activationURL()?.deletingLastPathComponent()
@@ -13,12 +32,12 @@ struct PendingRevocationStore: Sendable {
 
     /// Fails closed: an unreadable list is not an empty one.
     var hasPending: Bool {
-        (try? load())?.isEmpty != true
+        hasWriteFailure || (try? load())?.isEmpty != true
     }
 
     /// Fails closed, like `hasPending`.
     func blocks(_ id: String) -> Bool {
-        (try? load())?.contains(id) != false
+        hasWriteFailure || (try? load())?.contains(id) != false
     }
 
     /// Throws when the file exists but cannot be read or decoded.
@@ -32,19 +51,36 @@ struct PendingRevocationStore: Sendable {
     }
 
     func insert(_ id: String) throws {
-        var ids = try load()
-        guard ids.insert(id).inserted else { return }
-        try replace(ids)
+        try flaggingFailure {
+            var ids = try load()
+            guard ids.insert(id).inserted else { return }
+            try write(ids)
+        }
     }
 
     func remove(_ id: String) throws {
-        var ids = try load()
-        guard ids.remove(id) != nil else { return }
-        try replace(ids)
+        try flaggingFailure {
+            var ids = try load()
+            guard ids.remove(id) != nil else { return }
+            try write(ids)
+        }
+    }
+
+    func replace(_ ids: Set<String>) throws {
+        try flaggingFailure { try write(ids) }
+    }
+
+    private func flaggingFailure(_ operation: () throws -> Void) throws {
+        do {
+            try operation()
+        } catch {
+            defaults.set(true, forKey: Self.writeFailedKey)
+            throw error
+        }
     }
 
     /// Atomic, so the tunnel never reads a partial list.
-    func replace(_ ids: Set<String>) throws {
+    private func write(_ ids: Set<String>) throws {
         guard let fileURL else { return }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var options: Data.WritingOptions = [.atomic]

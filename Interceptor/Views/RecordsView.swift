@@ -8,11 +8,13 @@
 
 import Mudmouth
 import NIOHTTP1
+import SwiftData
 import SwiftUI
 @_spi(Advanced) import SwiftUIIntrospect
+import SwiftyLogger
 
 private struct RecordRow: View {
-    let record: Record
+    let record: RecordSummary
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -41,7 +43,7 @@ private struct RecordRow: View {
                 if !dynamicTypeSize.isAccessibilitySize {
                     Spacer(minLength: 8)
                 }
-                Text(record.capturedAt.formatted(date: .omitted, time: .standard))
+                Text(record.timestamp.formatted(date: .omitted, time: .standard))
                     .font(.subheadline)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -59,21 +61,32 @@ private struct RecordRow: View {
 }
 
 struct RecordsView: View {
-    let group: RecordGroup
+    /// The host, not the group: the group may be deleted while this screen is open.
+    let host: String
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var client: Tuberose
+    @State private var summaries: [RecordSummary] = []
+    @State private var isLoaded = false
     @State private var searchText = ""
 
-    /// SwiftData does not guarantee relationship ordering, so sort explicitly (newest first).
-    static func sortedRecords(_ records: [Record]) -> [Record] {
+    private struct ReloadTrigger: Equatable {
+        let revision: Int
+        let isActive: Bool
+    }
+
+    /// Newest first, with the ID as a tie-breaker so the order is stable.
+    nonisolated static func sortedRecords(_ records: [RecordSummary]) -> [RecordSummary] {
         records.sorted { lhs, rhs in
-            if lhs.capturedAt != rhs.capturedAt {
-                return lhs.capturedAt > rhs.capturedAt
+            if lhs.timestamp != rhs.timestamp {
+                return lhs.timestamp > rhs.timestamp
             }
             return lhs.id.uuidString > rhs.id.uuidString
         }
     }
 
     /// Matches the path, method or status code, ignoring case. A blank query keeps everything.
-    static func filteredRecords(_ records: [Record], query: String) -> [Record] {
+    nonisolated static func filteredRecords(_ records: [RecordSummary], query: String) -> [RecordSummary] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             return records
@@ -86,11 +99,11 @@ struct RecordsView: View {
     }
 
     var body: some View {
-        let records = Self.filteredRecords(Self.sortedRecords(group.records), query: searchText)
+        let records = Self.filteredRecords(summaries, query: searchText)
         List(content: {
             ForEach(records, content: { record in
                 NavigationLink(destination: {
-                    RecordView(record: record)
+                    RecordView(recordID: record.id)
                 }, label: {
                     RecordRow(record: record)
                 })
@@ -100,15 +113,40 @@ struct RecordsView: View {
         .overlay {
             if records.isEmpty, !searchText.isEmpty {
                 ContentUnavailableView.search(text: searchText)
+            } else if records.isEmpty, isLoaded {
+                ContentUnavailableView("EMPTY_REQUESTS_TITLE", systemImage: "tray")
             }
         }
+        // Runs on appear, and again after a return to the app or a deletion.
+        .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active)) {
+            await reload()
+        }
         .searchable(text: $searchText)
-        .navigationTitle(group.host)
+        .navigationTitle(host)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func reload() async {
+        // The trigger also fires on the way out of the foreground.
+        guard scenePhase == .active else { return }
+        let (host, container) = (host, modelContext.container)
+        let worker = Task.detached(priority: .userInitiated) {
+            try Self.sortedRecords(RecordSummary.load(host: host, in: container))
+        }
+        do {
+            let loaded = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled else { return }
+            summaries = loaded
+            isLoaded = true
+        } catch is CancellationError {
+            // A newer reload replaced this one.
+        } catch {
+            SwiftyLogger.error("Failed to load history: \(error)")
+        }
     }
 }
 
-extension Record {
+extension RecordSummary {
     var foregroundColor: Color {
         switch method {
             case HTTPMethod.GET.rawValue:
@@ -129,8 +167,9 @@ extension Record {
 
 #Preview {
     NavigationView(content: {
-        RecordsView(group: .init())
+        RecordsView(host: "localhost")
     })
+    .environmentObject(Tuberose.default)
     .introspect(.navigationSplitView, on: .iOS(.v17...), customize: { controller in
         controller.preferredDisplayMode = .oneBesideSecondary
         controller.preferredSplitBehavior = .displace

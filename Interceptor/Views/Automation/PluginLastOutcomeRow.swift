@@ -2,13 +2,13 @@ import AutomationCore
 import SwiftUI
 
 extension PluginDiagnosticEntry {
-    /// The newest entry that concerns a plugin: its own, or one known only by a host it declares.
+    /// The newest entry recorded for this revision. Only when there is none, the newest one for a declared host,
+    /// which may have come from any plugin there and must be labelled as such. Another revision's entry never counts.
     static func latest(in entries: [PluginDiagnosticEntry], revisionID: String, hosts: Set<String>) -> PluginDiagnosticEntry? {
-        entries
-            .filter { entry in
-                entry.pluginID.map { $0 == revisionID } ?? hosts.contains(entry.host)
-            }
-            .max { $0.lastAt < $1.lastAt }
+        let key = PluginExecutionDiagnosticsStore.key(forRevision: revisionID)
+        let newest = { (candidates: [PluginDiagnosticEntry]) in candidates.max { $0.lastAt < $1.lastAt } }
+        return newest(entries.filter { $0.pluginID == key })
+            ?? newest(entries.filter { $0.pluginID == nil && hosts.contains($0.host) })
     }
 }
 
@@ -31,6 +31,10 @@ struct PluginLastOutcomeRow: View {
                     Text(LocalizedStringKey(latest.lastOutcome.localizationKey))
                     Text(verbatim: "\(latest.host) · \(latest.lastOutcomeCount.formatted())")
                     Text(latest.lastAt, format: .dateTime.month().day().hour().minute())
+                    if latest.pluginID == nil {
+                        Text("PLUGIN_RESULT_HOST_WIDE")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .font(.footnote)
                 .monospacedDigit()

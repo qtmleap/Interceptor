@@ -43,6 +43,14 @@ public final class Tuberose: ObservableObject {
     @Published
     private(set) var isUpdatingConnection = false
 
+    /// Why the tunnel went down without being asked to; shown until dismissed.
+    @Published
+    var lastDisconnectError: String?
+
+    /// Changes whenever history was deleted, so open lists reload their copies.
+    @Published
+    private(set) var historyRevision = 0
+
     /// Newest capture already examined per token host, so it is not parsed again.
     private(set) var lastProcessedRecordDate: [String: Date] = [:]
 
@@ -53,10 +61,13 @@ public final class Tuberose: ObservableObject {
     private let consentStore: UserDefaults
     private var wasConsentGranted: Bool
     private var consentObservation: AnyCancellable?
-
-    var isConnected: Bool {
-        mudmouth.isConnected
-    }
+    private let diagnostics: PluginExecutionDiagnosticsStore
+    let vpn: VPNStatusSource
+    private let stopWaiter: VPNStopWaiter
+    private let connect: (@MainActor () async throws -> Void)?
+    private let disconnect: (@MainActor () -> Void)?
+    /// The tunnel was up or starting, and nothing here has asked it to stop since.
+    var isExpectingCapture = false
 
     var enabledCaptureHosts: [String] {
         store.loadError == nil ? options.filter(\.capture).map(\.host) : []
@@ -74,6 +85,11 @@ public final class Tuberose: ObservableObject {
         preferences: UserDefaults = .standard,
         mudmouth: Mudmouth? = nil,
         pendingRevocations: PendingRevocationStore = .shared,
+        diagnostics: PluginExecutionDiagnosticsStore = .shared,
+        vpn: VPNStatusSource? = nil,
+        stopWaiter: VPNStopWaiter = VPNStopWaiter(),
+        connect: (@MainActor () async throws -> Void)? = nil,
+        disconnect: (@MainActor () -> Void)? = nil,
         observeLifecycle: Bool = true,
     ) {
         _activateOnForeground = AppStorage(wrappedValue: false, "ACTIVATE_ON_FOREGROUND", store: preferences)
@@ -82,12 +98,19 @@ public final class Tuberose: ObservableObject {
         self.consentStore = consentStore
         self.pendingRevocations = pendingRevocations
         self.mudmouth = mudmouth ?? .default
+        self.diagnostics = diagnostics
+        self.vpn = vpn ?? .live(mudmouth ?? .default)
+        self.stopWaiter = stopWaiter
+        self.connect = connect
+        self.disconnect = disconnect
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
         // Neither read the Keychain nor migrate synced tokens before the user agrees.
         if wasConsentGranted {
             loadStoredTokens()
         }
         guard observeLifecycle else { return }
+        isExpectingCapture = vpnStatus.isCaptureRunning
+        observeVPNStatus()
         NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActiveNotification), name: UIApplication.didBecomeActiveNotification, object: nil)
         // Consent is granted by the consent screen, which writes the shared defaults directly.
         consentObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
@@ -100,21 +123,51 @@ public final class Tuberose: ObservableObject {
         guard store.loadError == nil else { throw CaptureHostList.HostError.unavailable }
         // Validate before Mudmouth generates the certificate.
         let targets = try CaptureHostList.enabledTargets(in: options)
-        try await mudmouth.startVPNTunnel(options: targets)
+        lastDisconnectError = nil
+        if let connect {
+            try await connect()
+        } else {
+            try await mudmouth.startVPNTunnel(options: targets)
+        }
+        isExpectingCapture = true
         lastConnectionError = nil
     }
 
     func stopVPNTunnel() {
-        mudmouth.stopVPNTunnel()
+        isExpectingCapture = false
+        if let disconnect {
+            disconnect()
+        } else {
+            mudmouth.stopVPNTunnel()
+        }
     }
 
     /// The one entry point of the start and stop controls, so they are all disabled while either is working.
     func updateCapture(enabled: Bool) async throws {
-        guard !isUpdatingConnection else { return }
+        guard !isCaptureControlDisabled else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
         guard enabled else { return stopVPNTunnel() }
         try await startVPNTunnel()
+    }
+
+    /// The start used by the setup flow: reports instead of silently doing nothing while the state is changing.
+    func startCapture() async throws {
+        if isConnected { return }
+        guard !isCaptureControlDisabled else { throw CaptureControlError.stateChanging }
+        try await updateCapture(enabled: true)
+    }
+
+    /// Stops the running tunnel and starts it again, so it reopens the shared store.
+    func restartCapture() async {
+        guard !isCaptureControlDisabled else { return }
+        isUpdatingConnection = true
+        defer { isUpdatingConnection = false }
+        await reportingConnectionFailure {
+            self.stopVPNTunnel()
+            guard await self.stopWaiter.waitUntilStopped(self.vpn.current) else { throw CaptureControlError.stateChanging }
+            try await self.startVPNTunnel()
+        }
     }
 
     /// `updateCapture` with the failure published instead of thrown.
@@ -123,7 +176,7 @@ public final class Tuberose: ObservableObject {
     }
 
     /// Starts capture on foreground when the user asked for it. `connect` exists for tests.
-    func autoConnect(connect: (@MainActor () async throws -> Void)? = nil) async {
+    func autoConnect(connect override: (@MainActor () async throws -> Void)? = nil) async {
         guard activateOnForeground, isConsentGranted, !isUpdatingConnection else { return }
         // A plugin the user revoked may still hold its grant, so nothing reconnects on its own.
         guard !pendingRevocations.hasPending else {
@@ -132,9 +185,12 @@ public final class Tuberose: ObservableObject {
         }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        // Read again: at launch the observed status may not be loaded yet.
+        let status = await vpn.current()
+        guard !status.isCaptureRunning, status != .disconnecting else { return }
         await reportingConnectionFailure {
-            if let connect {
-                try await connect()
+            if let override {
+                try await override()
             } else {
                 try await self.startVPNTunnel()
             }
@@ -169,6 +225,8 @@ public final class Tuberose: ObservableObject {
         lastConnectionError = nil
         lastProcessedRecordDate = [:]
         stopVPNTunnel()
+        lastDisconnectError = nil
+        diagnostics.clear()
         // The certificate server and the tunnel watch the shared consent and close themselves.
         tokens = []
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
@@ -284,40 +342,22 @@ extension Tuberose {
         if let firstError { throw firstError }
     }
 
-    /// Deletes the capture history and all stored tokens.
+    /// Deletes the capture history, plugin diagnostics and all stored tokens.
     func clearAllCapturedData(in context: ModelContext? = nil) async throws {
+        diagnostics.clear()
         try await clearAllHistory(in: context)
         try clearAllStoredTokens()
     }
 
-    /// Deletes the capture history only; stored tokens are kept. Nothing is removed if any part fails.
+    /// Deletes the capture history only; stored tokens are kept. Batches already saved stay deleted if a later one fails.
     func clearAllHistory(in context: ModelContext? = nil) async throws {
         let container = try context?.container ?? historyContainer()
+        // Also after a failure, which may have deleted a part.
+        defer { historyRevision += 1 }
         try await Task.detached(priority: .userInitiated) {
-            try Self.deleteHistory(in: ModelContext(container))
+            try HistoryEraser.deleteAll(in: container)
         }.value
         lastProcessedRecordDate = [:]
-    }
-
-    private nonisolated static func deleteHistory(in context: ModelContext) throws {
-        context.autosaveEnabled = false
-        do {
-            // Delete the leaves explicitly too: they hold the secrets and may have lost their parent.
-            try deleteAll(RecordGroup.self, in: context)
-            try deleteAll(Record.self, in: context)
-            try deleteAll(HTTP.Request.self, in: context)
-            try deleteAll(HTTP.Response.self, in: context)
-            try context.save()
-        } catch {
-            context.rollback()
-            throw error
-        }
-    }
-
-    private nonisolated static func deleteAll<Model: PersistentModel>(_: Model.Type, in context: ModelContext) throws {
-        for model in try context.fetch(FetchDescriptor<Model>()) {
-            context.delete(model)
-        }
     }
 }
 

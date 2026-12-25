@@ -22,12 +22,14 @@ struct HomeView: View {
     @State private var deletionError: String?
     @State private var recordingError: String?
     @State private var showRecordingError = false
+    /// Hidden on this screen only; the tunnel's report stays until it records an exchange again.
+    @State private var acknowledgedRecordingError: String?
 
     var body: some View {
         List(content: {
             ForEach(groups, content: { group in
                 NavigationLink(destination: {
-                    RecordsView(group: group)
+                    RecordsView(host: group.host)
                 }, label: {
                     HStack(content: {
                         Label(title: {
@@ -56,7 +58,7 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showCaptureSetup) {
             FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
-                            startCapture: { try await client.startVPNTunnel() })
+                            startCapture: { try await client.startCapture() })
                 .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
@@ -76,7 +78,7 @@ struct HomeView: View {
         }
         .onAppear(perform: reloadRecordingError)
         .onChange(of: scenePhase) { reloadRecordingError() }
-        .onChange(of: client.isConnected) { reloadRecordingError() }
+        .onChange(of: client.vpnStatus) { reloadRecordingError() }
         .navigationTitle(Text("TITLE_HOME"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(content: {
@@ -100,7 +102,7 @@ struct HomeView: View {
                 })
             })
             ToolbarItem(placement: .topBarTrailing) {
-                if recordingError != nil {
+                if let recordingError, recordingError != acknowledgedRecordingError {
                     recordingErrorButton
                 }
             }
@@ -119,7 +121,7 @@ struct HomeView: View {
                   systemImage: client.isConnected ? "stop.circle.fill" : "play.circle")
                 .labelStyle(.titleAndIcon)
         }
-        .disabled(client.isUpdatingConnection)
+        .disabled(client.isCaptureControlDisabled)
         .accessibilityIdentifier("home.capture")
     }
 
@@ -133,11 +135,11 @@ struct HomeView: View {
         .accessibilityLabel(Text("Recording Problem"))
         .accessibilityIdentifier("home.recordingError")
         .confirmationDialog("Recording Problem", isPresented: $showRecordingError, titleVisibility: .visible) {
-            Button("Retry", action: retryRecording)
-            Button("Dismiss") {
-                ProxyRecorder.clearRecordingError()
-                recordingError = nil
+            // Only a restart can make the tunnel try again, so nothing is offered while it is not running.
+            if client.isConnected {
+                Button("Restart Capture", action: restartCapture)
             }
+            Button("Dismiss") { acknowledgedRecordingError = recordingError }
         } message: {
             Text(recordingErrorMessage)
         }
@@ -154,16 +156,13 @@ struct HomeView: View {
 
     private func reloadRecordingError() {
         recordingError = ProxyRecorder.lastRecordingError()
+        // Once the tunnel recorded again, a later failure is news.
+        if recordingError == nil { acknowledgedRecordingError = nil }
     }
 
-    /// Clears the report once the store opens again; a tunnel that still cannot record reports anew.
-    private func retryRecording() {
-        guard (try? client.historyContainer()) != nil else {
-            recordingError = "store_unavailable"
-            return
-        }
-        ProxyRecorder.clearRecordingError()
-        reloadRecordingError()
+    private func restartCapture() {
+        acknowledgedRecordingError = recordingError
+        Task { await client.restartCapture() }
     }
 
     private var emptyState: some View {
