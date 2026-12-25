@@ -108,12 +108,114 @@ final class SharedStorageRecoveryTests: XCTestCase {
         XCTAssertTrue(controller.isActive(id))
     }
 
+    func testAnUnreadListRevokesNothingByItself() async throws {
+        let id = try activatePlugin()
+        let controller = try controller()
+        await controller.start()
+        await controller.retryPendingRevocations()
+
+        container.url = activationURL
+        await controller.refreshSharedStorageAvailability()
+
+        XCTAssertTrue(controller.isActive(id))
+        XCTAssertFalse(controller.needsRevocationReconciliation)
+    }
+
+    func testARevocationWrittenWithoutTheContainerBlocksUntilItIsDurable() async throws {
+        let id = try activatePlugin()
+        let pending = try PendingRevocationStore(fileURL: XCTUnwrap(pendingURL), defaults: defaults)
+        try pending.insert("earlier|revision")
+        let controller = try controller()
+        await controller.start()
+
+        let revoked = await controller.revokeActivation(id: id)
+
+        XCTAssertFalse(revoked)
+        XCTAssertTrue(defaults.bool(forKey: PendingRevocationStore.writeFailedKey))
+        let (container, pendingURL) = try (container, XCTUnwrap(pendingURL))
+        let shared = PendingRevocationStore(resolvingFileURL: { container.url == nil ? nil : pendingURL }, defaults: defaults)
+        XCTAssertTrue(shared.hasPending)
+        XCTAssertTrue(shared.blocks("never-listed"), "No plugin may run")
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = Tuberose(
+            store: SSLProxyingListStore(defaults: fixture.preferences), storage: fixture.storage,
+            consentStore: fixture.consentStore, preferences: fixture.preferences, pendingRevocations: shared,
+            diagnostics: fixture.diagnostics, vpn: fixture.vpn.source, observeLifecycle: false,
+        )
+        tuberose.activateOnForeground = true
+        var attempts = 0
+        await tuberose.autoConnect { attempts += 1 }
+        XCTAssertEqual(attempts, 0)
+        XCTAssertNotNil(tuberose.lastConnectionError)
+
+        await controller.retryPendingRevocations()
+
+        XCTAssertTrue(defaults.bool(forKey: PendingRevocationStore.writeFailedKey))
+        XCTAssertTrue(controller.needsRevocationReconciliation)
+        XCTAssertEqual(controller.pendingRevocations, [id])
+        XCTAssertEqual(try pending.load(), ["earlier|revision"], "The unread list is left as it was")
+
+        container.url = activationURL
+        await controller.refreshSharedStorageAvailability()
+
+        XCTAssertFalse(controller.isActive(id))
+        XCTAssertTrue(controller.pendingRevocations.isEmpty)
+        XCTAssertFalse(controller.needsRevocationReconciliation)
+        XCTAssertFalse(defaults.bool(forKey: PendingRevocationStore.writeFailedKey))
+        XCTAssertEqual(try pending.load(), [])
+        await tuberose.autoConnect { attempts += 1 }
+        XCTAssertEqual(attempts, 1)
+    }
+
+    /// Nothing is left to revoke, yet the list itself has not been replaced.
+    func testAWriteFailureOutlivesARevocationWhileTheListCannotBeReached() async throws {
+        let id = try activatePlugin()
+        let controller = try controller()
+        container.url = activationURL
+        await controller.start()
+        container.url = nil
+
+        let revoked = await controller.revokeActivation(id: id)
+        XCTAssertTrue(revoked)
+        XCTAssertTrue(defaults.bool(forKey: PendingRevocationStore.writeFailedKey))
+        await controller.retryPendingRevocations()
+
+        XCTAssertTrue(controller.pendingRevocations.isEmpty)
+        XCTAssertTrue(defaults.bool(forKey: PendingRevocationStore.writeFailedKey))
+        XCTAssertTrue(controller.needsRevocationReconciliation)
+
+        container.url = activationURL
+        await controller.retryPendingRevocations()
+
+        XCTAssertFalse(defaults.bool(forKey: PendingRevocationStore.writeFailedKey))
+        XCTAssertFalse(controller.needsRevocationReconciliation)
+    }
+
+    func testEveryWriteWithoutTheContainerThrowsAndFlags() throws {
+        let store = PendingRevocationStore(resolvingFileURL: { nil }, defaults: defaults)
+        XCTAssertFalse(store.hasWriteFailure)
+
+        for write in [{ try store.insert("a") }, { try store.remove("a") }, { try store.replace([]) }] {
+            store.clearWriteFailure()
+            XCTAssertThrowsError(try write()) {
+                XCTAssertEqual($0 as? PendingRevocationStoreError, .sharedContainerUnavailable)
+            }
+            XCTAssertTrue(store.hasWriteFailure)
+        }
+        store.clearWriteFailure()
+        XCTAssertThrowsError(try store.load()) {
+            XCTAssertEqual($0 as? PendingRevocationStoreError, .sharedContainerUnavailable)
+        }
+        XCTAssertTrue(store.hasPending)
+        XCTAssertTrue(store.blocks("a"))
+    }
+
     func testARevocationOnDiskIsAppliedOnceTheContainerIsReachable() async throws {
         let id = try activatePlugin()
         try PendingRevocationStore(fileURL: pendingURL, defaults: defaults).insert(id)
         let controller = try controller()
         await controller.start()
-        XCTAssertFalse(controller.needsRevocationReconciliation)
+        XCTAssertTrue(controller.needsRevocationReconciliation, "An unread list is not an empty one")
 
         container.url = activationURL
         await controller.refreshSharedStorageAvailability()
@@ -147,10 +249,11 @@ final class SharedStorageRecoveryTests: XCTestCase {
         let (container, pendingURL) = try (container, XCTUnwrap(pendingURL))
         let store = PendingRevocationStore(resolvingFileURL: { container.url == nil ? nil : pendingURL }, defaults: defaults)
         try PendingRevocationStore(fileURL: pendingURL, defaults: defaults).insert("on disk")
-        XCTAssertFalse(store.blocks("on disk"))
+        XCTAssertTrue(store.blocks("never-listed"), "An unreachable list blocks everything")
 
         container.url = activationURL
 
+        XCTAssertFalse(store.blocks("never-listed"))
         XCTAssertTrue(store.blocks("on disk"))
         try store.insert("added")
         XCTAssertEqual(try store.load(), ["on disk", "added"])

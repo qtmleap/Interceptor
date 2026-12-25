@@ -25,7 +25,6 @@ struct HomeView: View {
     @State private var toast: FeedbackToast?
     @State private var isPresented: Bool = false
     @State private var showCaptureSetup = false
-    @State private var deletionError: String?
     @State private var showRecordingError = false
     /// Hidden on this screen only; the tunnel's report stays until it records an exchange again.
     @State private var acknowledgedRecordingError: String?
@@ -91,11 +90,6 @@ struct HomeView: View {
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
                 .pendingErrorAlert(.sheet)
-        }
-        .alert("Unable to Delete", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(verbatim: deletionError ?? "")
         }
         .alert(client.connectionErrorKind.title, isPresented: Binding(
             get: { client.lastConnectionError != nil },
@@ -257,14 +251,8 @@ struct HomeView: View {
     }
 
     private func clearHistory() {
-        Task {
-            do {
-                try await client.clearAllHistory(in: modelContext)
-            } catch {
-                SwiftyLogger.error("Failed to delete records: \(error)")
-                deletionError = error.localizedDescription
-            }
-        }
+        // A failure is kept and shown by `pendingErrorAlert`: the user may have moved on by then.
+        Task { await client.deleteHistoryReportingFailure(in: modelContext) }
     }
 }
 

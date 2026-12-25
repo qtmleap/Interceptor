@@ -49,6 +49,8 @@ final class AutomationController {
     @ObservationIgnored private let pendingRevocationStore: PendingRevocationStore?
     /// Which revisions were pending is not known: the list is unreadable or a write of it failed earlier.
     @ObservationIgnored private var hasUnknownRevocations = false
+    /// The list could not be located, so it is still to be read. Unlike an unknown one, it has lost nothing.
+    @ObservationIgnored private var isRevocationListUnread = false
     private var activationErrorPreservesStore = false
     private let hasCaptureConsent: @Sendable () -> Bool
     private let stopCapture: @MainActor () -> Void
@@ -95,7 +97,11 @@ final class AutomationController {
     private func loadPersistedRevocations() {
         do {
             try pendingRevocations.formUnion(pendingRevocationStore?.load() ?? [])
+            isRevocationListUnread = false
+        } catch PendingRevocationStoreError.sharedContainerUnavailable {
+            isRevocationListUnread = true
         } catch {
+            isRevocationListUnread = false
             hasUnknownRevocations = true
         }
         // An earlier process may have lost an entry that never reached the list.
@@ -303,7 +309,8 @@ final class AutomationController {
     }
 
     var needsRevocationReconciliation: Bool {
-        hasUnknownRevocations || !pendingRevocations.isEmpty || pendingRevocationStore?.hasWriteFailure == true
+        isRevocationListUnread || hasUnknownRevocations || !pendingRevocations.isEmpty
+            || pendingRevocationStore?.hasWriteFailure == true
     }
 
     /// Run again on each return to the app; Auto Connect and plugins stay blocked until it succeeds.
@@ -324,6 +331,7 @@ final class AutomationController {
     }
 
     private func reconcilePersistedRevocations() async {
+        if isRevocationListUnread { loadPersistedRevocations() }
         // Without the shared container the grants read as none, which settles nothing.
         if hasUnknownRevocations, installationAvailable, let granted = activationSnapshot?.revisions.map(\.revisionID) {
             // Which revisions were pending is unknown, so every grant is revoked and needs approval again.

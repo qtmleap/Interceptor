@@ -187,4 +187,21 @@ final class CaptureFailureVisibilityTests: XCTestCase {
 
         XCTAssertEqual(try ModelContext(fixture.container).fetchCount(FetchDescriptor<Record>()), 0)
     }
+
+    func testAClearHistoryFailureFromHomeIsKeptUntilAcknowledged() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose()
+
+        await tuberose.deleteHistoryReportingFailure(in: fixture.context)
+        XCTAssertNil(tuberose.nextPendingError)
+
+        fixture.failures.clearError = ClearFailure()
+        await tuberose.deleteHistoryReportingFailure(in: fixture.context)
+
+        let error = try XCTUnwrap(tuberose.nextPendingError)
+        XCTAssertEqual(error.source, .dataErasure)
+        XCTAssertTrue(error.message.contains("The failure log is locked"))
+        tuberose.acknowledgePendingError(id: error.id)
+        XCTAssertNil(tuberose.nextPendingError)
+    }
 }

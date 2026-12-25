@@ -81,7 +81,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: qtmleap/Mudmouth
-          ref: e705005cee85dfd26a8d55210b15832e3d1158cd
+          ref: 25fcb67aa8501e51db1708482fcd32c21a835317
           path: Mudmouth
           persist-credentials: false
       - name: Verify the Xcode toolchain

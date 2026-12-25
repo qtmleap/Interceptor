@@ -3,6 +3,7 @@ import Foundation
 import Mudmouth
 import os
 import SwiftData
+import SwiftyLogger
 import UIKit
 
 /// Erasing captured data, and following what the tunnel writes to the history.
@@ -46,6 +47,16 @@ extension Tuberose {
         } catch {
             pendingDataErasureError = error.localizedDescription
             return false
+        }
+    }
+
+    /// `clearAllHistory` for the screens, with the failure kept until acknowledged.
+    func deleteHistoryReportingFailure(in context: ModelContext? = nil) async {
+        do {
+            try await clearAllHistory(in: context)
+        } catch {
+            SwiftyLogger.error("Failed to delete records: \(error)")
+            pendingDataErasureError = error.localizedDescription
         }
     }
 

@@ -1,13 +1,18 @@
 import Foundation
 
+enum PendingRevocationStoreError: Error, Equatable {
+    /// The list cannot be located, so it is neither empty nor written.
+    case sharedContainerUnavailable
+}
+
 /// Plugin revisions whose revocation could not be written. The app records them; the tunnel and Auto Connect treat
 /// every listed revision as revoked until reconciliation removes it.
 struct PendingRevocationStore: Sendable {
     /// Set when the list itself could not be written. The list is then not trustworthy, so everything is blocked.
     static let writeFailedKey = "pendingRevocationWriteFailed"
 
-    /// `nil` without an App Group container, where no plugin can run either. Asked on every use, because the container
-    /// can become reachable after launch.
+    /// `nil` without an App Group container, where nothing can be read or written. Asked on every use, because the
+    /// container can become reachable after launch.
     var fileURL: URL? {
         resolveFileURL()
     }
@@ -16,7 +21,7 @@ struct PendingRevocationStore: Sendable {
     /// App Group defaults, so the tunnel sees the flag. `UserDefaults` is thread-safe but not annotated `Sendable`.
     private nonisolated(unsafe) let defaults: UserDefaults
 
-    init(fileURL: URL?, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard) {
+    init(fileURL: URL, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard) {
         self.init(resolvingFileURL: { fileURL }, defaults: defaults)
     }
 
@@ -43,7 +48,7 @@ struct PendingRevocationStore: Sendable {
         })
     }
 
-    /// Fails closed: an unreadable list is not an empty one.
+    /// Fails closed: an unreadable or unreachable list is not an empty one.
     var hasPending: Bool {
         hasWriteFailure || (try? load())?.isEmpty != true
     }
@@ -53,13 +58,14 @@ struct PendingRevocationStore: Sendable {
         hasWriteFailure || (try? load())?.contains(id) != false
     }
 
-    /// Throws when the file exists but cannot be read or decoded.
+    /// Empty only when the container is there and holds no list. Throws when the container is unavailable, or the file
+    /// cannot be read or decoded.
     func load() throws -> Set<String> {
         try load(from: fileURL)
     }
 
     private func load(from fileURL: URL?) throws -> Set<String> {
-        guard let fileURL else { return [] }
+        guard let fileURL else { throw PendingRevocationStoreError.sharedContainerUnavailable }
         do {
             return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: fileURL))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
@@ -102,7 +108,7 @@ struct PendingRevocationStore: Sendable {
 
     /// Atomic, so the tunnel never reads a partial list.
     private func write(_ ids: Set<String>, to fileURL: URL?) throws {
-        guard let fileURL else { return }
+        guard let fileURL else { throw PendingRevocationStoreError.sharedContainerUnavailable }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var options: Data.WritingOptions = [.atomic]
         #if os(iOS)

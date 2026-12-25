@@ -101,11 +101,13 @@ struct RecordsView: View {
     }
 
     var body: some View {
-        let records = Self.filteredRecords(phase.value ?? [], query: searchText)
+        // A blank query is no search, here as in the filter.
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let records = Self.filteredRecords(phase.value ?? [], query: query)
         // A search is over the recorded requests, so failures step aside.
-        let failureCount = searchText.isEmpty ? recentFailures.failures.count : 0
+        let failureCount = query.isEmpty ? recentFailures.failures.count : 0
         // With nothing else to show, the overlay says it instead.
-        let showsFailureError = searchText.isEmpty && recentFailures.error != nil && !(records.isEmpty && failureCount == 0)
+        let showsFailureError = query.isEmpty && recentFailures.error != nil && !(records.isEmpty && failureCount == 0)
         List(content: {
             if showsFailureError {
                 RecentFailuresErrorRow { attempt += 1 }
@@ -128,7 +130,7 @@ struct RecordsView: View {
         })
         .listStyle(.plain)
         // The empty state would cover the link to the failures, which are something to show.
-        .overlay { status(isEmpty: records.isEmpty && failureCount == 0) }
+        .overlay { status(isEmpty: records.isEmpty && failureCount == 0, query: query) }
         // Runs on appear, and again after a return to the app, a change of the history or a retry.
         .coalescedReload(revision: client.historyRevision,
                          restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
@@ -143,13 +145,13 @@ struct RecordsView: View {
     }
 
     @ViewBuilder
-    private func status(isEmpty: Bool) -> some View {
+    private func status(isEmpty: Bool, query: String) -> some View {
         switch phase {
             case .loading:
                 ProgressView()
             case .loaded:
-                if isEmpty, !searchText.isEmpty {
-                    ContentUnavailableView.search(text: searchText)
+                if isEmpty, !query.isEmpty {
+                    ContentUnavailableView.search(text: query)
                 } else if isEmpty, let error = recentFailures.error {
                     LoadFailureView(title: "Unable to Load Recent Failures", error: error) { attempt += 1 }
                 } else if isEmpty {
