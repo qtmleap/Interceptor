@@ -20,6 +20,9 @@ final class HistoryStorage {
         case refused
     }
 
+    /// The app's store. Auto Connect also asks it whether recovery is in progress.
+    static let shared = HistoryStorage()
+
     private(set) var state = State.idle
     private(set) var container: ModelContainer?
     private(set) var failure: String?
@@ -42,7 +45,11 @@ final class HistoryStorage {
 
     init(
         open: @escaping @MainActor () throws -> ModelContainer = { try ModelContainer.openShared() },
-        reset: @escaping @MainActor () throws -> Void = { try ModelContainer.resetSharedStore() },
+        reset: @escaping @MainActor () throws -> Void = {
+            try ModelContainer.resetSharedStore()
+            // Kept apart from the store, but part of the history all the same.
+            ProxyRecorder.clearRecentFailures()
+        },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
         checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { await Mudmouth.default.queryVPNStatus() },

@@ -147,6 +147,22 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(entries.first?.lastAt, later)
     }
 
+    /// The writer queue is held back so the event is still unprocessed when the clear runs.
+    func testAnEventSubmittedBeforeAClearIsErasedEvenWhenItIsProcessedAfterwards() throws {
+        let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStoreTests")
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, queue: queue)
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        queue.suspend()
+        tunnel.record(subject("a.example.com"), .failed)
+        let cleared = Result { try app.clear() }
+        queue.resume()
+        try cleared.get()
+
+        tunnel.flush()
+
+        XCTAssertTrue(app.entries().isEmpty)
+    }
+
     func testErasureFailuresAreThrownButNothingToEraseIsNot() throws {
         XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: nil).clear())
         XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: fileURL).clear())

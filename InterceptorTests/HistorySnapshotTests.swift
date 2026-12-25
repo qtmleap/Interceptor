@@ -55,6 +55,7 @@ final class HistorySnapshotTests: XCTestCase {
         let summaries = try RecordSummary.load(host: host, in: app)
         let first = try XCTUnwrap(summaries.first)
         let detail = try XCTUnwrap(RecordDetail.load(id: first.id, in: app))
+        XCTAssertTrue(try RecordDetail.exists(id: first.id, in: app))
         try HistoryEraser.deleteAll(in: tunnel)
 
         XCTAssertEqual(summaries.count, 4)
@@ -63,6 +64,7 @@ final class HistorySnapshotTests: XCTestCase {
         XCTAssertEqual(detail.responseBody?.data, Data("body".utf8))
         XCTAssertFalse(detail.requestHeaders.isEmpty)
         XCTAssertNil(try RecordDetail.load(id: first.id, in: app))
+        XCTAssertFalse(try RecordDetail.exists(id: first.id, in: app), "An open detail screen learns of the deletion")
         XCTAssertTrue(try RecordSummary.load(host: host, in: app).isEmpty)
     }
 

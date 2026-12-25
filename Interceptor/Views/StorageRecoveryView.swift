@@ -16,6 +16,12 @@ struct StorageRecoveryView: View {
         } description: {
             Text(verbatim: storage.failure ?? "")
         } actions: {
+            // Offered for as long as the tunnel is up, including while it is still connecting.
+            if client.isCaptureRunning {
+                Button("Stop Capture") { Task { await client.stopCaptureDuringRecovery() } }
+                    .disabled(client.isUpdatingConnection)
+                    .accessibilityIdentifier("storage.stopCapture")
+            }
             Button("Retry") { storage.retry() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!storage.canRetry)
@@ -27,6 +33,14 @@ struct StorageRecoveryView: View {
             deleteTokensButton
         }
         .feedbackToast($toast)
+        .alert(client.connectionErrorKind.title, isPresented: Binding(
+            get: { client.lastConnectionError != nil },
+            set: { if !$0 { client.lastConnectionError = nil } },
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: client.lastConnectionError ?? "")
+        }
         .alert("STORAGE_RESET_CAPTURE_ACTIVE", isPresented: $isCaptureStillActive) {
             Button("OK", role: .cancel) {}
         }

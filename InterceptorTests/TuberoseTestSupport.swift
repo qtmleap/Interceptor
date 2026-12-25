@@ -125,6 +125,19 @@ final class FakeVPN {
     }
 }
 
+final class FakeFailures: @unchecked Sendable {
+    private let lock = NSLock()
+    private var clearCount = 0
+
+    var clears: Int {
+        lock.withLock { clearCount }
+    }
+
+    var source: CaptureFailureSource {
+        CaptureFailureSource(recent: { [] }, clear: { [self] in lock.withLock { clearCount += 1 } })
+    }
+}
+
 /// Isolated dependencies for one test. The teardown block keeps the container alive until the test ends.
 @MainActor
 final class TuberoseFixture {
@@ -141,6 +154,8 @@ final class TuberoseFixture {
         flushDelay: 60,
     )
     let vpn = FakeVPN()
+    /// Stands in for the failures the tunnel keeps in the App Group.
+    let failures = FakeFailures()
 
     var context: ModelContext {
         container.mainContext
@@ -159,7 +174,11 @@ final class TuberoseFixture {
         testCase.addTeardownBlock { @MainActor in self.removeSuites() }
     }
 
-    func makeTuberose(consentStore: UserDefaults? = nil, observeLifecycle: Bool = false) -> Tuberose {
+    func makeTuberose(
+        consentStore: UserDefaults? = nil, observeLifecycle: Bool = false,
+        requestStop: (@MainActor () async throws -> Void)? = nil,
+        isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },
+    ) -> Tuberose {
         let tuberose = Tuberose(
             store: SSLProxyingListStore(defaults: preferences),
             storage: storage,
@@ -171,6 +190,9 @@ final class TuberoseFixture {
             stopWaiter: vpn.waiter,
             connect: { self.vpn.connect() },
             disconnect: { self.vpn.disconnect() },
+            requestStop: requestStop,
+            isStorageRecoveryActive: isStorageRecoveryActive,
+            captureFailures: failures.source,
             observeLifecycle: observeLifecycle,
         )
         tuberose.useHistoryContainer(container)

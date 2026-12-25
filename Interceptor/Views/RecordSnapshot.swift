@@ -125,6 +125,11 @@ struct RecordDetail: Equatable, Sendable {
     let responseCookies: [DisplayParameter]
     let responseBody: CapturedBody?
 
+    /// Asks the store without reading the record or its bodies.
+    static func exists(id: UUID, in container: ModelContainer) throws -> Bool {
+        try ModelContext(container).fetchCount(FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })) > 0
+    }
+
     /// `nil` once the record was pruned or deleted.
     static func load(id: UUID, in container: ModelContainer) throws -> RecordDetail? {
         var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })

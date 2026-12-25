@@ -6,8 +6,15 @@
 //
 
 @testable import Interceptor
+import Mudmouth
 import NetworkExtension
 import XCTest
+
+@MainActor
+private final class StopProbe {
+    weak var tuberose: Tuberose?
+    var wasPending = false
+}
 
 @MainActor
 final class CaptureStateTests: XCTestCase {
@@ -92,5 +99,80 @@ final class CaptureStateTests: XCTestCase {
         fixture.vpn.status = .disconnected
         await tuberose.vpnStatusDidChange()
         XCTAssertNil(tuberose.lastDisconnectError, "Stopping here is expected")
+    }
+
+    func testStopStaysPendingUntilTheTunnelIsDown() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let probe = StopProbe()
+        let tuberose = fixture.makeTuberose(requestStop: { probe.wasPending = probe.tuberose?.isCaptureControlDisabled == true })
+        probe.tuberose = tuberose
+        fixture.vpn.status = .connected
+        fixture.vpn.pending = [.connected, .disconnecting, .disconnected]
+
+        try await tuberose.updateCapture(enabled: false)
+
+        XCTAssertTrue(probe.wasPending)
+        XCTAssertEqual(fixture.vpn.reads, 3)
+        XCTAssertFalse(tuberose.isUpdatingConnection)
+        XCTAssertNil(tuberose.lastConnectionError)
+    }
+
+    func testAStopThatThrowsIsReported() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose(requestStop: { throw Dropped() })
+        fixture.vpn.status = .connected
+
+        await assertThrowsErrorAsync { try await tuberose.updateCapture(enabled: false) }
+
+        XCTAssertEqual(tuberose.lastConnectionError, "The tunnel dropped")
+        XCTAssertEqual(tuberose.connectionErrorKind, .stop)
+        XCTAssertFalse(tuberose.isUpdatingConnection)
+        XCTAssertTrue(tuberose.isExpectingCapture, "Still running, so a later drop is news")
+    }
+
+    func testATunnelThatStaysUpAfterStopIsReported() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose()
+        fixture.vpn.status = .connected
+
+        await tuberose.setCapture(enabled: false)
+
+        XCTAssertNotNil(tuberose.lastConnectionError)
+        XCTAssertEqual(tuberose.connectionErrorKind, .stop)
+    }
+
+    func testTheRecoveryStopAlsoWorksWhileConnecting() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose()
+        fixture.vpn.status = .connecting
+        fixture.vpn.pending = [.disconnected]
+
+        await tuberose.stopCaptureDuringRecovery()
+
+        XCTAssertEqual(fixture.vpn.disconnects, 1)
+        XCTAssertNil(tuberose.lastConnectionError)
+    }
+
+    func testOnlyAMissingSetupOffersTheSetupFlow() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose()
+        tuberose.activateOnForeground = true
+
+        await tuberose.autoConnect { throw MudmouthError.certificateNotTrusted }
+        XCTAssertEqual(tuberose.connectionErrorKind, .startNeedsSetup)
+
+        await tuberose.autoConnect { throw NSError(domain: "Mudmouth", code: 1) }
+        XCTAssertEqual(tuberose.connectionErrorKind, .startNeedsSetup)
+
+        await tuberose.autoConnect { throw Dropped() }
+        XCTAssertEqual(tuberose.connectionErrorKind, .start)
+    }
+
+    func testRecentFailuresAreNarrowedToTheHostNewestFirst() {
+        let old = CaptureFailure(host: "A.example.com", reason: "aborted", date: Date(timeIntervalSince1970: 1))
+        let new = CaptureFailure(host: "a.example.com", reason: "upstream_502", date: Date(timeIntervalSince1970: 2))
+        let other = CaptureFailure(host: "b.example.com", reason: "aborted")
+
+        XCTAssertEqual(RecentFailuresSection.failures([old, other, new], host: "a.example.com"), [new, old])
     }
 }

@@ -35,7 +35,7 @@ struct Interceptor: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     private let tuberose = Tuberose.default
     @State private var automation = AutomationController.live()
-    @State private var storage = HistoryStorage()
+    @State private var storage = HistoryStorage.shared
 
     init() {
         appDelegate.tuberose = tuberose

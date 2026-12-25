@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Mudmouth
 import os
 import SwiftData
 import UIKit
@@ -26,8 +27,11 @@ extension Tuberose {
         if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
     }
 
-    /// Deletes the capture history only; stored tokens are kept. Batches already saved stay deleted if a later one fails.
+    /// Deletes the capture history and recent failures only; stored tokens are kept. Batches already saved stay deleted
+    /// if a later one fails.
     func clearAllHistory(in context: ModelContext? = nil) async throws {
+        // First, so they go even when the history cannot be deleted.
+        captureFailures.clear()
         let container = try context?.container ?? historyContainer()
         let lockURL = historyLockURL
         // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
@@ -45,6 +49,17 @@ extension Tuberose {
         }.value
         forgetProcessedRecords()
     }
+}
+
+/// The exchanges that never completed, which the tunnel keeps beside the history; tests replace it.
+struct CaptureFailureSource: Sendable {
+    var recent: @Sendable () -> [CaptureFailure]
+    var clear: @Sendable () -> Void
+
+    static let live = CaptureFailureSource(
+        recent: { ProxyRecorder.recentFailures() },
+        clear: { ProxyRecorder.clearRecentFailures() },
+    )
 }
 
 /// What `clearAllCapturedData` could not delete.

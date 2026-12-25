@@ -113,39 +113,51 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
 
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.
     private func submitDeferred(_ runs: [DeferredRun], host: String, initialIntents: [AttributedIntent]) {
-        let executor = fetchExecutor, transport = outboundTransport
         let subjects = runs.map { PluginDiagnosticSubject(host: host, pluginID: $0.revisionID) }
-        fetchDispatcher.submit(subjects: subjects) { [self] in
+        fetchDispatcher.submit(subjects: subjects) { [self] report in
             var intents = initialIntents
             for run in runs where !isRevocationPending(run.revisionID) {
-                try Task.checkCancellation()
-                let revisions: Set = [run.revisionID]
-                guard await isAuthorized(revisions) else { throw Failure.revoked }
-                let authorization: @Sendable () async -> Bool = { [self] in
-                    guard !Task.isCancelled else { return false }
-                    return await isAuthorized(revisions)
+                let subject = PluginDiagnosticSubject(host: host, pluginID: run.revisionID)
+                do {
+                    try await evaluate(run, intents: &intents)
+                    report(subject, nil)
+                } catch {
+                    // Blamed on this revision alone: earlier ones already succeeded and later ones never run.
+                    report(subject, error)
+                    throw error
                 }
-                let manifest = run.manifest
-                let output = try await withTaskCancellationHandler {
-                    try await executor.runV2(packageJSON: run.packageBytes, hook: run.hook, eventJSON: run.event,
-                                             configJSON: run.config)
-                    { request in
-                        let response = try await Self.fetch(request, manifest: manifest, via: transport, isAuthorized: authorization)
-                        // Revoked while the request was in flight: the reply never reaches the plugin.
-                        guard await authorization() else { throw Failure.revoked }
-                        return response
-                    }
-                } onCancel: { executor.cancel() }
-                guard await isAuthorized(revisions) else { throw Failure.revoked }
-                let fields = try Self.validate(output: output, manifest: run.manifest, revisionID: run.revisionID, intents: &intents)
-                // response.leave cannot mutate: any mutation is an invalid result.
-                guard fields["mutation"] == nil else { throw Failure.invalidResult }
             }
             // The complete result is validated before any send; authorization is rechecked first.
             try Task.checkCancellation()
             guard await isAuthorized() else { throw Failure.revoked }
             submit(intents)
         }
+    }
+
+    private func evaluate(_ run: DeferredRun, intents: inout [AttributedIntent]) async throws {
+        try Task.checkCancellation()
+        let executor = fetchExecutor, transport = outboundTransport
+        let revisions: Set = [run.revisionID]
+        guard await isAuthorized(revisions) else { throw Failure.revoked }
+        let authorization: @Sendable () async -> Bool = { [self] in
+            guard !Task.isCancelled else { return false }
+            return await isAuthorized(revisions)
+        }
+        let manifest = run.manifest
+        let output = try await withTaskCancellationHandler {
+            try await executor.runV2(packageJSON: run.packageBytes, hook: run.hook, eventJSON: run.event,
+                                     configJSON: run.config)
+            { request in
+                let response = try await Self.fetch(request, manifest: manifest, via: transport, isAuthorized: authorization)
+                // Revoked while the request was in flight: the reply never reaches the plugin.
+                guard await authorization() else { throw Failure.revoked }
+                return response
+            }
+        } onCancel: { executor.cancel() }
+        guard await isAuthorized(revisions) else { throw Failure.revoked }
+        let fields = try Self.validate(output: output, manifest: run.manifest, revisionID: run.revisionID, intents: &intents)
+        // response.leave cannot mutate: any mutation is an invalid result.
+        guard fields["mutation"] == nil else { throw Failure.invalidResult }
     }
 
     /// Maps a validated JS fetch onto the direct transport. Only origins and methods the approved manifest declares in

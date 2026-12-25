@@ -65,7 +65,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private let fileURL: URL?
     private let flushDelay: TimeInterval
     private let isRecordingAllowed: @Sendable () -> Bool
-    private let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility)
+    private let queue: DispatchQueue
     /// Outcomes not yet written, with the clear generation they were recorded in.
     private struct Buffered {
         let generation: Int
@@ -80,7 +80,12 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private var pending: [PluginDiagnosticSubject: Buffered] = [:]
     private var isFlushScheduled = false
 
-    init(fileURL: URL?, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true }) {
+    /// Tests inject `queue` to hold the writer back.
+    init(
+        fileURL: URL?, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true },
+        queue: DispatchQueue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility),
+    ) {
+        self.queue = queue
         self.fileURL = fileURL
         self.flushDelay = flushDelay
         self.isRecordingAllowed = isRecordingAllowed
@@ -103,20 +108,22 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         }
     }
 
-    /// Returns immediately; safe to call on an event loop.
+    /// Returns without writing anything; safe to call on an event loop. Only the small clear marker is read here:
+    /// an event submitted before a `clear` must keep the generation from before it, however late the queue gets to it.
     func record(_ subject: PluginDiagnosticSubject, _ outcome: PluginExecutionOutcome, at date: Date = .now) {
         let subject = PluginDiagnosticSubject(
             host: String(subject.host.prefix(253)),
             pluginID: subject.pluginID.map(Self.key(forRevision:)),
         )
+        guard let generation = try? readGeneration() else { return }
         queue.async { [self] in
-            guard let generation = try? readGeneration() else { return }
             let entry = PluginDiagnosticEntry(
                 host: subject.host, pluginID: subject.pluginID,
                 counts: [outcome.rawValue: 1], lastAt: date, lastOutcome: outcome,
             )
-            if pending[subject]?.generation == generation {
-                pending[subject]?.entry.merge(entry)
+            if let buffered = pending[subject], buffered.generation >= generation {
+                // One from before a clear that arrives after a later one is already erased.
+                if buffered.generation == generation { pending[subject]?.entry.merge(entry) }
             } else {
                 if pending[subject] == nil, pending.count >= Self.maxEntries,
                    let oldest = pending.min(by: { $0.value.entry.lastAt < $1.value.entry.lastAt })

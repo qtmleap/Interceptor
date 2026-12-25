@@ -56,10 +56,11 @@ final class HTTPPluginFetchProcessorTests: XCTestCase, @unchecked Sendable {
     }
 
     private func harness(leave: String, transport: FetchStubTransport,
-                         isRevocationPending: @escaping @Sendable (String) -> Bool = { _ in false }) async throws -> Harness
+                         isRevocationPending: @escaping @Sendable (String) -> Bool = { _ in false },
+                         revisionCount: Int = 1, diagnostics: PluginDiagnosticsRecorder? = nil) async throws -> Harness
     {
-        let package = try package(leave: leave)
-        let (store, revisions) = try await AutomationFixtures.activationContext(packages: [package],
+        let packages = try (0 ..< revisionCount).map { _ in try package(leave: leave) }
+        let (store, revisions) = try await AutomationFixtures.activationContext(packages: packages,
                                                                                 activationURL: directory.appendingPathComponent("active.json"))
         var snapshot = try await store.snapshot()
         for revision in revisions {
@@ -67,7 +68,8 @@ final class HTTPPluginFetchProcessorTests: XCTestCase, @unchecked Sendable {
         }
         let completions = FetchCompletions()
         let processor = HTTPPluginProcessor(store: store, snapshot: snapshot, hasCaptureConsent: { true }, outboundTransport: transport,
-                                            fetchObserver: { completions.append($0) }, isRevocationPending: isRevocationPending)
+                                            fetchObserver: { completions.append($0) }, isRevocationPending: isRevocationPending,
+                                            diagnostics: diagnostics)
         return Harness(processor: processor, store: store, completions: completions)
     }
 
@@ -307,5 +309,70 @@ final class HTTPPluginFetchProcessorTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(sent.host, "secondary.example.com")
         XCTAssertEqual(sent.path, "/profile")
         XCTAssertEqual(sent.headers, ["authorization": "Bearer fresh"])
+    }
+}
+
+/// Which revision a deferred run's outcome is recorded against.
+extension HTTPPluginFetchProcessorTests {
+    private func diagnosticsStore() -> PluginExecutionDiagnosticsStore {
+        let url = URL.temporaryDirectory.appending(path: "FetchDiagnostics-\(UUID().uuidString)/diagnostics.json")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        return PluginExecutionDiagnosticsStore(fileURL: url, flushDelay: 60)
+    }
+
+    func testASuccessAfterAFailureUpdatesTheRevisionsLastOutcome() async throws {
+        let store = diagnosticsStore()
+        let transport = FetchStubTransport { _ in .failed }
+        let harness = try await harness(leave: fetchScript(), transport: transport, diagnostics: { store.record($0, $1) })
+        defer { harness.processor.shutdown() }
+        _ = try await harness.processor.process(.responseLeave, request: request, response: response)
+        await awaitCompletion(harness, .failed)
+        XCTAssertEqual(store.entries().map(\.lastOutcome), [.failed])
+
+        transport.setHandler { _ in .response(status: 200, body: Data("{}".utf8)) }
+        // The slot is released just after the completion is observed.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        _ = try await harness.processor.process(.responseLeave, request: request, response: response)
+        await awaitCompletion(harness, .completed, count: 2)
+
+        let entry = try XCTUnwrap(store.entries().first)
+        XCTAssertNotNil(entry.pluginID)
+        XCTAssertEqual(entry.lastOutcome, .executed)
+        XCTAssertEqual(entry.counts, ["failed": 1, "executed": 1])
+    }
+
+    func testAPartialBatchFailureIsBlamedOnlyOnTheRevisionThatFailed() async throws {
+        let store = diagnosticsStore()
+        let transport = FetchStubTransport()
+        transport.setHandler { [weak transport] _ in
+            transport?.fetched.count == 2 ? .failed : .response(status: 200, body: Data("{}".utf8))
+        }
+        let harness = try await harness(leave: fetchScript(), transport: transport, revisionCount: 3,
+                                        diagnostics: { store.record($0, $1) })
+        defer { harness.processor.shutdown() }
+
+        _ = try await harness.processor.process(.responseLeave, request: request, response: response)
+        await awaitCompletion(harness, .failed)
+
+        XCTAssertEqual(transport.fetched.count, 2, "the third revision never runs")
+        let counts = store.entries().map(\.counts).sorted { $0.keys.sorted().joined() < $1.keys.sorted().joined() }
+        XCTAssertEqual(counts, [["executed": 1], ["failed": 1]])
+    }
+
+    func testAShutDownRunRecordsNothing() async throws {
+        let store = diagnosticsStore()
+        let transport = FetchStubTransport { _ in
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return .cancelled }
+            return .response(status: 200, body: Data())
+        }
+        let harness = try await harness(leave: fetchScript(), transport: transport, diagnostics: { store.record($0, $1) })
+        _ = try await harness.processor.process(.responseLeave, request: request, response: response)
+        await transport.waitUntilEntered(1)
+
+        harness.processor.shutdown()
+        let drained = await harness.processor.waitUntilStopped()
+
+        XCTAssertTrue(drained)
+        XCTAssertTrue(store.entries().isEmpty)
     }
 }

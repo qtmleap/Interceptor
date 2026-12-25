@@ -14,6 +14,8 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
 
     /// Test-only visibility; never receives bodies, tokens or secret-bearing errors.
     typealias Observer = @Sendable (Completion) -> Void
+    /// A running job reports each subject it finished; `nil` is success. Ignored once the job is cancelled or shut down.
+    typealias Reporter = @Sendable (PluginDiagnosticSubject, (any Error)?) -> Void
 
     private let lock = NSLock()
     private let observer: Observer?
@@ -40,7 +42,14 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
     /// `work` returns normally on success and throws on any failure; `CancellationError` maps to `.cancelled`.
     /// It must stop its own non-Task resources (the fetch executor) when its Task is cancelled.
     @discardableResult
-    func submit(subjects: [PluginDiagnosticSubject] = [], _ work: @escaping @Sendable () async throws -> Void) -> Bool {
+    func submit(_ work: @escaping @Sendable () async throws -> Void) -> Bool {
+        submit(subjects: []) { _ in try await work() }
+    }
+
+    /// `subjects` are only what a rejection is recorded against. An admitted job reports outcomes itself, because
+    /// only it knows which of them ran.
+    @discardableResult
+    func submit(subjects: [PluginDiagnosticSubject], reporting work: @escaping @Sendable (Reporter) async throws -> Void) -> Bool {
         let id = UUID()
         let (admitted, isBusy) = lock.withLock {
             guard !invalidated, active == nil else { return (false, !invalidated) }
@@ -49,23 +58,26 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
         }
         guard admitted else {
             if isBusy {
-                record(.rejectedBusy, for: subjects)
+                for subject in subjects {
+                    diagnostics?(subject, .rejectedBusy)
+                }
             }
             observer?(.rejected)
             return false
         }
         let job = Task { [self] in
+            let report: Reporter = { [self] subject, error in
+                guard !Task.isCancelled, isLive(id), !(error is CancellationError) else { return }
+                diagnostics?(subject, error.map(Self.outcome(for:)) ?? .executed)
+            }
             let completion: Completion
             do {
-                try await work()
+                try await work(report)
                 completion = Task.isCancelled || !isLive(id) ? .cancelled : .completed
             } catch is CancellationError {
                 completion = .cancelled
             } catch {
                 completion = Task.isCancelled || !isLive(id) ? .cancelled : .failed
-                if completion == .failed {
-                    record(Self.outcome(for: error), for: subjects)
-                }
             }
             finish(id, completion)
         }
@@ -94,12 +106,6 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
             case .timeout: .timedOut
             case .busy: .rejectedBusy
             default: .failed
-        }
-    }
-
-    private func record(_ outcome: PluginExecutionOutcome, for subjects: [PluginDiagnosticSubject]) {
-        for subject in subjects {
-            diagnostics?(subject, outcome)
         }
     }
 

@@ -146,6 +146,34 @@ final class HistoryRecoveryTests: XCTestCase {
         XCTAssertEqual(store.resets, 0)
     }
 
+    func testAutoConnectSkipsWhileStorageRecoveryIsActive() async throws {
+        let storage = makeStorage()
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose(isStorageRecoveryActive: { storage.state != .ready })
+        tuberose.activateOnForeground = true
+
+        await tuberose.autoConnect()
+        XCTAssertEqual(storage.state, .failed)
+        XCTAssertEqual(fixture.vpn.connects, 0)
+
+        store.failsToOpen = false
+        storage.retry()
+        await tuberose.autoConnect()
+        XCTAssertEqual(fixture.vpn.connects, 1)
+    }
+
+    /// Recovery can begin while the status is still being read.
+    func testAutoConnectChecksForRecoveryAgainAfterReadingTheStatus() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = fixture.makeTuberose(isStorageRecoveryActive: { fixture.vpn.reads > 0 })
+        tuberose.activateOnForeground = true
+
+        await tuberose.autoConnect()
+
+        XCTAssertEqual(fixture.vpn.reads, 1)
+        XCTAssertEqual(fixture.vpn.connects, 0)
+    }
+
     func testFailedResetCanBeRetried() async {
         let storage = makeStorage(reset: { throw OpenFailure() })
         let result = await storage.reset()

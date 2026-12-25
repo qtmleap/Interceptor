@@ -166,8 +166,8 @@ struct RecordView: View {
         self.recordID = recordID
     }
 
+    /// What restarts the load from the beginning. A change of the history only queues another one.
     private struct ReloadTrigger: Equatable {
-        let revision: Int
         let isActive: Bool
         let attempt: Int
     }
@@ -242,7 +242,9 @@ struct RecordView: View {
             .listStyle(.plain)
             .navigationBarTitleDisplayMode(.inline)
             // Runs on appear, and again after a return to the app, a change of the history or a retry.
-            .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active, attempt: attempt)) {
+            .coalescedReload(revision: client.historyRevision,
+                             restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
+            {
                 await reload()
             }
     }
@@ -278,6 +280,15 @@ struct RecordView: View {
         guard scenePhase == .active else { return }
         let (id, container) = (recordID, modelContext.container)
         do {
+            // The copy on screen never changes, so afterwards only ask whether the record is still there.
+            if case .loaded = phase {
+                let exists = try await Task.detached(priority: .userInitiated) {
+                    try RecordDetail.exists(id: id, in: container)
+                }.value
+                guard !Task.isCancelled else { return }
+                if !exists { phase = .unavailable }
+                return
+            }
             let detail = try await Task.detached(priority: .userInitiated) {
                 try RecordDetail.load(id: id, in: container)
             }.value

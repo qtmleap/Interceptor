@@ -66,12 +66,13 @@ struct RecordsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var client: Tuberose
     @State private var phase = LoadPhase<[RecordSummary]>.loading
+    @State private var failures: [CaptureFailure] = []
     @State private var attempt = 0
     @State private var searchText = ""
     @State private var toast: FeedbackToast?
 
+    /// What restarts the load from the beginning. A change of the history only queues another one.
     private struct ReloadTrigger: Equatable {
-        let revision: Int
         let isActive: Bool
         let attempt: Int
     }
@@ -101,7 +102,12 @@ struct RecordsView: View {
 
     var body: some View {
         let records = Self.filteredRecords(phase.value ?? [], query: searchText)
+        // A search is over the recorded requests, so failures step aside.
+        let shownFailures = searchText.isEmpty ? failures : []
         List(content: {
+            if !shownFailures.isEmpty {
+                RecentFailuresSection(failures: shownFailures)
+            }
             ForEach(records, content: { record in
                 NavigationLink(destination: {
                     RecordView(recordID: record.id)
@@ -111,9 +117,12 @@ struct RecordsView: View {
             })
         })
         .listStyle(.plain)
-        .overlay { status(isEmpty: records.isEmpty) }
+        // The empty state would cover the failures, which are something to show.
+        .overlay { status(isEmpty: records.isEmpty && shownFailures.isEmpty) }
         // Runs on appear, and again after a return to the app, a change of the history or a retry.
-        .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active, attempt: attempt)) {
+        .coalescedReload(revision: client.historyRevision,
+                         restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
+        {
             await reload()
         }
         .refreshable { await reload() }
@@ -145,7 +154,10 @@ struct RecordsView: View {
     private func reload() async {
         // The trigger also fires on the way out of the foreground.
         guard scenePhase == .active else { return }
-        let (host, container) = (host, modelContext.container)
+        let (host, container, source) = (host, modelContext.container, client.captureFailures)
+        let recentFailures = await Task.detached { RecentFailuresSection.failures(source.recent(), host: host) }.value
+        guard !Task.isCancelled else { return }
+        failures = recentFailures
         let worker = Task.detached(priority: .userInitiated) {
             try Self.sortedRecords(RecordSummary.load(host: host, in: container))
         }

@@ -14,6 +14,7 @@ struct VPNSetting: View {
     @EnvironmentObject private var client: Tuberose
     @AppStorage(CaptureAuthorization.key, store: CaptureAuthorization.defaults) private var consentVersion = 0
     @State private var connectionError: String?
+    @State private var connectionErrorKind = ConnectionErrorKind.start
 
     var body: some View {
         // Read here so the view observes the status.
@@ -24,7 +25,12 @@ struct VPNSetting: View {
                     Task {
                         do {
                             try await client.updateCapture(enabled: enabled)
-                        } catch { connectionError = error.localizedDescription }
+                        } catch {
+                            connectionErrorKind = enabled ? .start : .stop
+                            connectionError = error.localizedDescription
+                            // Shown here, so Home does not repeat it.
+                            client.lastConnectionError = nil
+                        }
                     }
                 }), label: {
                     Text("LABEL_VPN_IS_CONNECTED")
@@ -46,7 +52,7 @@ struct VPNSetting: View {
                 client.stopVPNTunnel()
             }
         }
-        .alert("Unable to Start Capture", isPresented: Binding(get: { connectionError != nil }, set: { if !$0 { connectionError = nil } })) {
+        .alert(connectionErrorKind.title, isPresented: Binding(get: { connectionError != nil }, set: { if !$0 { connectionError = nil } })) {
             Button("OK", role: .cancel) { connectionError = nil }
         } message: { Text(connectionError ?? "") }
     }

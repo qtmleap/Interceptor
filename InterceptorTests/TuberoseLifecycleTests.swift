@@ -260,6 +260,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(try verification.fetchCount(FetchDescriptor<HTTP.Response>()), 0)
         XCTAssertEqual(tuberose.tokens, [stored])
         XCTAssertEqual(fixture.storage.deleteCount, 0)
+        XCTAssertEqual(fixture.failures.clears, 1)
     }
 
     func testDeletionFailuresPropagateAfterTryingEveryHost() async throws {
@@ -309,5 +310,6 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertTrue(tuberose.tokens.isEmpty)
         XCTAssertTrue(fixture.storage.local.isEmpty)
         XCTAssertTrue(fixture.diagnostics.entries().isEmpty)
+        XCTAssertEqual(fixture.failures.clears, 1, "Recent failures go even when the history cannot")
     }
 }

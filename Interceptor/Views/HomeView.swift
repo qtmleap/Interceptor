@@ -26,8 +26,8 @@ struct HomeView: View {
     /// Hidden on this screen only; the tunnel's report stays until it records an exchange again.
     @State private var acknowledgedRecordingError: String?
 
+    /// What restarts the load from the beginning. A change of the history only queues another one.
     private struct ReloadTrigger: Equatable {
-        let revision: Int
         let isActive: Bool
         let attempt: Int
     }
@@ -59,7 +59,9 @@ struct HomeView: View {
         })
         .listStyle(.plain)
         .overlay { status }
-        .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active, attempt: attempt)) {
+        .coalescedReload(revision: client.historyRevision,
+                         restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
+        {
             await reload()
         }
         .refreshable {
@@ -79,10 +81,13 @@ struct HomeView: View {
         } message: {
             Text(verbatim: deletionError ?? "")
         }
-        .alert("Unable to Start Capture", isPresented: Binding(
+        .alert(client.connectionErrorKind.title, isPresented: Binding(
             get: { client.lastConnectionError != nil },
             set: { if !$0 { client.lastConnectionError = nil } },
         )) {
+            if client.connectionErrorKind == .startNeedsSetup {
+                Button("Set Up Capture") { showCaptureSetup = true }
+            }
             Button("OK", role: .cancel) {}
         } message: {
             Text(verbatim: client.lastConnectionError ?? "")
@@ -152,7 +157,7 @@ struct HomeView: View {
         .confirmationDialog("Recording Problem", isPresented: $showRecordingError, titleVisibility: .visible) {
             // Only a restart can make the tunnel try again, so nothing is offered while it is not running.
             if client.isConnected {
-                Button("Restart Capture", action: restartCapture)
+                Button("Restart Capture") { Task { await client.restartCapture() } }
             }
             Button("Dismiss") { acknowledgedRecordingError = client.recordingError }
         } message: {
@@ -165,13 +170,10 @@ struct HomeView: View {
         switch client.recordingError {
             case "store_unavailable": "RECORDING_ERROR_STORE_UNAVAILABLE"
             case "fetch_failed": "RECORDING_ERROR_FETCH_FAILED"
+            case "recording_overloaded": "RECORDING_ERROR_OVERLOADED"
+            case "retention_failed": "RECORDING_ERROR_RETENTION_FAILED"
             default: "RECORDING_ERROR_SAVE_FAILED"
         }
-    }
-
-    private func restartCapture() {
-        acknowledgedRecordingError = client.recordingError
-        Task { await client.restartCapture() }
     }
 
     private var canClearHistory: Bool {

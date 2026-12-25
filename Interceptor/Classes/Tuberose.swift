@@ -35,12 +35,18 @@ public final class Tuberose: ObservableObject {
     @Published
     private(set) var tokens: [AccessToken] = []
 
-    /// Why capture last failed to start; shown to the user until dismissed.
+    /// Why capture last failed to start or stop; shown to the user until dismissed.
     @Published
-    var lastConnectionError: String?
+    var lastConnectionError: String? {
+        didSet { connectionErrorKind = .start }
+    }
 
+    /// What `lastConnectionError` is about.
+    var connectionErrorKind = ConnectionErrorKind.start
+
+    /// Set only by the capture controls.
     @Published
-    private(set) var isUpdatingConnection = false
+    var isUpdatingConnection = false
 
     /// Why the tunnel went down without being asked to; shown until dismissed.
     @Published
@@ -66,16 +72,21 @@ public final class Tuberose: ObservableObject {
     /// Tests replace the lock shared with the tunnel; `nil` is the shared one.
     var historyLockURL: URL?
     var historyObservation: AnyCancellable?
-    private let pendingRevocations: PendingRevocationStore
+    let pendingRevocations: PendingRevocationStore
     private let storage: any TokenStorage
     private let consentStore: UserDefaults
     private var wasConsentGranted: Bool
     private var consentObservation: AnyCancellable?
     let diagnostics: PluginExecutionDiagnosticsStore
     let vpn: VPNStatusSource
-    private let stopWaiter: VPNStopWaiter
-    private let connect: (@MainActor () async throws -> Void)?
-    private let disconnect: (@MainActor () -> Void)?
+    let stopWaiter: VPNStopWaiter
+    let connect: (@MainActor () async throws -> Void)?
+    let disconnect: (@MainActor () -> Void)?
+    /// Tests replace the stop that can fail; `nil` falls back to `disconnect`, then to Mudmouth.
+    let requestStop: (@MainActor () async throws -> Void)?
+    /// Whether the history store is closed for recovery.
+    let isStorageRecoveryActive: @MainActor () -> Bool
+    let captureFailures: CaptureFailureSource
     /// The tunnel was up or starting, and nothing here has asked it to stop since.
     var isExpectingCapture = false
 
@@ -83,7 +94,7 @@ public final class Tuberose: ObservableObject {
         store.loadError == nil ? options.filter(\.capture).map(\.host) : []
     }
 
-    private var isConsentGranted: Bool {
+    var isConsentGranted: Bool {
         CaptureAuthorization.isGranted(in: consentStore)
     }
 
@@ -100,6 +111,9 @@ public final class Tuberose: ObservableObject {
         stopWaiter: VPNStopWaiter = VPNStopWaiter(),
         connect: (@MainActor () async throws -> Void)? = nil,
         disconnect: (@MainActor () -> Void)? = nil,
+        requestStop: (@MainActor () async throws -> Void)? = nil,
+        isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },
+        captureFailures: CaptureFailureSource = .live,
         observeLifecycle: Bool = true,
     ) {
         _activateOnForeground = AppStorage(wrappedValue: false, "ACTIVATE_ON_FOREGROUND", store: preferences)
@@ -113,6 +127,9 @@ public final class Tuberose: ObservableObject {
         self.stopWaiter = stopWaiter
         self.connect = connect
         self.disconnect = disconnect
+        self.requestStop = requestStop
+        self.isStorageRecoveryActive = isStorageRecoveryActive
+        self.captureFailures = captureFailures
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
         // Neither read the Keychain nor migrate synced tokens before the user agrees.
         if wasConsentGranted {
@@ -128,96 +145,6 @@ public final class Tuberose: ObservableObject {
         consentObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.consentMayHaveChanged() }
-    }
-
-    func startVPNTunnel() async throws {
-        try requireConsent()
-        guard store.loadError == nil else { throw CaptureHostList.HostError.unavailable }
-        // Validate before Mudmouth generates the certificate.
-        let targets = try CaptureHostList.enabledTargets(in: options)
-        lastDisconnectError = nil
-        if let connect {
-            try await connect()
-        } else {
-            try await mudmouth.startVPNTunnel(options: targets)
-        }
-        isExpectingCapture = true
-        lastConnectionError = nil
-    }
-
-    func stopVPNTunnel() {
-        isExpectingCapture = false
-        if let disconnect {
-            disconnect()
-        } else {
-            mudmouth.stopVPNTunnel()
-        }
-    }
-
-    /// The one entry point of the start and stop controls, so they are all disabled while either is working.
-    func updateCapture(enabled: Bool) async throws {
-        guard !isCaptureControlDisabled else { return }
-        isUpdatingConnection = true
-        defer { isUpdatingConnection = false }
-        guard enabled else { return stopVPNTunnel() }
-        try await startVPNTunnel()
-    }
-
-    /// The start used by the setup flow: reports instead of silently doing nothing while the state is changing.
-    func startCapture() async throws {
-        if isConnected { return }
-        guard !isCaptureControlDisabled else { throw CaptureControlError.stateChanging }
-        try await updateCapture(enabled: true)
-    }
-
-    /// Stops the running tunnel and starts it again, so it reopens the shared store.
-    func restartCapture() async {
-        guard !isCaptureControlDisabled else { return }
-        isUpdatingConnection = true
-        defer { isUpdatingConnection = false }
-        await reportingConnectionFailure {
-            self.stopVPNTunnel()
-            guard await self.stopWaiter.waitUntilStopped(self.vpn.current) else { throw CaptureControlError.stateChanging }
-            try await self.startVPNTunnel()
-        }
-    }
-
-    /// `updateCapture` with the failure published instead of thrown.
-    func setCapture(enabled: Bool) async {
-        await reportingConnectionFailure { try await self.updateCapture(enabled: enabled) }
-    }
-
-    /// Starts capture on foreground when the user asked for it. `connect` exists for tests.
-    func autoConnect(connect override: (@MainActor () async throws -> Void)? = nil) async {
-        guard activateOnForeground, isConsentGranted, !isUpdatingConnection else { return }
-        // A plugin the user revoked may still hold its grant, so nothing reconnects on its own.
-        guard !pendingRevocations.hasPending else {
-            lastConnectionError = String(localized: "AUTO_CONNECT_REVOCATION_PENDING")
-            return
-        }
-        isUpdatingConnection = true
-        defer { isUpdatingConnection = false }
-        // Read again: at launch the observed status may not be loaded yet.
-        let status = await vpn.current()
-        guard !status.isCaptureRunning, status != .disconnecting else { return }
-        await reportingConnectionFailure {
-            if let override {
-                try await override()
-            } else {
-                try await self.startVPNTunnel()
-            }
-        }
-    }
-
-    private func reportingConnectionFailure(_ operation: () async throws -> Void) async {
-        do {
-            try await operation()
-            lastConnectionError = nil
-        } catch is CancellationError {
-            // A newer request superseded this one.
-        } catch {
-            lastConnectionError = error.localizedDescription
-        }
     }
 
     /// Tests replace the shared history with their own.
@@ -301,7 +228,7 @@ public final class Tuberose: ObservableObject {
         loadStoredTokens()
     }
 
-    private func requireConsent() throws {
+    func requireConsent() throws {
         guard isConsentGranted else { throw CaptureAuthorization.Failure.consentRequired }
     }
 
@@ -375,5 +302,5 @@ extension Tuberose {
 }
 
 public extension Tuberose {
-    static let `default`: Tuberose = .init()
+    static let `default`: Tuberose = .init(isStorageRecoveryActive: { HistoryStorage.shared.state != .ready })
 }
