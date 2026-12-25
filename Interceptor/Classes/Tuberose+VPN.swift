@@ -51,8 +51,13 @@ extension Tuberose {
 
 enum CaptureControlError: LocalizedError {
     case stateChanging
+    /// The VPN status could not be read, so the tunnel may still be running.
+    case stopUnconfirmed
 
     var errorDescription: String? {
-        String(localized: "CAPTURE_STATE_CHANGING")
+        switch self {
+            case .stateChanging: String(localized: "CAPTURE_STATE_CHANGING")
+            case .stopUnconfirmed: String(localized: "CAPTURE_STOP_UNCONFIRMED")
+        }
     }
 }

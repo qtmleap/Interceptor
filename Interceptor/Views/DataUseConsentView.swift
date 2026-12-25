@@ -5,6 +5,8 @@ import SwiftUI
 /// Shared disclosure for the initial gate and Settings; only the contextual action differs.
 struct DataUseDetailsView: View {
     @EnvironmentObject private var client: Tuberose
+    /// Optional so previews without the plugin controller still render.
+    @Environment(AutomationController.self) private var automation: AutomationController?
     @State private var confirmWithdrawal = false
     @State private var toast: FeedbackToast?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -33,13 +35,8 @@ struct DataUseDetailsView: View {
             Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
         }
         .feedbackToast($toast)
-        .alert("Unable to Delete", isPresented: Binding(get: { client.dataErasureError != nil },
-                                                        set: { if !$0 { client.dataErasureError = nil } }))
-        {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(verbatim: client.dataErasureError ?? "")
-        }
+        // With the withdrawal button this is the Settings sheet; without it, the consent gate.
+        .pendingErrorAlert(showsWithdrawal ? .sheet : .root)
         .navigationTitle("Data Use & Consent")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -50,9 +47,7 @@ struct DataUseDetailsView: View {
             }
         }
         .alert("Withdraw Consent?", isPresented: $confirmWithdrawal) {
-            Button("Withdraw Consent", role: .destructive) {
-                client.withdrawCaptureConsent()
-            }
+            Button("Withdraw Consent", role: .destructive, action: withdrawConsent)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("CONSENT_WITHDRAW_CONFIRMATION")
@@ -67,7 +62,14 @@ struct DataUseDetailsView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
+        .disabled(client.isWithdrawingConsent)
         .accessibilityIdentifier("consent.withdraw")
+    }
+
+    /// Revoking replaces this screen, so the outcome is reported through `client`.
+    private func withdrawConsent() {
+        let automation = automation
+        Task { await client.withdrawCaptureConsentAndWait { automation?.cancelStartup() } }
     }
 
     private var introduction: some View {
@@ -127,19 +129,20 @@ private struct DeleteSavedDataButton: View {
     @EnvironmentObject private var client: Tuberose
     @Environment(\.modelContext) private var modelContext
     @State private var isPresented = false
-    @State private var deletionError: String?
-    @State private var isDeleting = false
     let onDelete: () -> Void
 
     var body: some View {
         Button(role: .destructive) { isPresented = true } label: {
-            Text("Delete Saved Data")
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 8) {
+                if client.isDeletingSavedData { ProgressView() }
+                Text("Delete Saved Data")
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
         // The consent screen's tint must not replace the destructive color.
         .tint(.red)
-        .disabled(isDeleting)
+        .disabled(client.isDeletingSavedData)
         .accessibilityIdentifier("consent.deleteSavedData")
         .confirmationDialog("Delete Saved Data?", isPresented: $isPresented, titleVisibility: .visible) {
             Button("Delete", role: .destructive, action: delete)
@@ -147,23 +150,11 @@ private struct DeleteSavedDataButton: View {
         } message: {
             Text("DELETE_SAVED_DATA_CONFIRMATION")
         }
-        .alert("Unable to Delete", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(verbatim: deletionError ?? "")
-        }
     }
 
     private func delete() {
-        isDeleting = true
         Task {
-            defer { isDeleting = false }
-            do {
-                try await client.clearAllCapturedData(in: modelContext)
-                onDelete()
-            } catch {
-                deletionError = error.localizedDescription
-            }
+            if await client.deleteSavedData(in: modelContext) { onDelete() }
         }
     }
 }
@@ -183,6 +174,7 @@ struct DataUseConsentView: View {
                         CaptureAuthorization.grant()
                         onAgree()
                     }
+                    .disabled(client.isConsentGrantBlocked)
                 }
             }
     }

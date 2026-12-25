@@ -32,6 +32,7 @@ struct ContentView: View {
                 }
             } else {
                 mainTabs
+                    .pendingErrorAlert(.root)
             }
         }
         .onAppear { stopCaptureIfUnauthorized() }

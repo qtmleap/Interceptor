@@ -246,13 +246,13 @@ final class HistorySnapshotTests: XCTestCase {
         XCTAssertTrue(fixture.diagnostics.entries().isEmpty)
     }
 
-    func testWithdrawingConsentClearsDiagnostics() throws {
+    func testWithdrawingConsentClearsDiagnostics() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.diagnostics.record(PluginDiagnosticSubject(host: "a.example.com", pluginID: nil), .executed,
                                    at: .now.addingTimeInterval(-1))
         fixture.diagnostics.flush()
 
-        fixture.makeTuberose().withdrawCaptureConsent()
+        await fixture.makeTuberose().withdrawCaptureConsentAndWait {}
 
         XCTAssertTrue(fixture.diagnostics.entries().isEmpty)
     }

@@ -138,6 +138,7 @@ struct RecentFailuresSection: View {
             case .gatewayTimeout: "CAPTURE_FAILURE_GATEWAY_TIMEOUT"
             case .tlsClientRejected: "CAPTURE_FAILURE_TLS_CLIENT_REJECTED"
             case .tlsUpstreamFailed: "CAPTURE_FAILURE_TLS_UPSTREAM_FAILED"
+            case .unsupportedUpgrade: "CAPTURE_FAILURE_UNSUPPORTED_UPGRADE"
             case nil: "CAPTURE_FAILURE_OTHER"
         }
     }

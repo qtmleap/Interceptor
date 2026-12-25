@@ -100,7 +100,7 @@ final class StorageRecoveryActionsTests: XCTestCase {
         XCTAssertNil(result.captureStopError)
         XCTAssertFalse(result.isComplete)
         XCTAssertFalse(tuberose.isConsentGranted)
-        XCTAssertNil(tuberose.dataErasureError, "Reported once, by the recovery screen")
+        XCTAssertEqual(tuberose.pendingWithdrawalError, result.errorMessage, "Kept until acknowledged")
     }
 
     func testWithdrawalLeavesTheFlagOfAStopThatIsAlreadyRunning() async throws {

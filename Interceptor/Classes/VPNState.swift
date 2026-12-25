@@ -32,12 +32,15 @@ struct VPNStatusSource: Sendable {
     var observed: @MainActor @Sendable () -> NEVPNStatus
     /// The status read from the VPN configuration again.
     var current: @MainActor @Sendable () async -> NEVPNStatus
+    /// Like `current`, but a status that cannot be read stays `.unavailable`. Only this can prove a stop.
+    var query: @MainActor @Sendable () async -> VPNStatusQueryResult
     var lastDisconnectError: @MainActor @Sendable () async -> (any Error)?
 
     static func live(_ mudmouth: Mudmouth) -> VPNStatusSource {
         VPNStatusSource(
             observed: { mudmouth.vpnStatus },
             current: { await mudmouth.currentVPNStatus() },
+            query: { await mudmouth.queryVPNStatus() },
             lastDisconnectError: { await mudmouth.fetchLastDisconnectError() },
         )
     }
@@ -48,12 +51,6 @@ struct VPNStopWaiter: Sendable {
     var interval: Duration = .milliseconds(500)
     var attempts = 20
     var sleep: @MainActor @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
-
-    /// `false` when the tunnel was still active after the last attempt.
-    @MainActor
-    func waitUntilStopped(_ status: @MainActor () async -> NEVPNStatus) async -> Bool {
-        await wait { await status().isStopped }
-    }
 
     /// `false` when the last attempt still could not tell that the tunnel is down.
     @MainActor

@@ -93,6 +93,8 @@ final class FakeVPN {
     /// Returned one per read before `status` is used again.
     var pending: [NEVPNStatus] = []
     var disconnectError: (any Error)?
+    /// The configuration cannot be read for as long as this is set.
+    var isUnavailable = false
     private(set) var reads = 0
     private(set) var connects = 0
     private(set) var disconnects = 0
@@ -100,7 +102,8 @@ final class FakeVPN {
     var source: VPNStatusSource {
         VPNStatusSource(
             observed: { self.status },
-            current: { self.read() },
+            current: { self.isUnavailable ? .invalid : self.read() },
+            query: { self.isUnavailable ? .unavailable : .status(self.read()) },
             lastDisconnectError: { self.disconnectError },
         )
     }

@@ -221,8 +221,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testErasureFailuresAreThrownButNothingToEraseIsNot() throws {
-        XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: nil).clear())
-        XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: fileURL).clear())
+        XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: fileURL).clear(), "No file yet")
 
         // A file where the directory belongs makes the erasure fail.
         let directory = fileURL.deletingLastPathComponent()
@@ -230,6 +229,42 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         try Data().write(to: directory)
 
         XCTAssertThrowsError(try PluginExecutionDiagnosticsStore(fileURL: fileURL).clear())
+    }
+
+    func testAnUnreachableContainerCannotClaimAnErasure() {
+        XCTAssertEqual(PluginExecutionDiagnosticsStore.StorageBacking.shared(besides: nil), .unavailable)
+        let store = PluginExecutionDiagnosticsStore(storage: .unavailable, flushDelay: 60)
+        store.record(subject("a.example.com"), .executed)
+
+        XCTAssertThrowsError(try store.clear()) {
+            XCTAssertEqual($0 as? PluginExecutionDiagnosticsError, .storageUnavailable)
+        }
+        XCTAssertTrue(store.entries().isEmpty)
+    }
+
+    func testADisabledStoreKeepsNothingAndErasesNothing() {
+        let store = PluginExecutionDiagnosticsStore(storage: .disabled, flushDelay: 60)
+        store.record(subject("a.example.com"), .executed)
+
+        XCTAssertNoThrow(try store.clear())
+        XCTAssertTrue(store.entries().isEmpty)
+    }
+
+    func testTheSharedBackingSitsBesideTheActivationFile() {
+        let activation = URL.temporaryDirectory.appending(path: "Automation/active.json")
+        XCTAssertEqual(
+            PluginExecutionDiagnosticsStore.StorageBacking.shared(besides: activation),
+            .file(URL.temporaryDirectory.appending(path: "Automation/plugin-diagnostics.json")),
+        )
+    }
+
+    func testTheUnavailableStorageErrorIsDescribedInBothLanguages() throws {
+        for language in ["en", "ja"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"))
+            let key = "PLUGIN_DIAGNOSTICS_STORAGE_UNAVAILABLE"
+            let value = try XCTUnwrap(Bundle(path: path)).localizedString(forKey: key, value: "missing", table: nil)
+            XCTAssertNotEqual(value, "missing", language)
+        }
     }
 
     func testNothingIsWrittenWhileRecordingIsNotAllowed() {

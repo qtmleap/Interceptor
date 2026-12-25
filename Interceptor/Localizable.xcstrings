@@ -7415,6 +7415,74 @@
           }
         }
       }
+    },
+    "CAPTURE_FAILURE_UNSUPPORTED_UPGRADE": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported Protocol Upgrade (e.g. WebSocket)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未対応のプロトコルアップグレード（WebSocket 等）"
+          }
+        }
+      }
+    },
+    "CAPTURE_STOP_UNCONFIRMED": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The VPN status could not be read, so capture may still be running."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPNの状態を読み取れないため、キャプチャが動作したままの可能性があります。"
+          }
+        }
+      }
+    },
+    "CONSENT_WITHDRAW_STOP_UNCONFIRMED": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Consent was withdrawn, but capture could not be confirmed as stopped. Check the VPN in the Settings app and turn it off there if needed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同意は取り消しましたが、キャプチャの停止を確認できませんでした。「設定」アプリでVPNの状態を確認し、必要に応じてオフにしてください。"
+          }
+        }
+      }
+    },
+    "PLUGIN_DIAGNOSTICS_STORAGE_UNAVAILABLE": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The shared storage is unavailable, so plugin diagnostics could not be deleted."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有ストレージを利用できないため、プラグインの実行記録を削除できませんでした。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

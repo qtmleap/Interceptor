@@ -111,7 +111,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(tuberose.tokens.count, 1)
         XCTAssertTrue(fixture.preferences.bool(forKey: "ACTIVATE_ON_FOREGROUND"))
 
-        tuberose.withdrawCaptureConsent()
+        await tuberose.withdrawCaptureConsentAndWait {}
 
         XCTAssertFalse(CaptureAuthorization.isGranted(in: fixture.consentStore))
         XCTAssertTrue(tuberose.tokens.isEmpty)
@@ -121,7 +121,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         await assertThrowsErrorAsync { try await tuberose.refreshTokensFromRecords(in: fixture.context) }
 
         // Withdrawing twice, with nothing running, is a clean no-op.
-        tuberose.withdrawCaptureConsent()
+        await tuberose.withdrawCaptureConsentAndWait {}
         XCTAssertFalse(CaptureAuthorization.isGranted(in: fixture.consentStore))
     }
 
@@ -148,7 +148,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
 
         let fixture = try TuberoseFixture(testCase: self)
-        fixture.makeTuberose(consentStore: shared).withdrawCaptureConsent()
+        await fixture.makeTuberose(consentStore: shared).withdrawCaptureConsentAndWait {}
 
         XCTAssertFalse(CaptureAuthorization.isGranted)
         var isClosed = false

@@ -1,4 +1,5 @@
 import Mudmouth
+import NetworkExtension
 import SwiftUI
 
 /// Starting and stopping the tunnel: every control goes through here.
@@ -39,7 +40,14 @@ extension Tuberose {
             } else {
                 try await mudmouth.stopVPNTunnelThrowing()
             }
-            guard await stopWaiter.waitUntilStopped(vpn.current) else { throw CaptureControlError.stateChanging }
+            var last = VPNStatusQueryResult.unavailable
+            let isStopped = await stopWaiter.wait {
+                last = await vpn.query()
+                return last.isStopped
+            }
+            guard isStopped else {
+                throw last == .unavailable ? CaptureControlError.stopUnconfirmed : CaptureControlError.stateChanging
+            }
         } catch {
             // Still up, so a later drop is worth reporting again.
             isExpectingCapture = vpnStatus.isCaptureRunning

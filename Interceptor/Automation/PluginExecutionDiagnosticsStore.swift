@@ -45,6 +45,14 @@ struct PluginDiagnosticEntry: Codable, Equatable, Sendable {
     }
 }
 
+enum PluginExecutionDiagnosticsError: LocalizedError, Equatable {
+    case storageUnavailable
+
+    var errorDescription: String? {
+        String(localized: "PLUGIN_DIAGNOSTICS_STORAGE_UNAVAILABLE")
+    }
+}
+
 /// Aggregated outcomes shared by the tunnel (writer) and the app (reader). Writes are coalesced off the caller's
 /// thread, merged into the file on disk and atomic. A lock file beside it keeps a clear, a publication and a read of the
 /// two processes apart. Losing diagnostics is acceptable, so failures to record are ignored; failures to erase are thrown.
@@ -52,8 +60,23 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     static let maxEntries = 64
     private static let maxFileBytes = 256 * 1_024
 
+    /// Where the outcomes are kept.
+    enum StorageBacking: Equatable, Sendable {
+        case file(URL)
+        /// The shared container cannot be reached, so what it holds cannot be erased.
+        case unavailable
+        /// Deliberately keeps nothing, for tests and previews.
+        case disabled
+
+        /// The backing inside the directory of `activationURL`, which is `nil` without the shared container.
+        static func shared(besides activationURL: URL?) -> StorageBacking {
+            guard let activationURL else { return .unavailable }
+            return .file(activationURL.deletingLastPathComponent().appending(path: "plugin-diagnostics.json"))
+        }
+    }
+
     static let shared = PluginExecutionDiagnosticsStore(
-        fileURL: AutomationSharedConfiguration.activationURL()?.deletingLastPathComponent().appending(path: "plugin-diagnostics.json"),
+        storage: .shared(besides: AutomationSharedConfiguration.activationURL()),
         isRecordingAllowed: { CaptureAuthorization.isGranted },
     )
 
@@ -62,7 +85,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         SHA256.hash(data: Data(revisionID.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private let fileURL: URL?
+    private let storage: StorageBacking
     private let flushDelay: TimeInterval
     private let isRecordingAllowed: @Sendable () -> Bool
     private let queue: DispatchQueue
@@ -88,19 +111,33 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// Tests inject `queue` to hold the writer back.
     init(
-        fileURL: URL?, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true },
+        storage: StorageBacking, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true },
         queue: DispatchQueue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility),
     ) {
         self.queue = queue
-        self.fileURL = fileURL
+        self.storage = storage
         self.flushDelay = flushDelay
         self.isRecordingAllowed = isRecordingAllowed
+    }
+
+    convenience init(
+        fileURL: URL, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true },
+        queue: DispatchQueue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility),
+    ) {
+        self.init(storage: .file(fileURL), flushDelay: flushDelay, isRecordingAllowed: isRecordingAllowed, queue: queue)
+    }
+
+    private var fileURL: URL? {
+        guard case let .file(url) = storage else { return nil }
+        return url
     }
 
     /// Erases every outcome. Advancing the generation also discards what another process still has buffered.
     func clear() throws {
         try queue.sync {
             pending = [:]
+            // Reporting success here would claim a deletion that never happened.
+            guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
             guard let fileURL, let markerURL else { return }
             try locked {
                 // Advanced before the removal, so what survives a failed removal is no longer read.

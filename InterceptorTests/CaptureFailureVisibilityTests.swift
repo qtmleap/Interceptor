@@ -84,6 +84,21 @@ final class CaptureFailureVisibilityTests: XCTestCase {
         XCTAssertEqual(try localized(upstream, "ja"), "接続先サーバーとのTLSハンドシェイクに失敗しました")
     }
 
+    func testAnUnsupportedUpgradeIsExplainedAndListsItsHost() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let upgrade = CaptureFailure(host: "ws.example.com", reason: "unsupported_upgrade")
+        let key = RecentFailuresSection.messageKey(for: upgrade.reason)
+
+        XCTAssertEqual(HTTPExchangeFailureReason.unsupportedUpgrade.rawValue, upgrade.reason)
+        XCTAssertEqual(try localized(key, "en"), "Unsupported Protocol Upgrade (e.g. WebSocket)")
+        XCTAssertEqual(try localized(key, "ja"), "未対応のプロトコルアップグレード（WebSocket 等）")
+        XCTAssertEqual(
+            try HostSummary.load(in: fixture.container, failures: [upgrade]),
+            [HostSummary(host: "ws.example.com", count: 0, failureCount: 1)],
+        )
+        XCTAssertEqual(RecentFailuresSection.failures([upgrade], host: "WS.example.com").map(\.reason), [upgrade.reason])
+    }
+
     private func read(_ source: CaptureFailureSource, into state: inout RecentFailuresState) async {
         await state.resolve(RecentFailuresState.read(source))
     }

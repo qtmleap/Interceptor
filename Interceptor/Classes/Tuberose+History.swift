@@ -33,6 +33,22 @@ extension Tuberose {
         if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
     }
 
+    /// `clearAllCapturedData` for the screens: one at a time, with the failure kept until acknowledged.
+    /// `true` when everything was deleted; `false` also when a deletion was already running.
+    @discardableResult
+    func deleteSavedData(in context: ModelContext? = nil) async -> Bool {
+        guard !isDeletingSavedData else { return false }
+        isDeletingSavedData = true
+        defer { isDeletingSavedData = false }
+        do {
+            try await clearAllCapturedData(in: context)
+            return true
+        } catch {
+            pendingDataErasureError = error.localizedDescription
+            return false
+        }
+    }
+
     /// Deletes the capture history and recent failures only; stored tokens are kept. Batches already saved stay deleted
     /// if a later one fails.
     func clearAllHistory(in context: ModelContext? = nil) async throws {

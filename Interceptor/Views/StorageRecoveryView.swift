@@ -16,7 +16,6 @@ struct StorageRecoveryView: View {
     @State private var isConfirmingTokenDeletion = false
     @State private var isConfirmingDiagnosticsDeletion = false
     @State private var isConfirmingWithdrawal = false
-    @State private var isWithdrawing = false
     @State private var report: Report?
     @State private var toast: FeedbackToast?
     @State private var isConfirmingReset = false
@@ -32,6 +31,7 @@ struct StorageRecoveryView: View {
             .scrollBounceBehavior(.basedOnSize)
         }
         .feedbackToast($toast)
+        .pendingErrorAlert(.root)
         .alert(client.connectionErrorKind.title, isPresented: Binding(
             get: { client.lastConnectionError != nil },
             set: { if !$0 { client.lastConnectionError = nil } },
@@ -117,7 +117,7 @@ struct StorageRecoveryView: View {
 
     private var withdrawConsentButton: some View {
         Button("Withdraw Consent", role: .destructive) { isConfirmingWithdrawal = true }
-            .disabled(isWithdrawing)
+            .disabled(client.isWithdrawingConsent)
             .accessibilityIdentifier("storage.withdrawConsent")
             .confirmationDialog("Withdraw Consent?", isPresented: $isConfirmingWithdrawal, titleVisibility: .visible) {
                 Button("Withdraw Consent", role: .destructive, action: withdrawConsent)
@@ -146,19 +146,10 @@ struct StorageRecoveryView: View {
     }
 
     private func withdrawConsent() {
-        isWithdrawing = true
         Task {
-            defer { isWithdrawing = false }
             let result = await client.withdrawCaptureConsentAndWait(cancelAutomation: cancelAutomation)
-            guard !result.isComplete else {
-                toast = FeedbackToast("Consent Withdrawn")
-                return
-            }
-            let lines = [
-                result.captureStopError.map { line(String(localized: "Unable to Stop Capture"), $0) },
-                result.diagnosticsError.map { line(DataErasureFailure.Part.diagnostics.title, $0) },
-            ]
-            report = Report(title: "Consent Withdrawn", message: lines.compactMap(\.self).joined(separator: "\n"))
+            // A failure is kept and shown by `pendingErrorAlert`.
+            if result.isComplete { toast = FeedbackToast("Consent Withdrawn") }
         }
     }
 

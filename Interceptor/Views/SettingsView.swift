@@ -55,6 +55,7 @@ struct SettingsView: View {
                 .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
+                .pendingErrorAlert(.sheet)
         }
         .sheet(isPresented: $showDataUse) {
             NavigationStack {
@@ -68,7 +69,7 @@ struct SettingsView: View {
             .presentationDetents([.large])
             .modifier(CaptureSetupSheetSizing())
         }
-        .fullScreenCover(isPresented: $showPlugins) { PluginsView() }
+        .fullScreenCover(isPresented: $showPlugins) { PluginsView().pendingErrorAlert(.sheet) }
         .navigationTitle(Text("TITLE_SETTINGS"))
         .navigationBarTitleDisplayMode(.inline)
     }

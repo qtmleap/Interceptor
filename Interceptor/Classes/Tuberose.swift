@@ -60,9 +60,26 @@ public final class Tuberose: ObservableObject {
     @Published
     private(set) var recordingError: String?
 
-    /// Why saved data could not be erased on withdrawal; shown until dismissed.
+    /// Deletion and withdrawal outlive the screens that start them, so their progress and failures are kept here.
     @Published
-    var dataErasureError: String?
+    var isDeletingSavedData = false
+
+    /// Why saved data could not be deleted; shown until acknowledged.
+    @Published
+    var pendingDataErasureError: String?
+
+    @Published
+    var isWithdrawingConsent = false
+
+    /// What the last withdrawal could not finish; shown until acknowledged.
+    @Published
+    var pendingWithdrawalError: String?
+
+    /// The screens on display that can show those failures.
+    @Published
+    var errorSurfaces: [PendingErrorSurface] = []
+
+    var withdrawal: Task<ConsentWithdrawalResult, Never>?
 
     /// Newest capture already examined per token host, so it is not parsed again.
     private(set) var lastProcessedRecordDate: [String: Date] = [:]
@@ -157,16 +174,8 @@ public final class Tuberose: ObservableObject {
         try containerOverride ?? ModelContainer.openShared()
     }
 
-    func withdrawCaptureConsent() {
-        revokeCaptureConsent()
-        do {
-            try diagnostics.clear()
-        } catch {
-            dataErasureError = error.localizedDescription
-        }
-    }
-
-    /// The part of a withdrawal that cannot fail. The stop of the tunnel is only requested.
+    /// The part of a withdrawal that cannot fail. The stop of the tunnel is only requested;
+    /// `withdrawCaptureConsentAndWait` also confirms it.
     func revokeCaptureConsent() {
         CaptureAuthorization.revoke(in: consentStore)
         wasConsentGranted = false
