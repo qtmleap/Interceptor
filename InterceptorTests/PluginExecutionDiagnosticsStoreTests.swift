@@ -7,6 +7,7 @@
 
 import Foundation
 @testable import Interceptor
+import Mudmouth
 import XCTest
 
 final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
@@ -66,7 +67,9 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         store.record(subject("a.example.com", "plugin|1"), .rejectedBusy)
         store.flush()
 
-        let persisted = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [[String: Any]])
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        XCTAssertEqual(Set(envelope.keys), ["clearGeneration", "entries"])
+        let persisted = try XCTUnwrap(envelope["entries"] as? [[String: Any]])
 
         XCTAssertEqual(persisted.count, 1)
         XCTAssertEqual(persisted.first.map { Set($0.keys) }, ["host", "pluginID", "counts", "lastAt", "lastOutcome"])
@@ -161,6 +164,60 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         tunnel.flush()
 
         XCTAssertTrue(app.entries().isEmpty)
+    }
+
+    /// Both stores are stopped at the lock another process would hold, so the clear and the publication overlap.
+    func testAClearAndAnOverlappingPublicationNeverRepublishWhatWasCleared() throws {
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        tunnel.record(subject("written.example.com"), .executed)
+        tunnel.flush()
+        tunnel.record(subject("buffered.example.com"), .executed)
+        tunnel.waitForBufferedRecords()
+        let operations = DispatchGroup()
+
+        try SharedStoreLock.withLock(lockURL: XCTUnwrap(app.lockURL)) {
+            DispatchQueue.global().async(group: operations) { tunnel.flush() }
+            DispatchQueue.global().async(group: operations) {
+                do { try app.clear() } catch { XCTFail("\(error)") }
+            }
+            XCTAssertEqual(operations.wait(timeout: .now() + 0.2), .timedOut, "Neither may pass a held lock")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path), "Nothing is erased without the lock")
+        }
+
+        XCTAssertEqual(operations.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(app.entries().isEmpty)
+        XCTAssertTrue(tunnel.entries().isEmpty)
+    }
+
+    /// As left by a publication that was prepared before the clear and reached the disk after it.
+    func testAPublicationFromBeforeAClearIsNeitherReadNorMerged() throws {
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        tunnel.record(subject("old.example.com"), .executed)
+        tunnel.flush()
+        let stale = try Data(contentsOf: fileURL)
+
+        try app.clear()
+        try stale.write(to: fileURL)
+
+        XCTAssertTrue(app.entries().isEmpty)
+        tunnel.record(subject("new.example.com"), .executed)
+        XCTAssertEqual(tunnel.entries().map(\.host), ["new.example.com"])
+        XCTAssertEqual(app.entries().map(\.host), ["new.example.com"])
+    }
+
+    func testAFileWithoutAGenerationBelongsToTheStateBeforeAnyClear() throws {
+        let legacy = try JSONEncoder().encode([entry("legacy.example.com", nil, at: 10)])
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try legacy.write(to: fileURL)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+
+        XCTAssertEqual(store.entries().map(\.host), ["legacy.example.com"])
+        try store.clear()
+        try legacy.write(to: fileURL)
+
+        XCTAssertTrue(store.entries().isEmpty)
     }
 
     func testErasureFailuresAreThrownButNothingToEraseIsNot() throws {

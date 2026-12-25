@@ -158,6 +158,16 @@ public final class Tuberose: ObservableObject {
     }
 
     func withdrawCaptureConsent() {
+        revokeCaptureConsent()
+        do {
+            try diagnostics.clear()
+        } catch {
+            dataErasureError = error.localizedDescription
+        }
+    }
+
+    /// The part of a withdrawal that cannot fail. The stop of the tunnel is only requested.
+    func revokeCaptureConsent() {
         CaptureAuthorization.revoke(in: consentStore)
         wasConsentGranted = false
         activateOnForeground = false
@@ -165,11 +175,6 @@ public final class Tuberose: ObservableObject {
         lastProcessedRecordDate = [:]
         stopVPNTunnel()
         lastDisconnectError = nil
-        do {
-            try diagnostics.clear()
-        } catch {
-            dataErasureError = error.localizedDescription
-        }
         // The certificate server and the tunnel watch the shared consent and close themselves.
         tokens = []
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()

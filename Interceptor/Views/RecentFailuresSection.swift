@@ -2,13 +2,64 @@ import Mudmouth
 import MudmouthHTTPHooks
 import SwiftUI
 
+/// The failures last read, and whether the latest read worked.
+struct RecentFailuresState {
+    /// From the last read that worked. A failed one keeps them.
+    private(set) var failures: [CaptureFailure] = []
+    /// Why the latest read failed.
+    private(set) var error: (any Error)?
+    private var hasRead = false
+
+    /// Only a read that worked can tell that nothing failed.
+    var isConfirmedEmpty: Bool {
+        hasRead && error == nil && failures.isEmpty
+    }
+
+    mutating func resolve(_ result: Result<[CaptureFailure], any Error>) {
+        switch result {
+            case let .success(loaded):
+                failures = loaded
+                error = nil
+                hasRead = true
+            case let .failure(readError):
+                error = readError
+        }
+    }
+
+    /// Reads off the main actor.
+    nonisolated static func read(_ source: CaptureFailureSource) async -> Result<[CaptureFailure], any Error> {
+        await Task.detached { Result { try source.recent() } }.value
+    }
+}
+
+/// Says in a list that the failures could not be read, above whatever is still shown.
+struct RecentFailuresErrorRow: View {
+    let retry: () -> Void
+
+    var body: some View {
+        HStack {
+            Label("Unable to Load Recent Failures", systemImage: "exclamationmark.triangle")
+            Spacer(minLength: 8)
+            Button("Retry", action: retry)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("recentFailures.retry")
+        }
+    }
+}
+
 /// The host's failures on their own screen, so they never push the recorded requests away.
 struct RecentFailuresView: View {
     let host: String
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var client: Tuberose
-    @State private var failures: [CaptureFailure] = []
-    @State private var isLoaded = false
+    @State private var state = RecentFailuresState()
+    @State private var attempt = 0
+
+    /// What restarts the load from the beginning.
+    private struct ReloadTrigger: Equatable {
+        let isActive: Bool
+        let attempt: Int
+    }
 
     init(host: String) {
         self.host = host
@@ -16,15 +67,22 @@ struct RecentFailuresView: View {
 
     var body: some View {
         List {
-            RecentFailuresSection(failures: failures)
+            if state.error != nil, !state.failures.isEmpty {
+                RecentFailuresErrorRow { attempt += 1 }
+            }
+            RecentFailuresSection(failures: state.failures)
         }
         .listStyle(.plain)
         .overlay {
-            if isLoaded, failures.isEmpty {
+            if state.isConfirmedEmpty {
                 ContentUnavailableView("No Recent Failures", systemImage: "checkmark.circle")
+            } else if let error = state.error, state.failures.isEmpty {
+                LoadFailureView(title: "Unable to Load Recent Failures", error: error) { attempt += 1 }
             }
         }
-        .coalescedReload(revision: client.historyRevision, restart: scenePhase == .active) {
+        .coalescedReload(revision: client.historyRevision,
+                         restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
+        {
             await reload()
         }
         .refreshable { await reload() }
@@ -35,11 +93,9 @@ struct RecentFailuresView: View {
     private func reload() async {
         // The trigger also fires on the way out of the foreground.
         guard scenePhase == .active else { return }
-        let (host, source) = (host, client.captureFailures)
-        let loaded = await Task.detached { RecentFailuresSection.failures(source.recent(), host: host) }.value
+        let loaded = await RecentFailuresState.read(client.captureFailures)
         guard !Task.isCancelled else { return }
-        failures = loaded
-        isLoaded = true
+        state.resolve(loaded.map { RecentFailuresSection.failures($0, host: host) })
     }
 }
 

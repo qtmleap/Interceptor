@@ -70,11 +70,12 @@ extension Tuberose {
 
 /// The exchanges that never completed, which the tunnel keeps beside the history; tests replace it.
 struct CaptureFailureSource: Sendable {
-    var recent: @Sendable () -> [CaptureFailure]
+    /// Throws when they cannot be read, which is not the same as there being none.
+    var recent: @Sendable () throws -> [CaptureFailure]
     var clear: @Sendable () throws -> Void
 
     static let live = CaptureFailureSource(
-        recent: { ProxyRecorder.recentFailures() },
+        recent: { try ProxyRecorder.loadRecentFailures() },
         clear: { try ProxyRecorder.clearRecentFailures() },
     )
 }

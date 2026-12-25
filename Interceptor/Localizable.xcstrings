@@ -481,6 +481,102 @@
         }
       }
     },
+    "Delete Plugin Diagnostics": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Plugin Diagnostics"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの実行記録を削除"
+          }
+        }
+      }
+    },
+    "Delete Plugin Diagnostics?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Plugin Diagnostics?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの実行記録を削除しますか？"
+          }
+        }
+      }
+    },
+    "DELETE_PLUGIN_DIAGNOSTICS_CONFIRMATION": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All plugin execution records are erased. Captured history and saved tokens are not affected."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの実行記録をすべて削除します。通信履歴と保存済みトークンは削除されません。"
+          }
+        }
+      }
+    },
+    "Plugin Diagnostics Deleted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plugin Diagnostics Deleted"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの実行記録を削除しました"
+          }
+        }
+      }
+    },
+    "Consent Withdrawn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Consent Withdrawn"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同意を取り消しました"
+          }
+        }
+      }
+    },
+    "Unable to Load Recent Failures": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Load Recent Failures"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近の失敗を読み込めません"
+          }
+        }
+      }
+    },
     "Withdraw Consent?": {
       "localizations": {
         "en": {

@@ -269,13 +269,13 @@ class TextViewController: UIViewController {
 
 #Preview {
     CodeView(
-        text: String(data: try! JSONSerialization.data(withJSONObject: [
-            "key": "value",
-            "array": [1, 2, 3],
-            "nested": [
-                "key": "nestedValue",
-            ],
-        ], options: .prettyPrinted), encoding: .utf8)!,
+        text: """
+        {
+          "array" : [1, 2, 3],
+          "key" : "value",
+          "nested" : { "key" : "nestedValue" }
+        }
+        """,
         language: .json,
     )
 }

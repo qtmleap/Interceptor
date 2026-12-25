@@ -18,6 +18,8 @@ struct HomeView: View {
     /// A copy rather than a `@Query`, which does not see what the tunnel writes from its own process.
     @State private var hosts = LoadPhase<[HostSummary]>.loading
     @State private var attempt = 0
+    /// Kept across reloads, so a log that cannot be read does not take away the hosts that only have failures.
+    @State private var recentFailures = RecentFailuresState()
     /// Exchanges the tunnel had to drop and the user has not dismissed yet.
     @State private var droppedCount = 0
     @State private var toast: FeedbackToast?
@@ -36,6 +38,10 @@ struct HomeView: View {
 
     var body: some View {
         List(content: {
+            // With no hosts, the overlay says it instead.
+            if recentFailures.error != nil, hosts.value?.isEmpty == false {
+                RecentFailuresErrorRow { attempt += 1 }
+            }
             ForEach(hosts.value ?? [], content: { group in
                 NavigationLink(destination: {
                     RecordsView(host: group.host)
@@ -188,7 +194,7 @@ struct HomeView: View {
     private var canClearHistory: Bool {
         switch hosts {
             case .loading: false
-            case let .loaded(hosts): !hosts.isEmpty
+            case let .loaded(hosts): !hosts.isEmpty || recentFailures.error != nil
             // What cannot be read can still be deleted.
             case .failed: true
         }
@@ -200,7 +206,13 @@ struct HomeView: View {
             case .loading:
                 EmptyView()
             case let .loaded(hosts):
-                if hosts.isEmpty { emptyState }
+                if hosts.isEmpty {
+                    if let error = recentFailures.error {
+                        LoadFailureView(title: "Unable to Load Recent Failures", error: error) { attempt += 1 }
+                    } else {
+                        emptyState
+                    }
+                }
             case let .failed(error):
                 LoadFailureView(title: "Unable to Load History", error: error) {
                     hosts = .loading
@@ -213,10 +225,14 @@ struct HomeView: View {
         // The trigger also fires on the way out of the foreground.
         guard scenePhase == .active else { return }
         droppedCount = ProxyRecorder.droppedExchangeSummary().count
-        let (container, source) = (modelContext.container, client.captureFailures)
+        // Read apart from the history, so that a problem with one is not reported as one with the other.
+        let readFailures = await RecentFailuresState.read(client.captureFailures)
+        guard !Task.isCancelled else { return }
+        recentFailures.resolve(readFailures)
+        let (container, failures) = (modelContext.container, recentFailures.failures)
         do {
             let loaded = try await Task.detached(priority: .userInitiated) {
-                try HostSummary.load(in: container, failures: source.recent())
+                try HostSummary.load(in: container, failures: failures)
             }.value
             guard !Task.isCancelled else { return }
             _ = hosts.resolve(.success(loaded))

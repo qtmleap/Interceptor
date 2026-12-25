@@ -17,6 +17,10 @@ final class CaptureFailureVisibilityTests: XCTestCase {
         var errorDescription: String? { "The failure log is locked" }
     }
 
+    private struct ReadFailure: LocalizedError {
+        var errorDescription: String? { "The failure log is unreadable" }
+    }
+
     private func failure(_ host: String) -> CaptureFailure {
         CaptureFailure(host: host, reason: HTTPExchangeFailureReason.aborted.rawValue)
     }
@@ -78,6 +82,63 @@ final class CaptureFailureVisibilityTests: XCTestCase {
         XCTAssertEqual(try localized(rejected, "ja"), "クライアントが証明書を拒否しました（証明書ピンニングの可能性）")
         XCTAssertEqual(try localized(upstream, "en"), "Upstream TLS handshake failed")
         XCTAssertEqual(try localized(upstream, "ja"), "接続先サーバーとのTLSハンドシェイクに失敗しました")
+    }
+
+    private func read(_ source: CaptureFailureSource, into state: inout RecentFailuresState) async {
+        await state.resolve(RecentFailuresState.read(source))
+    }
+
+    func testADamagedFailureLogKeepsWhatWasReadAndIsNotShownAsEmpty() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let directory = URL.temporaryDirectory.appending(path: "failures-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let log = CaptureFailureLog(directory: directory)
+        XCTAssertTrue(try log.append(failure("only-failures.example.com")))
+        let source = CaptureFailureSource(recent: { try ProxyRecorder.loadRecentFailures(in: log) }, clear: {})
+        var state = RecentFailuresState()
+        await read(source, into: &state)
+        XCTAssertNil(state.error)
+
+        try Data("damaged".utf8).write(to: log.fileURL)
+        await read(source, into: &state)
+
+        XCTAssertTrue(state.error is DecodingError)
+        XCTAssertEqual(state.failures.map(\.host), ["only-failures.example.com"])
+        XCTAssertFalse(state.isConfirmedEmpty)
+        let summaries = try HostSummary.load(in: fixture.container, failures: state.failures)
+        XCTAssertEqual(summaries, [HostSummary(host: "only-failures.example.com", count: 0, failureCount: 1)])
+
+        try FileManager.default.removeItem(at: log.fileURL)
+        await read(source, into: &state)
+
+        XCTAssertNil(state.error)
+        XCTAssertTrue(state.isConfirmedEmpty)
+    }
+
+    func testAFirstReadThatFailsIsNotAnEmptyList() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.failures.readError = ReadFailure()
+        var state = RecentFailuresState()
+        XCTAssertFalse(state.isConfirmedEmpty, "Nothing was read yet")
+
+        await read(fixture.failures.source, into: &state)
+
+        XCTAssertEqual(state.error?.localizedDescription, "The failure log is unreadable")
+        XCTAssertFalse(state.isConfirmedEmpty)
+
+        fixture.failures.readError = nil
+        fixture.failures.recent = [failure("a.example.com")]
+        await read(fixture.failures.source, into: &state)
+
+        XCTAssertNil(state.error)
+        XCTAssertEqual(state.failures.map(\.host), ["a.example.com"])
+    }
+
+    func testTheReadErrorIsDescribedInBothLanguages() throws {
+        for language in ["en", "ja"] {
+            XCTAssertNotEqual(try localized("Unable to Load Recent Failures", language), "missing", language)
+        }
     }
 
     func testAFailureLogThatCannotBeClearedDoesNotSkipTheOtherDeletions() async throws {

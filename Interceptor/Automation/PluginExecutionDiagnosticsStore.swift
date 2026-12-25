@@ -46,8 +46,8 @@ struct PluginDiagnosticEntry: Codable, Equatable, Sendable {
 }
 
 /// Aggregated outcomes shared by the tunnel (writer) and the app (reader). Writes are coalesced off the caller's
-/// thread, merged into the file on disk and atomic. Losing diagnostics is acceptable, so failures to record are ignored;
-/// failures to erase are thrown.
+/// thread, merged into the file on disk and atomic. A lock file beside it keeps a clear, a publication and a read of the
+/// two processes apart. Losing diagnostics is acceptable, so failures to record are ignored; failures to erase are thrown.
 final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     static let maxEntries = 64
     private static let maxFileBytes = 256 * 1_024
@@ -76,6 +76,12 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         let clearGeneration: Int
     }
 
+    /// The published file. Entries of another generation than the marker's were written before a clear.
+    private struct Envelope: Codable {
+        let clearGeneration: Int
+        let entries: [PluginDiagnosticEntry]
+    }
+
     // Both are confined to `queue`.
     private var pending: [PluginDiagnosticSubject: Buffered] = [:]
     private var isFlushScheduled = false
@@ -96,14 +102,15 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         try queue.sync {
             pending = [:]
             guard let fileURL, let markerURL else { return }
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            // Advanced before the removal, so a writer that is mid-flush sees it and drops what it wrote.
-            let marker = try ClearMarker(clearGeneration: readGeneration() + 1)
-            try JSONEncoder().encode(marker).write(to: markerURL, options: writingOptions)
-            do {
-                try FileManager.default.removeItem(at: fileURL)
-            } catch CocoaError.fileNoSuchFile {
-                // Nothing was recorded yet.
+            try locked {
+                // Advanced before the removal, so what survives a failed removal is no longer read.
+                let marker = try ClearMarker(clearGeneration: readGeneration() + 1)
+                try JSONEncoder().encode(marker).write(to: markerURL, options: writingOptions)
+                do {
+                    try FileManager.default.removeItem(at: fileURL)
+                } catch CocoaError.fileNoSuchFile {
+                    // Nothing was recorded yet.
+                }
             }
         }
     }
@@ -152,21 +159,43 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     func entries() -> [PluginDiagnosticEntry] {
         queue.sync {
             write()
-            return stored()
+            return (try? locked { try stored(in: readGeneration()) }) ?? []
         }
     }
 
-    private func stored() -> [PluginDiagnosticEntry] {
+    /// Only the entries published in `generation`. Needs the lock.
+    private func stored(in generation: Int) -> [PluginDiagnosticEntry] {
         guard let fileURL,
               let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maxFileBytes,
               let data = try? Data(contentsOf: fileURL),
-              let entries = try? JSONDecoder().decode([PluginDiagnosticEntry].self, from: data)
+              let envelope = Self.decodeEnvelope(data), envelope.clearGeneration == generation
         else { return [] }
-        return entries
+        return envelope.entries
+    }
+
+    /// Files of earlier versions are a bare list of entries, which counts as generation 0.
+    private static func decodeEnvelope(_ data: Data) -> Envelope? {
+        let decoder = JSONDecoder()
+        if let envelope = try? decoder.decode(Envelope.self, from: data) { return envelope }
+        guard let entries = try? decoder.decode([PluginDiagnosticEntry].self, from: data) else { return nil }
+        return Envelope(clearGeneration: 0, entries: entries)
     }
 
     private var markerURL: URL? {
         fileURL?.appendingPathExtension("cleared")
+    }
+
+    /// Never removed: a new file would not exclude the holders of the old one.
+    var lockURL: URL? {
+        fileURL?.appendingPathExtension("lock")
+    }
+
+    /// Runs `body` while no other store, in this process or another, changes the files. Not re-entrant.
+    private func locked<T>(_ body: () throws -> T) throws -> T {
+        // `nil` would be the lock of the history, so it is not passed on.
+        guard let lockURL else { return try body() }
+        try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return try SharedStoreLock.withLock(lockURL: lockURL, body)
     }
 
     /// Advanced by every `clear`, in whichever process ran it. Throws while the marker exists but cannot be read.
@@ -190,16 +219,23 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     private func write() {
         isFlushScheduled = false
-        guard let fileURL, !pending.isEmpty else { return }
+        guard !pending.isEmpty else { return }
         guard isRecordingAllowed() else {
             pending = [:]
             return
         }
-        guard let generation = try? readGeneration() else { return }
+        // What cannot be locked or checked stays buffered for the next flush.
+        try? locked { try publish() }
+    }
+
+    /// Merges the buffered outcomes into the file. Needs the lock.
+    private func publish() throws {
+        guard let fileURL else { return }
+        let generation = try readGeneration()
         let current = pending.values.filter { $0.generation == generation }.map(\.entry)
         pending = [:]
         guard !current.isEmpty else { return }
-        var merged = Dictionary(stored().map { ($0.subject, $0) }) { first, _ in first }
+        var merged = Dictionary(stored(in: generation).map { ($0.subject, $0) }) { first, _ in first }
         for entry in current {
             let subject = entry.subject
             if merged[subject] != nil {
@@ -209,11 +245,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             }
         }
         let newest = Array(merged.values.sorted { $0.lastAt > $1.lastAt }.prefix(Self.maxEntries))
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(newest).write(to: fileURL, options: writingOptions)
-        // Another process may have cleared between the read and the write; its erasure wins.
-        if (try? readGeneration()) != generation {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
+        let envelope = Envelope(clearGeneration: generation, entries: newest)
+        try JSONEncoder().encode(envelope).write(to: fileURL, options: writingOptions)
     }
 }

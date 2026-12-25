@@ -51,7 +51,7 @@ struct Interceptor: App {
                     .environmentIsFirstLaunch()
                     .modelContainer(container)
             } else {
-                StorageRecoveryView(storage: storage)
+                StorageRecoveryView(storage: storage, cancelAutomation: { automation.cancelStartup() })
                     .environmentObject(tuberose)
                     .modelContainer(storage.fallback)
             }

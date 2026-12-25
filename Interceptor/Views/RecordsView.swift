@@ -66,7 +66,7 @@ struct RecordsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var client: Tuberose
     @State private var phase = LoadPhase<[RecordSummary]>.loading
-    @State private var failures: [CaptureFailure] = []
+    @State private var recentFailures = RecentFailuresState()
     @State private var attempt = 0
     @State private var searchText = ""
     @State private var toast: FeedbackToast?
@@ -103,8 +103,13 @@ struct RecordsView: View {
     var body: some View {
         let records = Self.filteredRecords(phase.value ?? [], query: searchText)
         // A search is over the recorded requests, so failures step aside.
-        let failureCount = searchText.isEmpty ? failures.count : 0
+        let failureCount = searchText.isEmpty ? recentFailures.failures.count : 0
+        // With nothing else to show, the overlay says it instead.
+        let showsFailureError = searchText.isEmpty && recentFailures.error != nil && !(records.isEmpty && failureCount == 0)
         List(content: {
+            if showsFailureError {
+                RecentFailuresErrorRow { attempt += 1 }
+            }
             if failureCount > 0 {
                 NavigationLink {
                     RecentFailuresView(host: host)
@@ -145,6 +150,8 @@ struct RecordsView: View {
             case .loaded:
                 if isEmpty, !searchText.isEmpty {
                     ContentUnavailableView.search(text: searchText)
+                } else if isEmpty, let error = recentFailures.error {
+                    LoadFailureView(title: "Unable to Load Recent Failures", error: error) { attempt += 1 }
                 } else if isEmpty {
                     ContentUnavailableView("EMPTY_REQUESTS_TITLE", systemImage: "tray")
                 }
@@ -160,9 +167,9 @@ struct RecordsView: View {
         // The trigger also fires on the way out of the foreground.
         guard scenePhase == .active else { return }
         let (host, container, source) = (host, modelContext.container, client.captureFailures)
-        let recentFailures = await Task.detached { RecentFailuresSection.failures(source.recent(), host: host) }.value
+        let readFailures = await RecentFailuresState.read(source)
         guard !Task.isCancelled else { return }
-        failures = recentFailures
+        recentFailures.resolve(readFailures.map { RecentFailuresSection.failures($0, host: host) })
         let worker = Task.detached(priority: .userInitiated) {
             try Self.sortedRecords(RecordSummary.load(host: host, in: container))
         }

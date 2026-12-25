@@ -129,6 +129,19 @@ final class FakeFailures: @unchecked Sendable {
     private let lock = NSLock()
     private var clearCount = 0
     private var error: (any Error)?
+    private var stored: [CaptureFailure] = []
+    private var loadError: (any Error)?
+
+    var recent: [CaptureFailure] {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+
+    /// Thrown by `recent` while set.
+    var readError: (any Error)? {
+        get { lock.withLock { loadError } }
+        set { lock.withLock { loadError = newValue } }
+    }
 
     var clears: Int {
         lock.withLock { clearCount }
@@ -141,7 +154,12 @@ final class FakeFailures: @unchecked Sendable {
     }
 
     var source: CaptureFailureSource {
-        CaptureFailureSource(recent: { [] }, clear: { [self] in
+        CaptureFailureSource(recent: { [self] in
+            try lock.withLock {
+                if let loadError { throw loadError }
+                return stored
+            }
+        }, clear: { [self] in
             try lock.withLock {
                 clearCount += 1
                 if let error { throw error }
