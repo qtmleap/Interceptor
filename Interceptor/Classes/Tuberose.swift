@@ -2,7 +2,6 @@
 //  Tuberose.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/18.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -47,21 +46,32 @@ public final class Tuberose: ObservableObject {
     @Published
     var lastDisconnectError: String?
 
-    /// Changes whenever history was deleted, so open lists reload their copies.
+    /// Changes whenever the history was written or deleted, so open lists reload their copies.
     @Published
     private(set) var historyRevision = 0
+
+    /// Why the tunnel could not record the last exchange, as a fixed category.
+    @Published
+    private(set) var recordingError: String?
+
+    /// Why saved data could not be erased on withdrawal; shown until dismissed.
+    @Published
+    var dataErasureError: String?
 
     /// Newest capture already examined per token host, so it is not parsed again.
     private(set) var lastProcessedRecordDate: [String: Date] = [:]
 
     let mudmouth: Mudmouth
     private var containerOverride: ModelContainer?
+    /// Tests replace the lock shared with the tunnel; `nil` is the shared one.
+    var historyLockURL: URL?
+    var historyObservation: AnyCancellable?
     private let pendingRevocations: PendingRevocationStore
     private let storage: any TokenStorage
     private let consentStore: UserDefaults
     private var wasConsentGranted: Bool
     private var consentObservation: AnyCancellable?
-    private let diagnostics: PluginExecutionDiagnosticsStore
+    let diagnostics: PluginExecutionDiagnosticsStore
     let vpn: VPNStatusSource
     private let stopWaiter: VPNStopWaiter
     private let connect: (@MainActor () async throws -> Void)?
@@ -109,6 +119,8 @@ public final class Tuberose: ObservableObject {
             loadStoredTokens()
         }
         guard observeLifecycle else { return }
+        reloadRecordingError()
+        observeHistoryChanges()
         isExpectingCapture = vpnStatus.isCaptureRunning
         observeVPNStatus()
         NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActiveNotification), name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -226,11 +238,30 @@ public final class Tuberose: ObservableObject {
         lastProcessedRecordDate = [:]
         stopVPNTunnel()
         lastDisconnectError = nil
-        diagnostics.clear()
+        do {
+            try diagnostics.clear()
+        } catch {
+            dataErasureError = error.localizedDescription
+        }
         // The certificate server and the tunnel watch the shared consent and close themselves.
         tokens = []
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+    }
+
+    func historyDidChange() {
+        historyRevision += 1
+        reloadRecordingError()
+    }
+
+    func reloadRecordingError() {
+        let error = ProxyRecorder.lastRecordingError()
+        if error != recordingError { recordingError = error }
+    }
+
+    /// After a deletion, so that what is captured from now on is examined again.
+    func forgetProcessedRecords() {
+        lastProcessedRecordDate = [:]
     }
 
     /// Refreshes tokens after a capture notification is tapped.
@@ -340,24 +371,6 @@ extension Tuberose {
             do { try deleteToken(forHost: host) } catch { firstError = firstError ?? error }
         }
         if let firstError { throw firstError }
-    }
-
-    /// Deletes the capture history, plugin diagnostics and all stored tokens.
-    func clearAllCapturedData(in context: ModelContext? = nil) async throws {
-        diagnostics.clear()
-        try await clearAllHistory(in: context)
-        try clearAllStoredTokens()
-    }
-
-    /// Deletes the capture history only; stored tokens are kept. Batches already saved stay deleted if a later one fails.
-    func clearAllHistory(in context: ModelContext? = nil) async throws {
-        let container = try context?.container ?? historyContainer()
-        // Also after a failure, which may have deleted a part.
-        defer { historyRevision += 1 }
-        try await Task.detached(priority: .userInitiated) {
-            try HistoryEraser.deleteAll(in: container)
-        }.value
-        lastProcessedRecordDate = [:]
     }
 }
 

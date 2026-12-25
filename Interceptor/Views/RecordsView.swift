@@ -2,7 +2,6 @@
 //  RecordsView.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/16.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -66,13 +65,15 @@ struct RecordsView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var client: Tuberose
-    @State private var summaries: [RecordSummary] = []
-    @State private var isLoaded = false
+    @State private var phase = LoadPhase<[RecordSummary]>.loading
+    @State private var attempt = 0
     @State private var searchText = ""
+    @State private var toast: FeedbackToast?
 
     private struct ReloadTrigger: Equatable {
         let revision: Int
         let isActive: Bool
+        let attempt: Int
     }
 
     /// Newest first, with the ID as a tie-breaker so the order is stable.
@@ -99,7 +100,7 @@ struct RecordsView: View {
     }
 
     var body: some View {
-        let records = Self.filteredRecords(summaries, query: searchText)
+        let records = Self.filteredRecords(phase.value ?? [], query: searchText)
         List(content: {
             ForEach(records, content: { record in
                 NavigationLink(destination: {
@@ -110,20 +111,35 @@ struct RecordsView: View {
             })
         })
         .listStyle(.plain)
-        .overlay {
-            if records.isEmpty, !searchText.isEmpty {
-                ContentUnavailableView.search(text: searchText)
-            } else if records.isEmpty, isLoaded {
-                ContentUnavailableView("EMPTY_REQUESTS_TITLE", systemImage: "tray")
-            }
-        }
-        // Runs on appear, and again after a return to the app or a deletion.
-        .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active)) {
+        .overlay { status(isEmpty: records.isEmpty) }
+        // Runs on appear, and again after a return to the app, a change of the history or a retry.
+        .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active, attempt: attempt)) {
             await reload()
         }
+        .refreshable { await reload() }
+        .feedbackToast($toast)
         .searchable(text: $searchText)
         .navigationTitle(host)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func status(isEmpty: Bool) -> some View {
+        switch phase {
+            case .loading:
+                ProgressView()
+            case .loaded:
+                if isEmpty, !searchText.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else if isEmpty {
+                    ContentUnavailableView("EMPTY_REQUESTS_TITLE", systemImage: "tray")
+                }
+            case let .failed(error):
+                LoadFailureView(title: "Unable to Load Requests", error: error) {
+                    phase = .loading
+                    attempt += 1
+                }
+        }
     }
 
     private func reload() async {
@@ -136,12 +152,13 @@ struct RecordsView: View {
         do {
             let loaded = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
-            summaries = loaded
-            isLoaded = true
+            _ = phase.resolve(.success(loaded))
         } catch is CancellationError {
             // A newer reload replaced this one.
         } catch {
             SwiftyLogger.error("Failed to load history: \(error)")
+            guard !Task.isCancelled else { return }
+            if phase.resolve(.failure(error)) { toast = .refreshFailed }
         }
     }
 }

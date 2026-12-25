@@ -1,5 +1,4 @@
 import Mudmouth
-import NetworkExtension
 import Observation
 import SwiftData
 
@@ -14,7 +13,7 @@ final class HistoryStorage {
 
     enum ResetResult: Equatable {
         case completed
-        /// Nothing was deleted because the tunnel did not stop.
+        /// Nothing was deleted because the tunnel could not be confirmed stopped.
         case captureStillActive
         case failed
         /// Another recovery step is running, or the store is already open.
@@ -30,7 +29,7 @@ final class HistoryStorage {
     private let openStore: @MainActor () throws -> ModelContainer
     private let resetStore: @MainActor () throws -> Void
     private let stopCapture: @MainActor () -> Void
-    private let checkVPNStatus: @MainActor () async -> NEVPNStatus
+    private let checkVPNStatus: @MainActor () async -> VPNStatusQueryResult
     private let waiter: VPNStopWaiter
 
     var canRetry: Bool {
@@ -46,7 +45,7 @@ final class HistoryStorage {
         reset: @escaping @MainActor () throws -> Void = { try ModelContainer.resetSharedStore() },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
-        checkVPNStatus: @escaping @MainActor () async -> NEVPNStatus = { await Mudmouth.default.currentVPNStatus() },
+        checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { await Mudmouth.default.queryVPNStatus() },
         waiter: VPNStopWaiter = VPNStopWaiter(),
     ) {
         openStore = open
@@ -70,7 +69,8 @@ final class HistoryStorage {
         // Set before the first suspension, so nothing else starts meanwhile.
         state = .resetting
         stopCapture()
-        guard await waiter.waitUntilStopped(checkVPNStatus) else {
+        // A status that cannot be read counts as running: resetting under a live tunnel would corrupt the store.
+        guard await waiter.wait(until: { await checkVPNStatus().isStopped }) else {
             state = .failed
             return .captureStillActive
         }

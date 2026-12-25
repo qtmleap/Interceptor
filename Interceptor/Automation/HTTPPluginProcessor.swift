@@ -22,9 +22,17 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
 
     private struct PhaseResult {
         var body: Data?
-        var intents: [PluginOutboundIntent] = []
+        var intents: [AttributedIntent] = []
         /// response.leave evaluations: built under the permit, run only after it is released.
         var deferred: [DeferredRun] = []
+        /// Revisions whose mutation is part of `body`.
+        var contributors: Set<String> = []
+    }
+
+    /// An outbound intent stays tied to the revision that asked for it, so a later revocation drops exactly that one.
+    private struct AttributedIntent: Sendable {
+        let revisionID: String
+        let intent: PluginOutboundIntent
     }
 
     private struct DeferredRun: Sendable {
@@ -73,6 +81,21 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         return current && outbound.isActive && fetchDispatcher.isActive
     }
 
+    /// The recheck for work already admitted for these revisions. A revocation the app could not write to the grants
+    /// leaves the generation unchanged, so the pending list is read as well, on both sides of the suspension.
+    private func isAuthorized(_ revisionIDs: Set<String>) async -> Bool {
+        guard !revisionIDs.contains(where: isRevocationPending) else { return false }
+        let authorized = await isAuthorized()
+        return authorized && !revisionIDs.contains(where: isRevocationPending)
+    }
+
+    /// Each intent rechecks its own revision until its bytes leave.
+    private func submit(_ intents: [AttributedIntent]) {
+        for item in intents {
+            outbound.submit([item.intent]) { [self] in await isAuthorized([item.revisionID]) }
+        }
+    }
+
     /// Synchronous so tunnel shutdown/revocation cannot leave a window for new outbound admission.
     func shutdown() {
         outbound.shutdown()
@@ -89,35 +112,39 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.
-    private func submitDeferred(_ runs: [DeferredRun], host: String, initialIntents: [PluginOutboundIntent]) {
+    private func submitDeferred(_ runs: [DeferredRun], host: String, initialIntents: [AttributedIntent]) {
         let executor = fetchExecutor, transport = outboundTransport
         let subjects = runs.map { PluginDiagnosticSubject(host: host, pluginID: $0.revisionID) }
         fetchDispatcher.submit(subjects: subjects) { [self] in
             var intents = initialIntents
             for run in runs where !isRevocationPending(run.revisionID) {
                 try Task.checkCancellation()
-                guard await isAuthorized() else { throw Failure.revoked }
+                let revisions: Set = [run.revisionID]
+                guard await isAuthorized(revisions) else { throw Failure.revoked }
                 let authorization: @Sendable () async -> Bool = { [self] in
                     guard !Task.isCancelled else { return false }
-                    return await isAuthorized()
+                    return await isAuthorized(revisions)
                 }
                 let manifest = run.manifest
                 let output = try await withTaskCancellationHandler {
                     try await executor.runV2(packageJSON: run.packageBytes, hook: run.hook, eventJSON: run.event,
                                              configJSON: run.config)
                     { request in
-                        try await Self.fetch(request, manifest: manifest, via: transport, isAuthorized: authorization)
+                        let response = try await Self.fetch(request, manifest: manifest, via: transport, isAuthorized: authorization)
+                        // Revoked while the request was in flight: the reply never reaches the plugin.
+                        guard await authorization() else { throw Failure.revoked }
+                        return response
                     }
                 } onCancel: { executor.cancel() }
-                guard await isAuthorized() else { throw Failure.revoked }
-                let fields = try Self.validate(output: output, manifest: run.manifest, intents: &intents)
+                guard await isAuthorized(revisions) else { throw Failure.revoked }
+                let fields = try Self.validate(output: output, manifest: run.manifest, revisionID: run.revisionID, intents: &intents)
                 // response.leave cannot mutate: any mutation is an invalid result.
                 guard fields["mutation"] == nil else { throw Failure.invalidResult }
             }
             // The complete result is validated before any send; authorization is rechecked first.
             try Task.checkCancellation()
             guard await isAuthorized() else { throw Failure.revoked }
-            outbound.submit(intents) { [self] in await isAuthorized() }
+            submit(intents)
         }
     }
 
@@ -166,9 +193,9 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         // The complete phase, including every result and mutation, is validated before any send.
         // No networking is awaited while a phase or VM permit is held.
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
-        guard await isAuthorized() else { throw Failure.revoked }
+        guard await isAuthorized(result.contributors) else { throw Failure.revoked }
         if result.deferred.isEmpty {
-            outbound.submit(result.intents) { [self] in await isAuthorized() }
+            submit(result.intents)
         } else {
             submitDeferred(result.deferred, host: request.host, initialIntents: result.intents)
         }
@@ -187,8 +214,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         // filtering below does not admit streaming or unsupported traffic to hooks.
         guard let original, !original.isEmpty, original.count <= Self.bodyLimit else { return PhaseResult() }
         var body = original
-        var receivedMutation = false
-        var intents: [PluginOutboundIntent] = []
+        var contributors: Set<String> = []
+        var intents: [AttributedIntent] = []
         var deferred: [DeferredRun] = []
         for approved in snapshot.revisions {
             guard await isAuthorized() else { throw Failure.revoked }
@@ -211,7 +238,9 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                 continue
             }
             guard await isAuthorized() else { throw Failure.revoked }
-            let fields = try Self.validate(output: output, manifest: manifest, intents: &intents)
+            // Revoked while it ran: nothing it produced is used.
+            guard !isRevocationPending(approved.revisionID) else { continue }
+            let fields = try Self.validate(output: output, manifest: manifest, revisionID: approved.revisionID, intents: &intents)
             if let mutation = fields["mutation"] {
                 guard isEnter, manifest.read.body == .json,
                       isResponse ? manifest.writeResponseBody : manifest.writeRequestBody,
@@ -222,13 +251,14 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                 let bytes = try value.data()
                 guard bytes.count <= Self.bodyLimit else { throw Failure.invalidResult }
                 body = bytes
-                receivedMutation = true
+                contributors.insert(approved.revisionID)
             }
         }
-        guard await isAuthorized() else { throw Failure.revoked }
-        guard isEnter, receivedMutation else { return PhaseResult(intents: intents, deferred: deferred) }
+        // An earlier mutation cannot be taken back out of the body, so its revocation fails the phase.
+        guard await isAuthorized(contributors) else { throw Failure.revoked }
+        guard isEnter, !contributors.isEmpty else { return PhaseResult(intents: intents, deferred: deferred) }
         guard try JSONValue(parsing: body) != JSONValue(parsing: original) else { return PhaseResult(intents: intents) }
-        return PhaseResult(body: body, intents: intents)
+        return PhaseResult(body: body, intents: intents, contributors: contributors)
     }
 
     /// Bounds the event to granted fields before VM admission. C independently enforces the
@@ -272,8 +302,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     /// Strict result and action validation shared by sync and fetch runs. Appends only validated legacy HTTP intents.
-    private static func validate(output: Data, manifest: PluginManifest,
-                                 intents: inout [PluginOutboundIntent]) throws -> [String: JSONValue]
+    private static func validate(output: Data, manifest: PluginManifest, revisionID: String,
+                                 intents: inout [AttributedIntent]) throws -> [String: JSONValue]
     {
         guard output.count <= JavaScriptLimits.maxResultBytes,
               let fields = try JSONValue(parsing: output).objectValue,
@@ -287,7 +317,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                 guard manifest.schemaVersion == 2,
                       let intent = try? PluginOutboundIntent.validating(action, manifest: manifest)
                 else { throw Failure.invalidResult }
-                intents.append(intent)
+                intents.append(AttributedIntent(revisionID: revisionID, intent: intent))
                 guard intents.count <= JavaScriptLimits.maxActions else { throw Failure.invalidResult }
             } else {
                 // Legacy webhook actions remain display-only, but must still cross a strict boundary.
@@ -325,62 +355,5 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
             }
         }
         return .object(result)
-    }
-}
-
-/// FIFO admission for whole hook phases: one active phase plus a bounded queue.
-/// Overload fails fast with `.busy` instead of growing an unbounded backlog.
-actor HTTPPluginPhaseAdmission {
-    private struct Waiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, Error>
-    }
-
-    private let maximumWaiting: Int
-    private var isActive = false
-    private var waiters: [Waiter] = []
-
-    init(maximumWaiting: Int = 8) {
-        self.maximumWaiting = maximumWaiting
-    }
-
-    func acquire() async throws {
-        if Task.isCancelled {
-            throw JavaScriptExecutionError.cancelled
-        }
-        if !isActive {
-            isActive = true
-            return
-        }
-        guard waiters.count < maximumWaiting else { throw JavaScriptExecutionError.busy }
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                // Runs on the actor in the same turn as the append. Cancellation before registration
-                // is seen here; later cancellation finds the waiter through cancelWaiter.
-                if Task.isCancelled {
-                    continuation.resume(throwing: JavaScriptExecutionError.cancelled)
-                } else {
-                    waiters.append(Waiter(id: id, continuation: continuation))
-                }
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id) }
-        }
-    }
-
-    /// Hands the permit to the oldest waiter, or frees it when nobody waits.
-    func release() {
-        if waiters.isEmpty {
-            isActive = false
-        } else {
-            waiters.removeFirst().continuation.resume()
-        }
-    }
-
-    private func cancelWaiter(_ id: UUID) {
-        // Already granted or never queued: nothing to do. Removal guarantees a single resume.
-        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-        waiters.remove(at: index).continuation.resume(throwing: JavaScriptExecutionError.cancelled)
     }
 }

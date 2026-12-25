@@ -46,7 +46,8 @@ struct PluginDiagnosticEntry: Codable, Equatable, Sendable {
 }
 
 /// Aggregated outcomes shared by the tunnel (writer) and the app (reader). Writes are coalesced off the caller's
-/// thread, merged into the file on disk and atomic. Losing diagnostics is acceptable, so failures are ignored.
+/// thread, merged into the file on disk and atomic. Losing diagnostics is acceptable, so failures to record are ignored;
+/// failures to erase are thrown.
 final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     static let maxEntries = 64
     private static let maxFileBytes = 256 * 1_024
@@ -65,8 +66,18 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private let flushDelay: TimeInterval
     private let isRecordingAllowed: @Sendable () -> Bool
     private let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility)
+    /// Outcomes not yet written, with the clear generation they were recorded in.
+    private struct Buffered {
+        let generation: Int
+        var entry: PluginDiagnosticEntry
+    }
+
+    private struct ClearMarker: Codable {
+        let clearGeneration: Int
+    }
+
     // Both are confined to `queue`.
-    private var pending: [PluginDiagnosticSubject: PluginDiagnosticEntry] = [:]
+    private var pending: [PluginDiagnosticSubject: Buffered] = [:]
     private var isFlushScheduled = false
 
     init(fileURL: URL?, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true }) {
@@ -75,14 +86,20 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         self.isRecordingAllowed = isRecordingAllowed
     }
 
-    /// Erases every outcome. The marker also discards what another process still has buffered from before.
-    func clear(at date: Date = .now) {
-        queue.sync {
+    /// Erases every outcome. Advancing the generation also discards what another process still has buffered.
+    func clear() throws {
+        try queue.sync {
             pending = [:]
-            guard let fileURL, let clearedURL else { return }
-            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? JSONEncoder().encode(date).write(to: clearedURL, options: writingOptions)
-            try? FileManager.default.removeItem(at: fileURL)
+            guard let fileURL, let markerURL else { return }
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // Advanced before the removal, so a writer that is mid-flush sees it and drops what it wrote.
+            let marker = try ClearMarker(clearGeneration: readGeneration() + 1)
+            try JSONEncoder().encode(marker).write(to: markerURL, options: writingOptions)
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch CocoaError.fileNoSuchFile {
+                // Nothing was recorded yet.
+            }
         }
     }
 
@@ -93,22 +110,30 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             pluginID: subject.pluginID.map(Self.key(forRevision:)),
         )
         queue.async { [self] in
+            guard let generation = try? readGeneration() else { return }
             let entry = PluginDiagnosticEntry(
                 host: subject.host, pluginID: subject.pluginID,
                 counts: [outcome.rawValue: 1], lastAt: date, lastOutcome: outcome,
             )
-            if pending[subject] != nil {
-                pending[subject]?.merge(entry)
+            if pending[subject]?.generation == generation {
+                pending[subject]?.entry.merge(entry)
             } else {
-                if pending.count >= Self.maxEntries, let oldest = pending.min(by: { $0.value.lastAt < $1.value.lastAt }) {
+                if pending[subject] == nil, pending.count >= Self.maxEntries,
+                   let oldest = pending.min(by: { $0.value.entry.lastAt < $1.value.entry.lastAt })
+                {
                     pending[oldest.key] = nil
                 }
-                pending[subject] = entry
+                pending[subject] = Buffered(generation: generation, entry: entry)
             }
             guard !isFlushScheduled else { return }
             isFlushScheduled = true
             queue.asyncAfter(deadline: .now() + flushDelay) { [self] in write() }
         }
+    }
+
+    /// Returns once earlier `record` calls are buffered, without writing them. Tests only.
+    func waitForBufferedRecords() {
+        queue.sync {}
     }
 
     /// Writes anything still buffered before returning.
@@ -130,11 +155,22 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
               let data = try? Data(contentsOf: fileURL),
               let entries = try? JSONDecoder().decode([PluginDiagnosticEntry].self, from: data)
         else { return [] }
-        return current(entries)
+        return entries
     }
 
-    private var clearedURL: URL? {
+    private var markerURL: URL? {
         fileURL?.appendingPathExtension("cleared")
+    }
+
+    /// Advanced by every `clear`, in whichever process ran it. Throws while the marker exists but cannot be read.
+    private func readGeneration() throws -> Int {
+        guard let markerURL else { return 0 }
+        do {
+            let data = try Data(contentsOf: markerURL)
+            return (try? JSONDecoder().decode(ClearMarker.self, from: data))?.clearGeneration ?? 0
+        } catch CocoaError.fileReadNoSuchFile {
+            return 0
+        }
     }
 
     private var writingOptions: Data.WritingOptions {
@@ -145,13 +181,6 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         return options
     }
 
-    /// Drops whatever predates the last `clear`.
-    private func current(_ entries: [PluginDiagnosticEntry]) -> [PluginDiagnosticEntry] {
-        guard let clearedURL, let data = try? Data(contentsOf: clearedURL),
-              let cleared = try? JSONDecoder().decode(Date.self, from: data) else { return entries }
-        return entries.filter { $0.lastAt > cleared }
-    }
-
     private func write() {
         isFlushScheduled = false
         guard let fileURL, !pending.isEmpty else { return }
@@ -159,8 +188,12 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             pending = [:]
             return
         }
+        guard let generation = try? readGeneration() else { return }
+        let current = pending.values.filter { $0.generation == generation }.map(\.entry)
+        pending = [:]
+        guard !current.isEmpty else { return }
         var merged = Dictionary(stored().map { ($0.subject, $0) }) { first, _ in first }
-        for entry in current(Array(pending.values)) {
+        for entry in current {
             let subject = entry.subject
             if merged[subject] != nil {
                 merged[subject]?.merge(entry)
@@ -168,9 +201,12 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
                 merged[subject] = entry
             }
         }
-        pending = [:]
         let newest = Array(merged.values.sorted { $0.lastAt > $1.lastAt }.prefix(Self.maxEntries))
         try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(newest).write(to: fileURL, options: writingOptions)
+        // Another process may have cleared between the read and the write; its erasure wins.
+        if (try? readGeneration()) != generation {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 }

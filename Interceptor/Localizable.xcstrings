@@ -6844,6 +6844,214 @@
           }
         }
       }
+    },
+    "Unable to Refresh": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Refresh"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新できません"
+          }
+        }
+      }
+    },
+    "Unable to Load Requests": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Load Requests"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リクエストを読み込めません"
+          }
+        }
+      }
+    },
+    "Unable to Load Record": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Load Record"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記録を読み込めません"
+          }
+        }
+      }
+    },
+    "Unable to Load History": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Load History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴を読み込めません"
+          }
+        }
+      }
+    },
+    "Delete Saved Tokens": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Saved Tokens"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みトークンを削除"
+          }
+        }
+      }
+    },
+    "Delete Saved Tokens?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Saved Tokens?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みトークンを削除しますか？"
+          }
+        }
+      }
+    },
+    "DELETE_SAVED_TOKENS_CONFIRMATION": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All saved tokens are erased from this device. Captured history is not affected."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このデバイスに保存されたトークンをすべて削除します。通信履歴は削除されません。"
+          }
+        }
+      }
+    },
+    "Saved Tokens Deleted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved Tokens Deleted"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みトークンを削除しました"
+          }
+        }
+      }
+    },
+    "HISTORY_DELETION_INTERRUPTED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion was interrupted because time ran out in the background. Try again to delete the rest."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドでの実行時間が終了したため、削除を中断しました。残りを削除するには、もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "DATA_ERASURE_PARTIAL": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some data could not be deleted."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のデータを削除できませんでした。"
+          }
+        }
+      }
+    },
+    "DATA_ERASURE_HISTORY": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通信履歴"
+          }
+        }
+      }
+    },
+    "DATA_ERASURE_TOKENS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved Tokens"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みトークン"
+          }
+        }
+      }
+    },
+    "DATA_ERASURE_DIAGNOSTICS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plugin Diagnostics"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの実行記録"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

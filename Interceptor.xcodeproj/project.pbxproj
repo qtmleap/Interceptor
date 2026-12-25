@@ -103,6 +103,7 @@
 				Localizable.xcstrings,
 				Structs/CaptureHostList.swift,
 				Automation/AutomationSharedConfiguration.swift,
+				Automation/HTTPPluginPhaseAdmission.swift,
 				Automation/HTTPPluginProcessor.swift,
 				Automation/PendingRevocationStore.swift,
 				Automation/PluginExecutionDiagnosticsStore.swift,

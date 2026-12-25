@@ -18,6 +18,14 @@ extension NEVPNStatus {
     }
 }
 
+extension VPNStatusQueryResult {
+    /// Only a status that was actually read can prove that the tunnel is down.
+    var isStopped: Bool {
+        guard case let .status(status) = self else { return false }
+        return status.isStopped
+    }
+}
+
 /// Where the VPN state comes from; tests replace it.
 struct VPNStatusSource: Sendable {
     /// The last known status, for views.
@@ -44,8 +52,14 @@ struct VPNStopWaiter: Sendable {
     /// `false` when the tunnel was still active after the last attempt.
     @MainActor
     func waitUntilStopped(_ status: @MainActor () async -> NEVPNStatus) async -> Bool {
+        await wait { await status().isStopped }
+    }
+
+    /// `false` when the last attempt still could not tell that the tunnel is down.
+    @MainActor
+    func wait(until isStopped: @MainActor () async -> Bool) async -> Bool {
         for attempt in 0 ..< attempts {
-            if await status().isStopped { return true }
+            if await isStopped() { return true }
             if attempt + 1 < attempts { await sleep(interval) }
         }
         return false

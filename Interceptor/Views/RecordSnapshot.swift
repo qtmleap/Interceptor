@@ -5,6 +5,26 @@ import SwiftData
 // History screens only ever hold these copies. The tunnel prunes old records while the app is open, and touching a
 // deleted model object traps.
 
+/// What one host's row shows on Home.
+struct HostSummary: Identifiable, Equatable, Sendable {
+    let host: String
+    let count: Int
+
+    var id: String {
+        host
+    }
+
+    /// Read in a fresh context, so that what the tunnel wrote from its own process is seen.
+    static func load(in container: ModelContainer) throws -> [HostSummary] {
+        let context = ModelContext(container)
+        return try context.fetch(FetchDescriptor<RecordGroup>(sortBy: [SortDescriptor(\.host)])).map { group in
+            let host = group.host
+            let records = FetchDescriptor<Record>(predicate: #Predicate { $0.host?.host == host })
+            return try HostSummary(host: host, count: context.fetchCount(records))
+        }
+    }
+}
+
 /// What one history row shows.
 struct RecordSummary: Identifiable, Equatable, Sendable {
     let id: UUID

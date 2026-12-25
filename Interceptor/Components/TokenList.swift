@@ -2,7 +2,6 @@
 //  TokenList.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/14.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -209,9 +208,11 @@ struct FeedbackToast: Equatable {
     /// Makes repeated messages distinct, so each one restarts the timer.
     private let id = UUID()
     let message: LocalizedStringResource
+    let systemImage: String
 
-    init(_ message: LocalizedStringResource) {
+    init(_ message: LocalizedStringResource, systemImage: String = "checkmark.circle.fill") {
         self.message = message
+        self.systemImage = systemImage
     }
 }
 
@@ -228,7 +229,7 @@ private struct FeedbackToastModifier: ViewModifier {
         content
             .overlay(alignment: .bottom) {
                 if let toast {
-                    Label { Text(toast.message) } icon: { Image(systemName: "checkmark.circle.fill") }
+                    Label { Text(toast.message) } icon: { Image(systemName: toast.systemImage) }
                         .font(.subheadline)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)

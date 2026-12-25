@@ -33,6 +33,13 @@ struct DataUseDetailsView: View {
             Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
         }
         .feedbackToast($toast)
+        .alert("Unable to Delete", isPresented: Binding(get: { client.dataErasureError != nil },
+                                                        set: { if !$0 { client.dataErasureError = nil } }))
+        {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: client.dataErasureError ?? "")
+        }
         .navigationTitle("Data Use & Consent")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

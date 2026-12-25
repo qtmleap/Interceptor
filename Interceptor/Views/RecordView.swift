@@ -2,7 +2,6 @@
 //  RecordView.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/16.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -145,10 +144,13 @@ private struct BodyLink: View {
 }
 
 struct RecordView: View {
-    private enum Phase: Equatable {
+    private enum Phase {
         case loading
         case loaded(RecordDetail)
+        /// The record was pruned or deleted.
         case unavailable
+        /// It could not be read, so it may well still exist.
+        case failed(any Error)
     }
 
     let recordID: UUID
@@ -158,6 +160,7 @@ struct RecordView: View {
     @State private var phase = Phase.loading
     @State private var selection: Int = 0
     @State private var toast: FeedbackToast?
+    @State private var attempt = 0
 
     init(recordID: UUID) {
         self.recordID = recordID
@@ -166,6 +169,7 @@ struct RecordView: View {
     private struct ReloadTrigger: Equatable {
         let revision: Int
         let isActive: Bool
+        let attempt: Int
     }
 
     private func requestView(_ record: RecordDetail) -> some View {
@@ -237,8 +241,8 @@ struct RecordView: View {
             .feedbackToast($toast)
             .listStyle(.plain)
             .navigationBarTitleDisplayMode(.inline)
-            // Runs on appear, and again after a return to the app or a deletion.
-            .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active)) {
+            // Runs on appear, and again after a return to the app, a change of the history or a retry.
+            .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active, attempt: attempt)) {
                 await reload()
             }
     }
@@ -261,6 +265,11 @@ struct RecordView: View {
                 .tabViewStyle(.page(indexDisplayMode: .never))
             case .unavailable:
                 ContentUnavailableView("Record No Longer Available", systemImage: "trash")
+            case let .failed(error):
+                LoadFailureView(title: "Unable to Load Record", error: error) {
+                    phase = .loading
+                    attempt += 1
+                }
         }
     }
 
@@ -276,8 +285,13 @@ struct RecordView: View {
             phase = detail.map(Phase.loaded) ?? .unavailable
         } catch {
             SwiftyLogger.error("Failed to load record: \(error)")
-            // A copy already on screen stays; a failed read does not mean the record is gone.
-            if phase == .loading { phase = .unavailable }
+            guard !Task.isCancelled else { return }
+            switch phase {
+                // A copy already on screen stays; a failed read does not mean the record is gone.
+                case .loaded: toast = .refreshFailed
+                case .unavailable: break
+                case .loading, .failed: phase = .failed(error)
+            }
         }
     }
 }

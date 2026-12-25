@@ -142,6 +142,27 @@ final class BodyContentDecodingTests: XCTestCase {
         """.replacingOccurrences(of: #"\\/"#, with: #"\/"#))
     }
 
+    /// Nested within the parser's depth limit, every element gets its own deeply indented line.
+    func testDeeplyNestedJSONStopsAtTheBudgetInsteadOfExpanding() {
+        let limit = BodyContent.jsonHighlightByteLimit
+        let depth = 100
+        let elements = Array(repeating: "1", count: 100_000).joined(separator: ",")
+        let source = String(repeating: "[", count: depth) + elements + String(repeating: "]", count: depth)
+        XCTAssertLessThan(source.utf8.count, limit, "Only the expansion is over the budget")
+
+        let (output, isComplete) = JSONPrettyPrinter.layout(Array(source.utf8), maxBytes: limit)
+
+        XCTAssertFalse(isComplete)
+        XCTAssertLessThanOrEqual(output.count, limit)
+        // Some slack for the allocator rounding up.
+        XCTAssertLessThan(output.capacity, limit + limit / 8, "Nothing near the expanded size is allocated")
+        XCTAssertNil(JSONPrettyPrinter.formatLossless(Data(source.utf8), maxBytes: limit))
+        XCTAssertEqual(JSONPrettyPrinter.format(source, maxBytes: limit, objectOnly: false), source)
+        let content = BodyContent(data: Data(source.utf8))
+        XCTAssertFalse(content.isJSON)
+        XCTAssertEqual(content.text, source)
+    }
+
     func testMalformedJSONIsShownAsSent() {
         let deep = String(repeating: "[", count: 1_000) + String(repeating: "]", count: 1_000)
         for source in ["{\"a\":1,}", "[01]", "{\"a\"}", "[1] [2]", "{\"a\":\"\\q\"}", "[", "42", deep] {

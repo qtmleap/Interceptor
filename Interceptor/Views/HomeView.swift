@@ -2,7 +2,6 @@
 //  HomeView.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/16.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -16,18 +15,26 @@ struct HomeView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var client: Tuberose
-    @Query(sort: \RecordGroup.host, order: .forward) private var groups: [RecordGroup]
+    /// A copy rather than a `@Query`, which does not see what the tunnel writes from its own process.
+    @State private var hosts = LoadPhase<[HostSummary]>.loading
+    @State private var attempt = 0
+    @State private var toast: FeedbackToast?
     @State private var isPresented: Bool = false
     @State private var showCaptureSetup = false
     @State private var deletionError: String?
-    @State private var recordingError: String?
     @State private var showRecordingError = false
     /// Hidden on this screen only; the tunnel's report stays until it records an exchange again.
     @State private var acknowledgedRecordingError: String?
 
+    private struct ReloadTrigger: Equatable {
+        let revision: Int
+        let isActive: Bool
+        let attempt: Int
+    }
+
     var body: some View {
         List(content: {
-            ForEach(groups, content: { group in
+            ForEach(hosts.value ?? [], content: { group in
                 NavigationLink(destination: {
                     RecordsView(host: group.host)
                 }, label: {
@@ -38,7 +45,7 @@ struct HomeView: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Spacer()
-                                Text(group.records.count, format: .number)
+                                Text(group.count, format: .number)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                             })
@@ -51,11 +58,15 @@ struct HomeView: View {
             })
         })
         .listStyle(.plain)
-        .overlay {
-            if groups.isEmpty {
-                emptyState
-            }
+        .overlay { status }
+        .task(id: ReloadTrigger(revision: client.historyRevision, isActive: scenePhase == .active, attempt: attempt)) {
+            await reload()
         }
+        .refreshable {
+            client.reloadRecordingError()
+            await reload()
+        }
+        .feedbackToast($toast)
         .sheet(isPresented: $showCaptureSetup) {
             FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
                             startCapture: { try await client.startCapture() })
@@ -76,9 +87,13 @@ struct HomeView: View {
         } message: {
             Text(verbatim: client.lastConnectionError ?? "")
         }
-        .onAppear(perform: reloadRecordingError)
-        .onChange(of: scenePhase) { reloadRecordingError() }
-        .onChange(of: client.vpnStatus) { reloadRecordingError() }
+        .onAppear(perform: client.reloadRecordingError)
+        .onChange(of: scenePhase) { client.reloadRecordingError() }
+        .onChange(of: client.vpnStatus) { client.reloadRecordingError() }
+        // Once the tunnel recorded again, a later failure is news.
+        .onChange(of: client.recordingError, initial: true) {
+            if client.recordingError == nil { acknowledgedRecordingError = nil }
+        }
         .navigationTitle(Text("TITLE_HOME"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(content: {
@@ -89,7 +104,7 @@ struct HomeView: View {
                     Image(systemName: "trash.fill")
                 })
                 .accessibilityLabel(Text("LABEL_CLEAR_REQUESTS"))
-                .disabled(groups.isEmpty)
+                .disabled(!canClearHistory)
                 .confirmationDialog(NSLocalizedString("LABEL_CLEAR_REQUESTS", comment: ""), isPresented: $isPresented, titleVisibility: .visible, actions: {
                     Button(role: .destructive, action: {
                         // 全削除
@@ -102,7 +117,7 @@ struct HomeView: View {
                 })
             })
             ToolbarItem(placement: .topBarTrailing) {
-                if let recordingError, recordingError != acknowledgedRecordingError {
+                if let error = client.recordingError, error != acknowledgedRecordingError {
                     recordingErrorButton
                 }
             }
@@ -139,7 +154,7 @@ struct HomeView: View {
             if client.isConnected {
                 Button("Restart Capture", action: restartCapture)
             }
-            Button("Dismiss") { acknowledgedRecordingError = recordingError }
+            Button("Dismiss") { acknowledgedRecordingError = client.recordingError }
         } message: {
             Text(recordingErrorMessage)
         }
@@ -147,22 +162,57 @@ struct HomeView: View {
 
     /// Mudmouth reports a fixed category, never captured data.
     private var recordingErrorMessage: LocalizedStringKey {
-        switch recordingError {
+        switch client.recordingError {
             case "store_unavailable": "RECORDING_ERROR_STORE_UNAVAILABLE"
             case "fetch_failed": "RECORDING_ERROR_FETCH_FAILED"
             default: "RECORDING_ERROR_SAVE_FAILED"
         }
     }
 
-    private func reloadRecordingError() {
-        recordingError = ProxyRecorder.lastRecordingError()
-        // Once the tunnel recorded again, a later failure is news.
-        if recordingError == nil { acknowledgedRecordingError = nil }
+    private func restartCapture() {
+        acknowledgedRecordingError = client.recordingError
+        Task { await client.restartCapture() }
     }
 
-    private func restartCapture() {
-        acknowledgedRecordingError = recordingError
-        Task { await client.restartCapture() }
+    private var canClearHistory: Bool {
+        switch hosts {
+            case .loading: false
+            case let .loaded(hosts): !hosts.isEmpty
+            // What cannot be read can still be deleted.
+            case .failed: true
+        }
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        switch hosts {
+            case .loading:
+                EmptyView()
+            case let .loaded(hosts):
+                if hosts.isEmpty { emptyState }
+            case let .failed(error):
+                LoadFailureView(title: "Unable to Load History", error: error) {
+                    hosts = .loading
+                    attempt += 1
+                }
+        }
+    }
+
+    private func reload() async {
+        // The trigger also fires on the way out of the foreground.
+        guard scenePhase == .active else { return }
+        let container = modelContext.container
+        do {
+            let loaded = try await Task.detached(priority: .userInitiated) {
+                try HostSummary.load(in: container)
+            }.value
+            guard !Task.isCancelled else { return }
+            _ = hosts.resolve(.success(loaded))
+        } catch {
+            SwiftyLogger.error("Failed to load history: \(error)")
+            guard !Task.isCancelled else { return }
+            if hosts.resolve(.failure(error)) { toast = .refreshFailed }
+        }
     }
 
     private var emptyState: some View {

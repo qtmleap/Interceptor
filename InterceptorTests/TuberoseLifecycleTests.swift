@@ -285,8 +285,29 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.local, [splatoon3: stuck])
 
         await assertThrowsErrorAsync { try await tuberose.clearAllCapturedData(in: fixture.context) } verify: {
-            XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
+            let failures = ($0 as? DataErasureFailure)?.failures
+            XCTAssertEqual(failures?.map(\.part), [.tokens])
+            XCTAssertEqual(failures?.first?.error as? MockTokenStorage.Failure, .delete)
         }
         XCTAssertEqual(tuberose.tokens, [stuck])
+    }
+
+    func testClearAllCapturedDataStillDeletesTokensWhenHistoryCannotBeDeleted() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
+        try fixture.insertSplatoon2Record(session: "one")
+        fixture.diagnostics.record(PluginDiagnosticSubject(host: "a.example.com", pluginID: nil), .executed)
+        let tuberose = fixture.makeTuberose()
+        // The lock cannot be created in a directory that does not exist.
+        tuberose.historyLockURL = URL.temporaryDirectory.appending(path: "missing-\(UUID().uuidString)/store.lock")
+
+        await assertThrowsErrorAsync { try await tuberose.clearAllCapturedData(in: fixture.context) } verify: {
+            XCTAssertEqual(($0 as? DataErasureFailure)?.failures.map(\.part), [.history])
+        }
+
+        XCTAssertGreaterThan(try fixture.context.fetchCount(FetchDescriptor<Record>()), 0)
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+        XCTAssertTrue(fixture.storage.local.isEmpty)
+        XCTAssertTrue(fixture.diagnostics.entries().isEmpty)
     }
 }

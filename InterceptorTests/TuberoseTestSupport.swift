@@ -133,6 +133,8 @@ final class TuberoseFixture {
     let consentStore: UserDefaults
     let preferences: UserDefaults
     private let suites = (0 ..< 3).map { _ in "InterceptorTests.\(UUID().uuidString)" }
+    /// Stands in for the lock shared with the tunnel.
+    let lockURL = URL.temporaryDirectory.appending(path: "store-\(UUID().uuidString).lock")
     let pendingRevocations: PendingRevocationStore
     let diagnostics = PluginExecutionDiagnosticsStore(
         fileURL: URL.temporaryDirectory.appending(path: "diagnostics-\(UUID().uuidString)/diagnostics.json"),
@@ -172,6 +174,7 @@ final class TuberoseFixture {
             observeLifecycle: observeLifecycle,
         )
         tuberose.useHistoryContainer(container)
+        tuberose.historyLockURL = lockURL
         return tuberose
     }
 

@@ -113,20 +113,50 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(PluginDiagnosticEntry.latest(in: entries, revisionID: second, hosts: [])?.lastOutcome, .failed)
     }
 
-    func testClearAlsoDiscardsWhatAnotherWriterStillBuffers() {
+    func testClearAlsoDiscardsWhatAnotherWriterStillBuffers() throws {
         let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
         let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
         let start = Date(timeIntervalSince1970: 1_750_000_000)
         tunnel.record(subject("written.example.com"), .executed, at: start)
         tunnel.flush()
         tunnel.record(subject("buffered.example.com"), .executed, at: start.addingTimeInterval(1))
+        tunnel.waitForBufferedRecords()
 
-        app.clear(at: start.addingTimeInterval(2))
+        try app.clear()
         tunnel.flush()
 
         XCTAssertTrue(app.entries().isEmpty)
         tunnel.record(subject("later.example.com"), .executed, at: start.addingTimeInterval(3))
         XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"])
+    }
+
+    func testSameSubjectEventsSpanningAClearKeepOnlyTheLaterOnes() throws {
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        // Stamped ahead of the clear, as by a clock that was set back later: comparing dates would keep it.
+        tunnel.record(subject("a.example.com"), .failed, at: .now.addingTimeInterval(3_600))
+        tunnel.waitForBufferedRecords()
+
+        try app.clear()
+        let later = Date(timeIntervalSince1970: 1_750_000_000)
+        tunnel.record(subject("a.example.com"), .executed, at: later)
+        tunnel.flush()
+
+        let entries = app.entries()
+        XCTAssertEqual(entries.map(\.counts), [["executed": 1]])
+        XCTAssertEqual(entries.first?.lastAt, later)
+    }
+
+    func testErasureFailuresAreThrownButNothingToEraseIsNot() throws {
+        XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: nil).clear())
+        XCTAssertNoThrow(try PluginExecutionDiagnosticsStore(fileURL: fileURL).clear())
+
+        // A file where the directory belongs makes the erasure fail.
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: directory)
+        try Data().write(to: directory)
+
+        XCTAssertThrowsError(try PluginExecutionDiagnosticsStore(fileURL: fileURL).clear())
     }
 
     func testNothingIsWrittenWhileRecordingIsNotAllowed() {

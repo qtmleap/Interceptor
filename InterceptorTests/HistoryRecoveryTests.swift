@@ -25,6 +25,8 @@ final class HistoryRecoveryTests: XCTestCase {
 
     private let store = Store()
     private let vpn = FakeVPN()
+    /// The status cannot be read for as long as this is set.
+    private var isStatusUnavailable = false
 
     private func makeStorage(reset: (@MainActor () throws -> Void)? = nil) -> HistoryStorage {
         HistoryStorage(
@@ -40,7 +42,9 @@ final class HistoryRecoveryTests: XCTestCase {
                 store.failsToOpen = false
             },
             stopCapture: { [store] in store.stops += 1 },
-            checkVPNStatus: { [vpn] in await vpn.source.current() },
+            checkVPNStatus: { [self] in
+                isStatusUnavailable ? .unavailable : await .status(vpn.source.current())
+            },
             waiter: vpn.waiter,
         )
     }
@@ -55,6 +59,24 @@ final class HistoryRecoveryTests: XCTestCase {
             XCTAssertNil(storage.container)
         }
         XCTAssertEqual(store.resets, 0, "Nothing is deleted while the tunnel may be writing")
+    }
+
+    func testAnUnreadableStatusRefusesTheResetUntilItCanBeRead() async {
+        let storage = makeStorage()
+        isStatusUnavailable = true
+
+        let refused = await storage.reset()
+
+        XCTAssertEqual(refused, .captureStillActive)
+        XCTAssertEqual(storage.state, .failed)
+        XCTAssertEqual(store.resets, 0)
+
+        isStatusUnavailable = false
+        vpn.status = .disconnected
+        let result = await storage.reset()
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(store.resets, 1)
     }
 
     func testResetWaitsForTheTunnelToStopThenPublishesAFreshStore() async {
@@ -89,7 +111,7 @@ final class HistoryRecoveryTests: XCTestCase {
             stopCapture: {},
             checkVPNStatus: {
                 await gate.wait()
-                return .disconnected
+                return .status(.disconnected)
             },
         )
         let running = Task { await slow.reset() }

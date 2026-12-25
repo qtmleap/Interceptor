@@ -108,11 +108,11 @@ final class HistorySnapshotTests: XCTestCase {
         try insert(groups: 2, into: container, capturedAt: start)
         var captured: [String] = []
 
-        try HistoryEraser.deleteAll(in: container, batchSize: 3) {
+        try HistoryEraser.deleteAll(in: container, batchSize: 3, afterBatch: {
             if captured.isEmpty {
                 captured = try insert(groups: 1, into: container, capturedAt: start.addingTimeInterval(60))
             }
-        }
+        })
 
         XCTAssertEqual(try count(Record.self, in: container), 4)
         XCTAssertEqual(try count(RecordGroup.self, in: container), 1)
@@ -121,6 +121,101 @@ final class HistorySnapshotTests: XCTestCase {
         for summary in kept {
             XCTAssertEqual(try RecordDetail.load(id: summary.id, in: container)?.responseBody?.data, Data("body".utf8))
         }
+    }
+
+    private func recordIDs(in container: ModelContainer) throws -> Set<UUID> {
+        try Set(ModelContext(container).fetch(FetchDescriptor<Record>()).map(\.id))
+    }
+
+    /// The tunnel writes and prunes between batches, with its clock set back.
+    func testConcurrentCaptureAndPruningNeverUseUpTheDeletionOfOriginalRecords() throws {
+        let url = directory.appending(path: "history.sqlite")
+        let lockURL = directory.appending(path: "store.lock")
+        let app = try ModelContainer.open(at: url)
+        let tunnel = try ModelContainer.open(at: url)
+        try insert(groups: 3, into: app)
+        let originals = try recordIDs(in: app)
+        var captured: Set<UUID>?
+
+        try HistoryEraser.deleteAll(in: app, batchSize: 3, lockURL: lockURL, afterBatch: {
+            guard captured == nil else { return }
+            // Not reentrant, so this only returns because the lock is released between batches.
+            try SharedStoreLock.withLock(lockURL: lockURL) {
+                try insert(groups: 1, into: tunnel, capturedAt: Date(timeIntervalSince1970: 0))
+                captured = try recordIDs(in: tunnel).subtracting(originals)
+                let context = ModelContext(tunnel)
+                let pending = try context.fetch(FetchDescriptor<Record>()).filter { originals.contains($0.id) }
+                for record in pending.prefix(4) {
+                    let (request, response) = (record.request, record.response)
+                    context.delete(record)
+                    context.delete(request)
+                    context.delete(response)
+                }
+                try context.save()
+            }
+        })
+
+        let kept = try XCTUnwrap(captured)
+        XCTAssertEqual(kept.count, 4)
+        XCTAssertEqual(try recordIDs(in: app), kept, "Every original is gone and every later capture is kept")
+        for id in kept {
+            XCTAssertEqual(try RecordDetail.load(id: id, in: app)?.responseBody?.data, Data("body".utf8))
+        }
+    }
+
+    func testDeletionStopsBetweenBatchesWhenAskedTo() throws {
+        let container = try ModelContainer.open(at: directory.appending(path: "history.sqlite"))
+        let lockURL = directory.appending(path: "store.lock")
+        try insert(groups: 2, into: container)
+        var shouldStop = false
+
+        XCTAssertThrowsError(try HistoryEraser.deleteAll(
+            in: container, batchSize: 3, lockURL: lockURL, shouldStop: { shouldStop },
+        ) { shouldStop = true }) {
+            XCTAssertTrue($0 is HistoryEraser.Interrupted)
+        }
+
+        XCTAssertEqual(try count(Record.self, in: container), 5, "The first batch stays deleted")
+        XCTAssertNoThrow(try SharedStoreLock.withLock(lockURL: lockURL) {})
+    }
+
+    func testHostSummariesCountWhatAnotherContainerWrote() throws {
+        let url = directory.appending(path: "history.sqlite")
+        let app = try ModelContainer.open(at: url)
+        XCTAssertTrue(try HostSummary.load(in: app).isEmpty)
+
+        let host = try insert(groups: 1, into: ModelContainer.open(at: url))[0]
+
+        XCTAssertEqual(try HostSummary.load(in: app), [HostSummary(host: host, count: 4)])
+    }
+
+    func testAFailedRefreshKeepsWhatIsShown() {
+        struct ReadFailure: Error {}
+        var phase = LoadPhase<[Int]>.loading
+
+        XCTAssertFalse(phase.resolve(.failure(ReadFailure())))
+        XCTAssertNil(phase.value)
+        guard case .failed = phase else { return XCTFail("A first load that fails is not an empty list") }
+        XCTAssertFalse(phase.resolve(.success([1])))
+        XCTAssertTrue(phase.resolve(.failure(ReadFailure())))
+        XCTAssertEqual(phase.value, [1])
+    }
+
+    func testTheTunnelsNotificationRefreshesOnceForABurst() async throws {
+        let tuberose = try TuberoseFixture(testCase: self).makeTuberose()
+        tuberose.observeHistoryChanges()
+
+        for _ in 0 ..< 20 {
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(ProxyRecorder.historyDidChangeNotification as CFString), nil, nil, true,
+            )
+        }
+
+        let refreshed = await waitUntil { tuberose.historyRevision > 0 }
+        XCTAssertTrue(refreshed)
+        try await Task.sleep(for: .milliseconds(1_500))
+        XCTAssertLessThanOrEqual(tuberose.historyRevision, 2)
     }
 
     func testRecordsStampedInTheFutureAreDeletedToo() throws {
