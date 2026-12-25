@@ -1,3 +1,4 @@
+import Foundation
 import Mudmouth
 import Observation
 import SwiftData
@@ -5,6 +6,9 @@ import SwiftData
 /// The capture history store. A store that cannot be opened is never reset without the user asking for it.
 ///
 /// Recovery is serialized by `state`: a retry and a reset never overlap.
+///
+/// `Tuberose` reaches the history only through `withHistoryContainer`, so that recovery refuses its new readers and a
+/// reset waits for the ones already admitted. Screens use the published `container`, which exists only while ready.
 @MainActor @Observable
 final class HistoryStorage {
     enum State: Equatable {
@@ -23,9 +27,21 @@ final class HistoryStorage {
     /// The app's store. Auto Connect also asks it whether recovery is in progress.
     static let shared = HistoryStorage()
 
+    /// The history is closed for recovery.
+    struct Unavailable: LocalizedError {
+        var errorDescription: String? {
+            String(localized: "STORAGE_UNAVAILABLE_TITLE")
+        }
+    }
+
     private(set) var state = State.idle
     private(set) var container: ModelContainer?
     private(set) var failure: String?
+    /// Advances with every attempt to reset the store. What was read under an earlier one is obsolete.
+    private(set) var storeGeneration = 0
+    @ObservationIgnored private var activeReaders = 0
+    /// The reset waiting for the last reader. There is one reset at a time.
+    @ObservationIgnored private var drain: CheckedContinuation<Void, Never>?
     /// Stands in behind the recovery screen so views always have a container.
     @ObservationIgnored private(set) lazy var fallback = HistoryStorage.inMemoryContainer()
 
@@ -63,6 +79,31 @@ final class HistoryStorage {
         retry()
     }
 
+    /// Lends the open store to `body`, along with the generation it belongs to. The container must not outlive the call,
+    /// and `body` must not reset the store. Throws `Unavailable` unless the store is ready.
+    func withHistoryContainer<T>(
+        _ body: @MainActor (ModelContainer, _ generation: Int) async throws -> T,
+    ) async throws -> T {
+        guard state == .ready, let container else { throw Unavailable() }
+        activeReaders += 1
+        defer { endRead() }
+        return try await body(container, storeGeneration)
+    }
+
+    /// Whether what was read under `generation` may still be applied.
+    func isCurrent(_ generation: Int) -> Bool {
+        state == .ready && generation == storeGeneration
+    }
+
+    #if DEBUG
+    /// Sends an open store back to recovery. The app has no such transition; tests use it to reset under a reader.
+    func simulateStoreFailure() {
+        guard state == .ready else { return }
+        container = nil
+        state = .failed
+    }
+    #endif
+
     func retry() {
         guard canRetry else { return }
         state = .retrying
@@ -81,6 +122,11 @@ final class HistoryStorage {
             state = .failed
             return .captureStillActive
         }
+        // Readers admitted before recovery began may still be using the store.
+        await drainReaders()
+        container = nil
+        // Counted before the attempt: a reset that fails may already have deleted a part.
+        storeGeneration += 1
         do {
             try resetStore()
         } catch {
@@ -90,6 +136,18 @@ final class HistoryStorage {
         }
         open()
         return state == .ready ? .completed : .failed
+    }
+
+    private func drainReaders() async {
+        guard activeReaders > 0 else { return }
+        await withCheckedContinuation { drain = $0 }
+    }
+
+    private func endRead() {
+        activeReaders -= 1
+        guard activeReaders == 0 else { return }
+        drain?.resume()
+        drain = nil
     }
 
     private func open() {

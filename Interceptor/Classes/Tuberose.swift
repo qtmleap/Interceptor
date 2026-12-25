@@ -20,6 +20,9 @@ public final class Tuberose: ObservableObject {
         "app.smashbros.nintendo.net",
     ]
 
+    /// Takes the history, the dates each host was examined up to and the token paths.
+    typealias TokenScan = @Sendable (ModelContainer, [String: Date], [String: [String]]) async throws -> [TokenRecordScanner.Result]
+
     private static let deletionDatesKey = "TokenDeletionDates"
 
     @AppStorage var activateOnForeground: Bool
@@ -85,7 +88,15 @@ public final class Tuberose: ObservableObject {
     private(set) var lastProcessedRecordDate: [String: Date] = [:]
 
     let mudmouth: Mudmouth
-    private var containerOverride: ModelContainer?
+    /// Resolved on use, so that neither shared instance builds the other while being built.
+    private let historyProvider: @MainActor () -> HistoryStorage
+    /// Reads the records for tokens off the main actor; tests delay it.
+    var scanTokens: TokenScan = { container, since, paths in
+        try await Task.detached(priority: .userInitiated) {
+            try TokenRecordScanner.scan(Tuberose.tokenHosts, in: container, after: since, paths: paths)
+        }.value
+    }
+
     /// Tests replace the lock shared with the tunnel; `nil` is the shared one.
     var historyLockURL: URL?
     var historyObservation: AnyCancellable?
@@ -130,6 +141,7 @@ public final class Tuberose: ObservableObject {
         disconnect: (@MainActor () -> Void)? = nil,
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },
+        historyStorage: @escaping @MainActor () -> HistoryStorage = { .shared },
         captureFailures: CaptureFailureSource = .live,
         observeLifecycle: Bool = true,
     ) {
@@ -146,6 +158,7 @@ public final class Tuberose: ObservableObject {
         self.disconnect = disconnect
         self.requestStop = requestStop
         self.isStorageRecoveryActive = isStorageRecoveryActive
+        historyProvider = historyStorage
         self.captureFailures = captureFailures
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
         // Neither read the Keychain nor migrate synced tokens before the user agrees.
@@ -164,14 +177,9 @@ public final class Tuberose: ObservableObject {
             .sink { [weak self] _ in self?.consentMayHaveChanged() }
     }
 
-    /// Tests replace the shared history with their own.
-    func useHistoryContainer(_ container: ModelContainer) {
-        containerOverride = container
-    }
-
-    /// Mudmouth keeps one shared container, so nothing is cached here across a history reset.
-    func historyContainer() throws -> ModelContainer {
-        try containerOverride ?? ModelContainer.openShared()
+    /// The only way to the history. No container is kept here, so none survives a reset.
+    var historyStorage: HistoryStorage {
+        historyProvider()
     }
 
     /// The part of a withdrawal that cannot fail. The stop of the tunnel is only requested;
@@ -212,7 +220,10 @@ public final class Tuberose: ObservableObject {
               let recordID = UUID(uuidString: rawID) else { return }
         var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == recordID })
         descriptor.fetchLimit = 1
-        guard try historyContainer().mainContext.fetch(descriptor).first != nil else { return }
+        let isRecorded = try await historyStorage.withHistoryContainer { container, _ in
+            try container.mainContext.fetch(descriptor).first != nil
+        }
+        guard isRecorded else { return }
         // A delayed notification must not overwrite a newer token with an older record.
         try await refreshTokensFromRecords()
     }
@@ -220,15 +231,20 @@ public final class Tuberose: ObservableObject {
     /// Reads and parses records off the main actor, then stores what changed.
     func refreshTokensFromRecords(in context: ModelContext? = nil) async throws {
         try requireConsent()
-        let container = try context?.container ?? historyContainer()
         let since = lastProcessedRecordDate.merging(deletionDates) { max($0, $1) }
         // The defaults are used because the user may have removed or renamed a host since the capture.
         let paths = Dictionary(uniqueKeysWithValues: SSLProxyingListStore.defaultOptions.map { ($0.host, $0.paths.map(\.path)) })
-        let results = try await Task.detached(priority: .userInitiated) {
-            try TokenRecordScanner.scan(Self.tokenHosts, in: container, after: since, paths: paths)
-        }.value
+        let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens] container, generation in
+            try await (scanTokens(context?.container ?? container, since, paths), generation)
+        }
+        try applyScanResults(results, from: generation)
+    }
+
+    /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile.
+    func applyScanResults(_ results: [TokenRecordScanner.Result], from generation: Int) throws {
         // Consent and deletions may have changed while parsing.
         try requireConsent()
+        guard historyStorage.isCurrent(generation) else { return }
         for result in results {
             // An overlapping refresh already handled something at least as new.
             guard result.newest > (lastProcessedRecordDate[result.host] ?? .distantPast) else { continue }

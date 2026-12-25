@@ -104,7 +104,7 @@ final class HistoryRecoveryTests: XCTestCase {
     }
 
     func testRetryAndASecondResetAreRefusedWhileResetting() async {
-        let gate = Gate()
+        let gate = MainActorGate()
         let slow = HistoryStorage(
             open: { throw OpenFailure() },
             reset: {},
@@ -181,30 +181,5 @@ final class HistoryRecoveryTests: XCTestCase {
         XCTAssertEqual(storage.state, .failed)
         XCTAssertTrue(storage.canRetry)
         XCTAssertNil(storage.container)
-    }
-}
-
-/// Holds an async call open until the test lets it go.
-@MainActor
-private final class Gate {
-    private var waiter: CheckedContinuation<Void, Never>?
-    private var observer: CheckedContinuation<Void, Never>?
-
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            waiter = continuation
-            observer?.resume()
-            observer = nil
-        }
-    }
-
-    func entered() async {
-        guard waiter == nil else { return }
-        await withCheckedContinuation { observer = $0 }
-    }
-
-    func open() {
-        waiter?.resume()
-        waiter = nil
     }
 }

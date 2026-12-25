@@ -614,13 +614,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This stops the VPN and automatic reconnection, removes capture notifications and erases plugin diagnostics. Capture history, recent failures and saved tokens are not deleted."
+            "value": "This stops the VPN and automatic reconnection, removes capture notifications and erases plugin diagnostics. Capture history, recent failures and saved tokens are not deleted. Plugins you approved also stay saved unless you remove them individually."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "VPNと自動再接続を停止し、キャプチャ通知とプラグインの実行記録を削除します。通信履歴、最近の失敗、保存済みトークンは削除しません。"
+            "value": "VPNと自動再接続を停止し、キャプチャ通知とプラグインの実行記録を削除します。通信履歴、最近の失敗、保存済みトークンは削除しません。承認済みのプラグインも、個別に削除しない限り保存されたままです。"
           }
         }
       }

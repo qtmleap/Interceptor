@@ -65,7 +65,13 @@ extension Tuberose {
     }
 
     private func deleteHistory(in context: ModelContext?) async throws {
-        let container = try context?.container ?? historyContainer()
+        // Held until the deletion ends, so that a reset never removes the files under it.
+        try await historyStorage.withHistoryContainer { container, _ in
+            try await deleteHistory(from: context?.container ?? container)
+        }
+    }
+
+    private func deleteHistory(from container: ModelContainer) async throws {
         let lockURL = historyLockURL
         // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
         let isExpired = OSAllocatedUnfairLock(initialState: false)

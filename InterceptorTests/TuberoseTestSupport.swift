@@ -171,6 +171,31 @@ final class FakeFailures: @unchecked Sendable {
     }
 }
 
+/// Holds an async call open until the test lets it go.
+@MainActor
+final class MainActorGate {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var observer: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            waiter = continuation
+            observer?.resume()
+            observer = nil
+        }
+    }
+
+    func entered() async {
+        guard waiter == nil else { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+
+    func open() {
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
 /// Isolated dependencies for one test. The teardown block keeps the container alive until the test ends.
 @MainActor
 final class TuberoseFixture {
@@ -189,6 +214,8 @@ final class TuberoseFixture {
     let vpn = FakeVPN()
     /// Stands in for the failures the tunnel keeps in the App Group.
     let failures = FakeFailures()
+    /// The open history over `container`, which every `Tuberose` of this fixture goes through.
+    private(set) lazy var history = makeHistory()
 
     var context: ModelContext {
         container.mainContext
@@ -212,6 +239,7 @@ final class TuberoseFixture {
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },
     ) -> Tuberose {
+        let history = history
         let tuberose = Tuberose(
             store: SSLProxyingListStore(defaults: preferences),
             storage: storage,
@@ -225,12 +253,26 @@ final class TuberoseFixture {
             disconnect: { self.vpn.disconnect() },
             requestStop: requestStop,
             isStorageRecoveryActive: isStorageRecoveryActive,
+            historyStorage: { history },
             captureFailures: failures.source,
             observeLifecycle: observeLifecycle,
         )
-        tuberose.useHistoryContainer(container)
         tuberose.historyLockURL = lockURL
         return tuberose
+    }
+
+    /// A history over `container` that never touches the shared store.
+    func makeHistory(
+        reset: @escaping @MainActor () throws -> Void = {},
+        checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { .status(.disconnected) },
+    ) -> HistoryStorage {
+        HistoryStorage(
+            open: { [container] in container },
+            reset: reset,
+            stopCapture: {},
+            checkVPNStatus: checkVPNStatus,
+            waiter: vpn.waiter,
+        )
     }
 
     /// Mudmouth's preview group is the only public way to build related models. Its host is unique, so rename it.
