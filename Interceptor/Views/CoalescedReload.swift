@@ -16,6 +16,8 @@ final class ReloadSignal {
         self.continuation = continuation
         continuation.yield()
         for await _ in requests {
+            // A request buffered before the cancellation may still arrive.
+            guard !Task.isCancelled else { return }
             await load()
         }
     }
@@ -34,7 +36,31 @@ private struct CoalescedReload<Restart: Equatable>: ViewModifier {
     }
 }
 
+/// Pull to refresh runs in a task of its own, which leaving the foreground does not cancel.
+private struct ForegroundRefreshable: ViewModifier {
+    let load: () async -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var refresh: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .refreshable {
+                let task = Task { await load() }
+                refresh = task
+                await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { refresh?.cancel() }
+            }
+    }
+}
+
 extension View {
+    /// `refreshable`, given up on once the app is no longer active.
+    func foregroundRefreshable(_ load: @escaping () async -> Void) -> some View {
+        modifier(ForegroundRefreshable(load: load))
+    }
+
     /// Loads on appear and again when `restart` changes, which cancels a load in flight. A change of `revision` only
     /// asks for another load after the current one.
     func coalescedReload(revision: Int, restart: some Equatable, load: @escaping () async -> Void) -> some View {

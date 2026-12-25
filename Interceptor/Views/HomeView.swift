@@ -78,7 +78,7 @@ struct HomeView: View {
         {
             await reload()
         }
-        .refreshable {
+        .foregroundRefreshable {
             client.reloadRecordingError()
             await reload()
         }
@@ -226,11 +226,13 @@ struct HomeView: View {
         recentFailures.resolve(readFailures)
         let (container, failures) = (modelContext.container, recentFailures.failures)
         do {
-            let loaded = try await Task.detached(priority: .userInitiated) {
+            let loaded = try await detachedCancellable {
                 try HostSummary.load(in: container, failures: failures)
-            }.value
+            }
             guard !Task.isCancelled else { return }
             _ = hosts.resolve(.success(loaded))
+        } catch is CancellationError {
+            // A newer reload replaced this one, or the app left the foreground.
         } catch {
             SwiftyLogger.error("Failed to load history: \(error)")
             guard !Task.isCancelled else { return }

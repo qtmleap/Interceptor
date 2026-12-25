@@ -282,18 +282,20 @@ struct RecordView: View {
         do {
             // The copy on screen never changes, so afterwards only ask whether the record is still there.
             if case .loaded = phase {
-                let exists = try await Task.detached(priority: .userInitiated) {
+                let exists = try await detachedCancellable {
                     try RecordDetail.exists(id: id, in: container)
-                }.value
+                }
                 guard !Task.isCancelled else { return }
                 if !exists { phase = .unavailable }
                 return
             }
-            let detail = try await Task.detached(priority: .userInitiated) {
+            let detail = try await detachedCancellable {
                 try RecordDetail.load(id: id, in: container)
-            }.value
+            }
             guard !Task.isCancelled else { return }
             phase = detail.map(Phase.loaded) ?? .unavailable
+        } catch is CancellationError {
+            // A newer reload replaced this one, or the app left the foreground.
         } catch {
             SwiftyLogger.error("Failed to load record: \(error)")
             guard !Task.isCancelled else { return }

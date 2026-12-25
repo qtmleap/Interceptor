@@ -108,9 +108,9 @@ public final class Tuberose: ObservableObject {
     private let historyProvider: @MainActor () -> HistoryStorage
     /// Reads the records for tokens off the main actor; tests delay it.
     var scanTokens: TokenScan = { container, since, paths, lockURL in
-        try await Task.detached(priority: .userInitiated) {
+        try await detachedCancellable {
             try TokenRecordScanner.scan(Tuberose.tokenHosts, in: container, after: since, paths: paths, lockURL: lockURL)
-        }.value
+        }
     }
 
     /// Tests replace the lock shared with the tunnel; `nil` is the shared one.

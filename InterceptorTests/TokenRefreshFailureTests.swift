@@ -60,6 +60,25 @@ final class TokenRefreshFailureTests: XCTestCase {
         XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["two"])
     }
 
+    func testACancelledRefreshGivesUpItsWaitForTheLockAndReportsNothing() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = try await makeRefreshedTuberose(fixture)
+        let heldURL = URL.temporaryDirectory.appending(path: "held-\(UUID().uuidString).lock")
+        try holdLock(at: heldURL)
+        tuberose.historyLockURL = heldURL
+        let refresh = Task { try await tuberose.refreshTokensFromRecords() }
+        try await Task.sleep(for: .milliseconds(200))
+
+        let cancelled = ContinuousClock.now
+        refresh.cancel()
+        let result = await refresh.result
+
+        XCTAssertLessThan(ContinuousClock.now - cancelled, .milliseconds(300))
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertNil(tuberose.tokenRefreshError)
+        XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["one"])
+    }
+
     func testAReadFailureIsReportedAndKeepsTheTokensUntilARetrySucceeds() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let tuberose = try await makeRefreshedTuberose(fixture)

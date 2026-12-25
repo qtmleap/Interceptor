@@ -245,14 +245,30 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         queue.sync { write() }
     }
 
-    /// Newest first.
-    func entries() -> [PluginDiagnosticEntry] {
-        queue.sync {
-            write()
-            guard let fileURL else { return [] }
-            return (try? locked(fileURL, timeout: lockTimeout) {
-                try stored(at: fileURL, in: readGeneration(of: fileURL))
-            }) ?? []
+    /// Newest first. Empty when the files cannot be read, which includes a wait for them that was given up on.
+    func entries(shouldCancel: (() -> Bool)? = nil) -> [PluginDiagnosticEntry] {
+        (try? loadEntries(shouldCancel: shouldCancel)) ?? []
+    }
+
+    /// `entries`, but throws `CancellationError` rather than report nothing once the calling task is cancelled or
+    /// `shouldCancel` returns `true` while the lock is wanted. Outcomes still buffered then stay so.
+    func loadEntries(shouldCancel: (() -> Bool)? = nil) throws -> [PluginDiagnosticEntry] {
+        // Asked of the calling task by name: the block on `queue` is not promised to run as part of it.
+        try withUnsafeCurrentTask { task in
+            let isCancelled = { shouldCancel?() == true || task?.isCancelled == true }
+            return try queue.sync {
+                write(shouldCancel: isCancelled)
+                guard let fileURL else { return [] }
+                do {
+                    return try locked(fileURL, timeout: lockTimeout, shouldCancel: isCancelled) {
+                        try stored(at: fileURL, in: readGeneration(of: fileURL))
+                    }
+                } catch SharedStoreLockError.cancelled {
+                    throw CancellationError()
+                } catch {
+                    return []
+                }
+            }
         }
     }
 
@@ -287,10 +303,12 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     }
 
     /// Runs `body` while no other store, in this process or another, changes the files. Not re-entrant.
-    private func locked<T>(_ fileURL: URL, timeout: TimeInterval, _ body: () throws -> T) throws -> T {
+    private func locked<T>(
+        _ fileURL: URL, timeout: TimeInterval, shouldCancel: (() -> Bool)? = nil, _ body: () throws -> T,
+    ) throws -> T {
         let lockURL = Self.lockURL(of: fileURL)
         try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        return try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, body)
+        return try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, shouldCancel: shouldCancel, body)
     }
 
     /// Advanced by every `clear`, in whichever process ran it. Throws while the marker exists but cannot be read.
@@ -311,7 +329,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         return options
     }
 
-    private func write() {
+    private func write(shouldCancel: (() -> Bool)? = nil) {
         isFlushScheduled = false
         guard !pending.isEmpty else { return }
         guard isRecordingAllowed() else {
@@ -320,7 +338,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         }
         // What cannot be locked or checked stays buffered for the next flush.
         guard let fileURL else { return }
-        try? locked(fileURL, timeout: lockTimeout) { try publish(to: fileURL) }
+        try? locked(fileURL, timeout: lockTimeout, shouldCancel: shouldCancel) { try publish(to: fileURL) }
     }
 
     /// Merges the buffered outcomes into the file. Needs the lock.

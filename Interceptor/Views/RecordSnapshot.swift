@@ -4,7 +4,9 @@ import SwiftData
 
 // History screens only ever hold these copies. The tunnel prunes old records while the app is open, and touching a
 // deleted model object traps. So the copies are made under the lock the history is changed under, and every load throws
-// `SharedStoreLockError.lockTimeout` when another holder keeps it. Tests replace that lock and shorten the wait for it.
+// `SharedStoreLockError.lockTimeout` when another holder keeps it. A load whose task is cancelled, or whose
+// `shouldCancel` returns `true`, stops waiting and throws `CancellationError`. Tests replace that lock and shorten the
+// wait for it.
 
 /// What one host's row shows on Home.
 struct HostSummary: Identifiable, Equatable, Sendable {
@@ -20,8 +22,11 @@ struct HostSummary: Identifiable, Equatable, Sendable {
     /// Read in a fresh context, so that what the tunnel wrote from its own process is seen.
     static func load(
         in container: ModelContainer, failures: [CaptureFailure] = [], lockURL: URL? = nil, lockTimeout: TimeInterval = 5,
+        shouldCancel: (() -> Bool)? = nil,
     ) throws -> [HostSummary] {
-        let recorded = try container.readHistory(lockURL: lockURL, timeout: lockTimeout) { context in
+        let recorded = try container.readHistory(
+            lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldCancel,
+        ) { context in
             try context.fetch(FetchDescriptor<RecordGroup>(sortBy: [SortDescriptor(\.host)])).map { group in
                 let host = group.host
                 let records = FetchDescriptor<Record>(predicate: #Predicate { $0.host?.host == host })
@@ -67,6 +72,7 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
     /// so that the tunnel is not kept waiting.
     static func load(
         host: String, in container: ModelContainer, lockURL: URL? = nil, lockTimeout: TimeInterval = 5,
+        shouldCancel: (() -> Bool)? = nil,
     ) throws -> [RecordSummary] {
         var summaries: [RecordSummary] = []
         var seen = Set<UUID>()
@@ -79,14 +85,16 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
             )
             descriptor.fetchLimit = pageSize
             descriptor.fetchOffset = offset
-            let page = try container.readHistory(lockURL: lockURL, timeout: lockTimeout) { context in
+            let page = try container.readHistory(
+                lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldCancel,
+            ) { context in
                 try context.fetch(descriptor).map(PageRow.init)
             }
             // A record captured between two pages shifts them, so one can be met twice.
             for row in page where seen.insert(row.id).inserted {
                 // Takes the lock again, which is not reentrant, so this stays outside the hold of the page.
                 guard let status = try row.status ?? storedStatus(
-                    of: row.id, in: container, lockURL: lockURL, lockTimeout: lockTimeout,
+                    of: row.id, in: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: shouldCancel,
                 ) else { continue }
                 summaries.append(RecordSummary(
                     id: row.id, method: row.method, path: row.path,
@@ -121,9 +129,9 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
     /// and context and is released before the next, and the copy is stored so that this happens only once. `nil` once
     /// the record was deleted.
     private static func storedStatus(
-        of id: UUID, in container: ModelContainer, lockURL: URL?, lockTimeout: TimeInterval,
+        of id: UUID, in container: ModelContainer, lockURL: URL?, lockTimeout: TimeInterval, shouldCancel: (() -> Bool)?,
     ) throws -> (code: Int, phrase: String)? {
-        try container.readHistory(lockURL: lockURL, timeout: lockTimeout) { context in
+        try container.readHistory(lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldCancel) { context in
             var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })
             descriptor.fetchLimit = 1
             descriptor.relationshipKeyPathsForPrefetching = [\.response]
@@ -181,11 +189,12 @@ struct RecordDetail: Equatable, Sendable {
     /// `nil` once the record was pruned or deleted.
     static func load(
         id: UUID, in container: ModelContainer, lockURL: URL? = nil, lockTimeout: TimeInterval = 5,
+        shouldCancel: (() -> Bool)? = nil,
     ) throws -> RecordDetail? {
         var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })
         descriptor.fetchLimit = 1
         descriptor.relationshipKeyPathsForPrefetching = [\.request, \.response]
-        return try container.readHistory(lockURL: lockURL, timeout: lockTimeout) { context in
+        return try container.readHistory(lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldCancel) { context in
             try context.fetch(descriptor).first.map(RecordDetail.init)
         }
     }
@@ -215,9 +224,17 @@ struct RecordDetail: Equatable, Sendable {
 private extension ModelContainer {
     /// Runs `body` with a fresh context while no one changes the history. No model may leave `body`, and it must not take
     /// the lock again.
-    func readHistory<T>(lockURL: URL?, timeout: TimeInterval, _ body: (ModelContext) throws -> T) throws -> T {
-        try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout) {
-            try autoreleasepool { try body(ModelContext(self)) }
+    func readHistory<T>(
+        lockURL: URL?, timeout: TimeInterval, shouldCancel: (() -> Bool)?, _ body: (ModelContext) throws -> T,
+    ) throws -> T {
+        do {
+            return try SharedStoreLock.withLock(
+                lockURL: lockURL, timeout: timeout, shouldCancel: { shouldCancel?() == true || Task.isCancelled },
+            ) {
+                try autoreleasepool { try body(ModelContext(self)) }
+            }
+        } catch SharedStoreLockError.cancelled {
+            throw CancellationError()
         }
     }
 }

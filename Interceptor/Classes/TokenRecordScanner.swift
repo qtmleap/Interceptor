@@ -29,13 +29,15 @@ enum TokenRecordScanner {
     ///
     /// The history may be cleared or pruned meanwhile, here or by the tunnel, and SwiftData aborts the process when a
     /// deleted model is read. So models are only touched under the lock the history is changed under, and none outlives
-    /// it. Throws `SharedStoreLockError.lockTimeout` rather than report a partial search. `lockURL` and `afterPage` exist
-    /// for tests.
+    /// it. Throws `SharedStoreLockError.lockTimeout` rather than report a partial search, and `CancellationError` once
+    /// the calling task is cancelled or `shouldCancel` returns `true` while the lock is wanted. `lockURL` and `afterPage`
+    /// exist for tests.
     static func scan(
         _ hosts: [String], in container: ModelContainer, after: [String: Date], paths: [String: [String]],
-        lockURL: URL? = nil, lockTimeout: TimeInterval = lockTimeout, afterPage: () throws -> Void = {},
+        lockURL: URL? = nil, lockTimeout: TimeInterval = lockTimeout, shouldCancel: (() -> Bool)? = nil,
+        afterPage: () throws -> Void = {},
     ) throws -> [Result] {
-        let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout)
+        let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: shouldCancel)
         return try hosts.compactMap { host in
             let since = after[host] ?? .distantPast
             let recent = #Predicate<Record> { $0.request.host == host && $0.capturedAt > since }
@@ -88,6 +90,7 @@ enum TokenRecordScanner {
         let container: ModelContainer
         let lockURL: URL?
         let lockTimeout: TimeInterval
+        let shouldCancel: (() -> Bool)?
 
         /// The newest records matching `predicate`, as values that stay usable once they are deleted.
         func candidates(matching predicate: Predicate<Record>) throws -> [(id: UUID, capturedAt: Date)] {
@@ -121,8 +124,15 @@ enum TokenRecordScanner {
 
         /// A fresh context per hold, so that no model is carried past it.
         private func read<T>(_ body: (ModelContext) throws -> T) throws -> T {
-            try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
-                try autoreleasepool { try body(ModelContext(container)) }
+            do {
+                return try SharedStoreLock.withLock(
+                    lockURL: lockURL, timeout: lockTimeout,
+                    shouldCancel: { shouldCancel?() == true || Task.isCancelled },
+                ) {
+                    try autoreleasepool { try body(ModelContext(container)) }
+                }
+            } catch SharedStoreLockError.cancelled {
+                throw CancellationError()
             }
         }
     }

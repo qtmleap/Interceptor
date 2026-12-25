@@ -43,11 +43,15 @@ struct PluginLastOutcomeRow: View {
             }
         }
         .accessibilityIdentifier("plugins.lastResult")
-        .task(id: scenePhase) { await reload() }
+        // Leaving the foreground or the screen cancels the read in flight.
+        .task(id: scenePhase == .active) { await reload() }
     }
 
     private func reload() async {
-        let entries = await Task.detached { PluginExecutionDiagnosticsStore.shared.entries() }.value
+        guard scenePhase == .active else { return }
+        // Only cancellation is thrown, which says nothing about the outcomes, so what is shown stays.
+        guard let entries = try? await detachedCancellable({ try PluginExecutionDiagnosticsStore.shared.loadEntries() }),
+              !Task.isCancelled else { return }
         latest = PluginDiagnosticEntry.latest(in: entries, revisionID: revision.id, hosts: hosts)
     }
 }

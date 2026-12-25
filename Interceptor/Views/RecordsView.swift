@@ -137,7 +137,7 @@ struct RecordsView: View {
         {
             await reload()
         }
-        .refreshable { await reload() }
+        .foregroundRefreshable { await reload() }
         .feedbackToast($toast)
         .searchable(text: $searchText)
         .navigationTitle(host)
@@ -172,15 +172,14 @@ struct RecordsView: View {
         let readFailures = await RecentFailuresState.read(source)
         guard !Task.isCancelled else { return }
         recentFailures.resolve(readFailures.map { RecentFailuresSection.failures($0, host: host) })
-        let worker = Task.detached(priority: .userInitiated) {
-            try Self.sortedRecords(RecordSummary.load(host: host, in: container))
-        }
         do {
-            let loaded = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            let loaded = try await detachedCancellable {
+                try Self.sortedRecords(RecordSummary.load(host: host, in: container))
+            }
             guard !Task.isCancelled else { return }
             _ = phase.resolve(.success(loaded))
         } catch is CancellationError {
-            // A newer reload replaced this one.
+            // A newer reload replaced this one, or the app left the foreground.
         } catch {
             SwiftyLogger.error("Failed to load history: \(error)")
             guard !Task.isCancelled else { return }
