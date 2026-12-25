@@ -232,8 +232,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testAnUnreachableContainerCannotClaimAnErasure() {
-        XCTAssertEqual(PluginExecutionDiagnosticsStore.StorageBacking.shared(besides: nil), .unavailable)
-        let store = PluginExecutionDiagnosticsStore(storage: .unavailable, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(sharedFileURL: { nil }, flushDelay: 60)
         store.record(subject("a.example.com"), .executed)
 
         XCTAssertThrowsError(try store.clear()) {
@@ -250,11 +249,11 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         XCTAssertTrue(store.entries().isEmpty)
     }
 
-    func testTheSharedBackingSitsBesideTheActivationFile() {
-        let activation = URL.temporaryDirectory.appending(path: "Automation/active.json")
+    func testTheSharedFileSitsBesideTheActivationFile() throws {
+        let activation = try XCTUnwrap(AutomationSharedConfiguration.activationURL())
         XCTAssertEqual(
-            PluginExecutionDiagnosticsStore.StorageBacking.shared(besides: activation),
-            .file(URL.temporaryDirectory.appending(path: "Automation/plugin-diagnostics.json")),
+            AutomationSharedConfiguration.diagnosticsFileURL(),
+            activation.deletingLastPathComponent().appending(path: "plugin-diagnostics.json"),
         )
     }
 

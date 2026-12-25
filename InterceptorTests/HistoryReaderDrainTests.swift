@@ -69,14 +69,14 @@ final class HistoryReaderDrainTests: XCTestCase {
         let tuberose = makeTuberose(fixture, over: history)
         let gate = MainActorGate()
         let scan = tuberose.scanTokens
-        tuberose.scanTokens = { [events] container, since, paths in
+        tuberose.scanTokens = { [events] container, since, paths, lockURL in
             // Only the first is delayed, so that one admitted by mistake fails the test instead of hanging it.
             let isFirst = await MainActor.run {
                 events.scans += 1
                 return events.scans == 1
             }
             if isFirst { await gate.wait() }
-            let results = try await scan(container, since, paths)
+            let results = try await scan(container, since, paths, lockURL)
             await MainActor.run { events.all.append("scan finished: \(results.filter { $0.match != nil }.count) token") }
             return results
         }

@@ -48,6 +48,8 @@ struct ContentView: View {
         // Plugin startup syncs remote catalogs, so it waits for consent: now, or when consent is granted.
         .task(id: consentVersion) {
             guard CaptureAuthorization.isGranted else { return }
+            // These tabs reappear once the history has recovered, which may be when the container became reachable.
+            await automation?.refreshSharedStorageAvailability()
             await automation?.start()
         }
         .onChange(of: consentVersion) { stopCaptureIfUnauthorized() }
@@ -62,8 +64,11 @@ struct ContentView: View {
 
     /// Auto Connect stays off until these succeed, so each return to the app tries again.
     private func retryPendingRevocations() {
-        guard CaptureAuthorization.isGranted, let automation, automation.needsRevocationReconciliation else { return }
-        Task { await automation.retryPendingRevocations() }
+        guard CaptureAuthorization.isGranted, let automation else { return }
+        Task {
+            await automation.refreshSharedStorageAvailability()
+            await automation.retryPendingRevocations()
+        }
     }
 
     private func stopCaptureIfUnauthorized() {

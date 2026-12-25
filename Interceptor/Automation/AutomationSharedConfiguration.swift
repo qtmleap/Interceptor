@@ -16,4 +16,9 @@ enum AutomationSharedConfiguration {
         #endif
         return base.appending(path: "Interceptor/Automation/active.json")
     }
+
+    /// Plugin diagnostics, beside the activation file. `nil` while the shared container cannot be reached.
+    static func diagnosticsFileURL() -> URL? {
+        activationURL()?.deletingLastPathComponent().appending(path: "plugin-diagnostics.json")
+    }
 }

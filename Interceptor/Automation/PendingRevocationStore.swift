@@ -6,13 +6,25 @@ struct PendingRevocationStore: Sendable {
     /// Set when the list itself could not be written. The list is then not trustworthy, so everything is blocked.
     static let writeFailedKey = "pendingRevocationWriteFailed"
 
-    /// `nil` without an App Group container, where no plugin can run either.
-    let fileURL: URL?
+    /// `nil` without an App Group container, where no plugin can run either. Asked on every use, because the container
+    /// can become reachable after launch.
+    var fileURL: URL? {
+        resolveFileURL()
+    }
+
+    private let resolveFileURL: @Sendable () -> URL?
     /// App Group defaults, so the tunnel sees the flag. `UserDefaults` is thread-safe but not annotated `Sendable`.
     private nonisolated(unsafe) let defaults: UserDefaults
 
     init(fileURL: URL?, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard) {
-        self.fileURL = fileURL
+        self.init(resolvingFileURL: { fileURL }, defaults: defaults)
+    }
+
+    init(
+        resolvingFileURL: @escaping @Sendable () -> URL?,
+        defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
+    ) {
+        resolveFileURL = resolvingFileURL
         self.defaults = defaults
     }
 
@@ -26,8 +38,9 @@ struct PendingRevocationStore: Sendable {
     }
 
     static var shared: PendingRevocationStore {
-        let directory = AutomationSharedConfiguration.activationURL()?.deletingLastPathComponent()
-        return PendingRevocationStore(fileURL: directory?.appending(path: "pending-revocations.json"))
+        PendingRevocationStore(resolvingFileURL: {
+            AutomationSharedConfiguration.activationURL()?.deletingLastPathComponent().appending(path: "pending-revocations.json")
+        })
     }
 
     /// Fails closed: an unreadable list is not an empty one.
@@ -42,6 +55,10 @@ struct PendingRevocationStore: Sendable {
 
     /// Throws when the file exists but cannot be read or decoded.
     func load() throws -> Set<String> {
+        try load(from: fileURL)
+    }
+
+    private func load(from fileURL: URL?) throws -> Set<String> {
         guard let fileURL else { return [] }
         do {
             return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: fileURL))
@@ -52,22 +69,26 @@ struct PendingRevocationStore: Sendable {
 
     func insert(_ id: String) throws {
         try flaggingFailure {
-            var ids = try load()
+            // Read and written at one location, so a list that just became reachable is never overwritten unread.
+            let url = fileURL
+            var ids = try load(from: url)
             guard ids.insert(id).inserted else { return }
-            try write(ids)
+            try write(ids, to: url)
         }
     }
 
     func remove(_ id: String) throws {
         try flaggingFailure {
-            var ids = try load()
+            // Read and written at one location, so a list that just became reachable is never overwritten unread.
+            let url = fileURL
+            var ids = try load(from: url)
             guard ids.remove(id) != nil else { return }
-            try write(ids)
+            try write(ids, to: url)
         }
     }
 
     func replace(_ ids: Set<String>) throws {
-        try flaggingFailure { try write(ids) }
+        try flaggingFailure { try write(ids, to: fileURL) }
     }
 
     private func flaggingFailure(_ operation: () throws -> Void) throws {
@@ -80,7 +101,7 @@ struct PendingRevocationStore: Sendable {
     }
 
     /// Atomic, so the tunnel never reads a partial list.
-    private func write(_ ids: Set<String>) throws {
+    private func write(_ ids: Set<String>, to fileURL: URL?) throws {
         guard let fileURL else { return }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var options: Data.WritingOptions = [.atomic]

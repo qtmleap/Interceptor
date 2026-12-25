@@ -19,22 +19,37 @@ enum TokenRecordScanner {
         let match: Match?
     }
 
+    /// Records looked at for one search, newest first, and how many of them are read per hold of the lock.
+    static let maxRecords = 50
+    static let pageSize = 10
+    /// Seconds each hold of the lock is waited for at most.
+    static let lockTimeout: TimeInterval = 5
+
     /// Hosts without a capture newer than their `after` date are omitted.
-    static func scan(_ hosts: [String], in container: ModelContainer, after: [String: Date], paths: [String: [String]]) throws -> [Result] {
-        let context = ModelContext(container)
+    ///
+    /// The history may be cleared or pruned meanwhile, here or by the tunnel, and SwiftData aborts the process when a
+    /// deleted model is read. So models are only touched under the lock the history is changed under, and none outlives
+    /// it. Throws `SharedStoreLockError.lockTimeout` rather than report a partial search. `lockURL` and `afterPage` exist
+    /// for tests.
+    static func scan(
+        _ hosts: [String], in container: ModelContainer, after: [String: Date], paths: [String: [String]],
+        lockURL: URL? = nil, lockTimeout: TimeInterval = lockTimeout, afterPage: () throws -> Void = {},
+    ) throws -> [Result] {
+        let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout)
         return try hosts.compactMap { host in
             let since = after[host] ?? .distantPast
             let recent = #Predicate<Record> { $0.request.host == host && $0.capturedAt > since }
-            var newestOnly = descriptor(matching: recent)
-            newestOnly.fetchLimit = 1
-            guard let newest = try context.fetch(newestOnly).first?.capturedAt else { return nil }
-            var match = try firstMatch(recent, in: context)
+            let candidates = try history.candidates(matching: recent)
+            guard let newest = candidates.first?.capturedAt else { return nil }
+            var match = try history.firstMatch(among: candidates.map(\.id), afterPage: afterPage)
             // Every request to a host is recorded, so newer API calls can push the token response out of the window.
             for path in paths[host] ?? [] where match == nil && path != "/" {
                 let tokenPath = #Predicate<Record> {
                     $0.request.host == host && $0.capturedAt > since && $0.path.starts(with: path)
                 }
-                match = try firstMatch(tokenPath, in: context)
+                match = try history.firstMatch(
+                    among: history.candidates(matching: tokenPath).map(\.id), afterPage: afterPage,
+                )
             }
             return Result(host: host, newest: newest, match: match)
         }
@@ -69,14 +84,47 @@ enum TokenRecordScanner {
         FetchDescriptor<Record>(predicate: predicate, sortBy: [SortDescriptor(\Record.capturedAt, order: .reverse)])
     }
 
-    private static func firstMatch(_ predicate: Predicate<Record>, in context: ModelContext) throws -> Match? {
-        var limited = descriptor(matching: predicate)
-        limited.fetchLimit = 50
-        // Bad or unrelated responses are ignored; they must not erase saved tokens.
-        return try context.fetch(limited).lazy.compactMap { record in
-            guard let found = try? token(from: record) else { return nil }
-            return Match(token: found, capturedAt: record.capturedAt)
-        }.first
+    private struct History {
+        let container: ModelContainer
+        let lockURL: URL?
+        let lockTimeout: TimeInterval
+
+        /// The newest records matching `predicate`, as values that stay usable once they are deleted.
+        func candidates(matching predicate: Predicate<Record>) throws -> [(id: UUID, capturedAt: Date)] {
+            try read { context in
+                var newest = TokenRecordScanner.descriptor(matching: predicate)
+                newest.fetchLimit = TokenRecordScanner.maxRecords
+                newest.propertiesToFetch = [\.id, \.capturedAt]
+                return try context.fetch(newest).map { (id: $0.id, capturedAt: $0.capturedAt) }
+            }
+        }
+
+        /// Looks through `ids`, newest first, a page at a time. Records deleted since they were listed are skipped.
+        func firstMatch(among ids: [UUID], afterPage: () throws -> Void) throws -> Match? {
+            for start in stride(from: 0, to: ids.count, by: TokenRecordScanner.pageSize) {
+                let page = Array(ids[start ..< min(start + TokenRecordScanner.pageSize, ids.count)])
+                let match: Match? = try read { context in
+                    var records = TokenRecordScanner.descriptor(matching: #Predicate { page.contains($0.id) })
+                    records.relationshipKeyPathsForPrefetching = [\.request, \.response]
+                    for record in try context.fetch(records) {
+                        // Bad or unrelated responses are ignored; they must not erase saved tokens.
+                        guard let found = try? TokenRecordScanner.token(from: record) else { continue }
+                        return Match(token: found, capturedAt: record.capturedAt)
+                    }
+                    return nil
+                }
+                try afterPage()
+                if let match { return match }
+            }
+            return nil
+        }
+
+        /// A fresh context per hold, so that no model is carried past it.
+        private func read<T>(_ body: (ModelContext) throws -> T) throws -> T {
+            try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
+                try autoreleasepool { try body(ModelContext(container)) }
+            }
+        }
     }
 }
 

@@ -21,7 +21,8 @@ public final class Tuberose: ObservableObject {
     ]
 
     /// Takes the history, the dates each host was examined up to and the token paths.
-    typealias TokenScan = @Sendable (ModelContainer, [String: Date], [String: [String]]) async throws -> [TokenRecordScanner.Result]
+    typealias TokenScan = @Sendable (ModelContainer, [String: Date], [String: [String]], _ lockURL: URL?) async throws
+        -> [TokenRecordScanner.Result]
 
     private static let deletionDatesKey = "TokenDeletionDates"
 
@@ -99,9 +100,9 @@ public final class Tuberose: ObservableObject {
     /// Resolved on use, so that neither shared instance builds the other while being built.
     private let historyProvider: @MainActor () -> HistoryStorage
     /// Reads the records for tokens off the main actor; tests delay it.
-    var scanTokens: TokenScan = { container, since, paths in
+    var scanTokens: TokenScan = { container, since, paths, lockURL in
         try await Task.detached(priority: .userInitiated) {
-            try TokenRecordScanner.scan(Tuberose.tokenHosts, in: container, after: since, paths: paths)
+            try TokenRecordScanner.scan(Tuberose.tokenHosts, in: container, after: since, paths: paths, lockURL: lockURL)
         }.value
     }
 
@@ -244,8 +245,8 @@ public final class Tuberose: ObservableObject {
         let since = lastProcessedRecordDate.merging(deletionDates) { max($0, $1) }
         // The defaults are used because the user may have removed or renamed a host since the capture.
         let paths = Dictionary(uniqueKeysWithValues: SSLProxyingListStore.defaultOptions.map { ($0.host, $0.paths.map(\.path)) })
-        let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens] container, generation in
-            try await (scanTokens(context?.container ?? container, since, paths), generation)
+        let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens, historyLockURL] container, generation in
+            try await (scanTokens(context?.container ?? container, since, paths, historyLockURL), generation)
         }
         try applyScanResults(results, from: generation)
     }

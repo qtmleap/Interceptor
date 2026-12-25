@@ -36,9 +36,11 @@ final class AutomationController {
     let store: any AutomationStoring
     let client: any RepositoryFetching
     let executor: any ScriptRunning
-    let activationStore: PluginActivationStore?
-    let installationCoordinator: (any InstallationCoordinating)?
-    private let installationAvailable: Bool
+    private(set) var activationStore: PluginActivationStore?
+    private(set) var installationCoordinator: (any InstallationCoordinating)?
+    private var installationAvailable: Bool
+    /// Asked until the shared container can be reached; `nil` when the parts above are fixed.
+    private let sharedStorage: (@MainActor () -> SharedAutomationStorage?)?
     private(set) var installationState: InstallationState?
     private(set) var installationError: Error?
     private(set) var activationSnapshot: PluginActivationSnapshot?
@@ -68,6 +70,7 @@ final class AutomationController {
          activationStore: PluginActivationStore? = nil,
          installationCoordinator: (any InstallationCoordinating)? = nil, installationAvailable: Bool = true,
          pendingRevocationStore: PendingRevocationStore? = nil,
+         sharedStorage: (@MainActor () -> SharedAutomationStorage?)? = nil,
          hasCaptureConsent: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
          stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() })
     {
@@ -84,13 +87,41 @@ final class AutomationController {
         self.hasCaptureConsent = hasCaptureConsent
         self.stopCapture = stopCapture
         self.pendingRevocationStore = pendingRevocationStore
+        self.sharedStorage = sharedStorage
+        loadPersistedRevocations()
+        adoptSharedStorage()
+    }
+
+    private func loadPersistedRevocations() {
         do {
-            pendingRevocations = try pendingRevocationStore?.load() ?? []
+            try pendingRevocations.formUnion(pendingRevocationStore?.load() ?? [])
         } catch {
             hasUnknownRevocations = true
         }
         // An earlier process may have lost an entry that never reached the list.
         if pendingRevocationStore?.hasWriteFailure == true { hasUnknownRevocations = true }
+    }
+
+    /// Returns whether this call made the shared container available.
+    @discardableResult
+    private func adoptSharedStorage() -> Bool {
+        guard !installationAvailable, let shared = sharedStorage?() else { return false }
+        activationStore = shared.activationStore
+        installationCoordinator = shared.installationCoordinator
+        installationAvailable = true
+        // Neither a read still running without the container nor a failure for the lack of it says anything now.
+        _ = nextProjectionReceipt()
+        activationError = nil
+        activationErrorPreservesStore = false
+        loadPersistedRevocations()
+        return true
+    }
+
+    /// The container can be missing at launch and become reachable later, as when the history recovers. Reads again
+    /// what was read without it.
+    func refreshSharedStorageAvailability() async {
+        guard adoptSharedStorage(), isLoaded || startupTask != nil else { return }
+        await load()
     }
 
     var now: Date {
@@ -149,6 +180,7 @@ final class AutomationController {
 
     func load() async {
         defer { isLoaded = true }
+        adoptSharedStorage()
         if installationCoordinator != nil {
             guard await refreshCatalog() else { return }
         } else {
@@ -182,8 +214,7 @@ final class AutomationController {
 
     private func bootstrapDefaultRepository() async throws {
         try Task.checkCancellation()
-        guard hasCaptureConsent() else { return }
-        guard let source = defaultRepository, catalog.record(for: source.url) == nil else { return }
+        guard hasCaptureConsent(), let source = defaultRepository, catalog.record(for: source.url) == nil else { return }
         let snapshot = try await client.preview(url: source.url, now: now)
         try Task.checkCancellation()
         guard hasCaptureConsent() else { return }
@@ -228,7 +259,8 @@ final class AutomationController {
 
     /// Cancellation is checked before admission, never after a confirmed durable publication.
     private func withInstallation<T: Sendable>(honorCancellation: Bool = true,
-                                        _ body: @escaping @Sendable (any InstallationCoordinating) throws -> T) async throws -> T {
+                                               _ body: @escaping @Sendable (any InstallationCoordinating) throws -> T) async throws -> T
+    {
         guard installationAvailable, let coordinator = installationCoordinator else { throw InstallationError.activationUnavailable }
         let worker = Task.detached(priority: .userInitiated) {
             if honorCancellation { try Task.checkCancellation() }
@@ -292,7 +324,8 @@ final class AutomationController {
     }
 
     private func reconcilePersistedRevocations() async {
-        if hasUnknownRevocations, let granted = activationSnapshot?.revisions.map(\.revisionID) {
+        // Without the shared container the grants read as none, which settles nothing.
+        if hasUnknownRevocations, installationAvailable, let granted = activationSnapshot?.revisions.map(\.revisionID) {
             // Which revisions were pending is unknown, so every grant is revoked and needs approval again.
             pendingRevocations.formUnion(granted)
             // Should this fail, the flag it leaves makes the next launch start over.
@@ -349,7 +382,7 @@ final class AutomationController {
     /// A mutation result is its durable receipt, not a current read. Delivery can lag another writer.
     /// Always re-read authority on success and failure; a refresh never retries an uncertain write.
     private func performInstallationMutation(
-        _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState
+        _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState,
     ) async throws -> InstallationState {
         _ = nextProjectionReceipt()
         do {
@@ -368,7 +401,8 @@ final class AutomationController {
     }
 
     func commitInstallationUpdate(_ request: InstallationRequest, baseRevisionID: String,
-                                  expectedSelectionGeneration: UUID, approval: InstallationApproval?) async throws -> InstallationState {
+                                  expectedSelectionGeneration: UUID, approval: InstallationApproval?) async throws -> InstallationState
+    {
         let (clock, consent) = (now, hasCaptureConsent)
         return try await performInstallationMutation {
             try $0.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration,
@@ -403,7 +437,7 @@ final class AutomationController {
     @discardableResult
     func createExample(name: String) async -> InstalledRevision? {
         if installationCoordinator != nil {
-            do { return await importSelectedLocal(try AutomationTemplate.packageBytes(name: name)) }
+            do { return try await importSelectedLocal(AutomationTemplate.packageBytes(name: name)) }
             catch { actionError = error; return nil }
         }
         return await mutate { try await store.importLocal(AutomationTemplate.packageBytes(name: name)) }
@@ -515,7 +549,8 @@ final class AutomationController {
     private func refreshActivationProjection() async -> Bool {
         let applied = await refreshCatalog()
         if !applied, projectionFailureReceipt == projectionReceipt,
-           let error = storeError ?? installationError {
+           let error = storeError ?? installationError
+        {
             recordActivationFailure(error, preservesStore: true)
         }
         return applied
@@ -535,8 +570,7 @@ final class AutomationController {
             let installed = Set(validatedCatalog.revisions.map(\.id))
             let orphaned = Set(earlier.revisions.map(\.revisionID).filter { !installed.contains($0) })
             for id in pendingRevocations.union(orphaned).sorted() {
-                guard storeError == nil else { return }
-                guard await revokeActivation(id: id) else { return }
+                guard storeError == nil, await revokeActivation(id: id) else { return }
             }
             if pendingRevocations.isEmpty {
                 activationError = nil
@@ -588,8 +622,7 @@ final class AutomationController {
                 catalog = current; storeError = nil
                 schedulePackageBackfill()
                 await drainPendingPackageLeases()
-            }
-            catch { storeError = error; throw error }
+            } catch { storeError = error; throw error }
             guard current.revisions.contains(where: { $0.id == revision.id && $0.package.bytes == revision.package.bytes }) else {
                 throw AutomationError.staleSnapshot
             }
@@ -672,17 +705,18 @@ final class AutomationController {
 
     /// All source publication paths stage package content before Core's authoritative transaction.
     func acceptRepository(_ snapshot: VerifiedSnapshot, expecting: RepositoryAcceptanceExpectation,
-                          pinning fingerprint: String?, acknowledgeUnverified: Bool) async throws -> RepositoryRecord {
+                          pinning fingerprint: String?, acknowledgeUnverified: Bool) async throws -> RepositoryRecord
+    {
         try await ingestRepository(snapshot, acknowledgeUnverified: acknowledgeUnverified, preflight: {
             let current = try await self.store.load().record(for: snapshot.url)
             switch expecting {
-            case .absent:
-                guard current == nil else { throw AutomationError.staleSnapshot }
-            case .generation(let generation):
-                guard current?.generation == generation else { throw AutomationError.staleSnapshot }
+                case .absent:
+                    guard current == nil else { throw AutomationError.staleSnapshot }
+                case let .generation(generation):
+                    guard current?.generation == generation else { throw AutomationError.staleSnapshot }
             }
             if let fingerprint {
-                guard case .signed(let key) = snapshot.signature, key.hex == fingerprint.lowercased() else {
+                guard case let .signed(key) = snapshot.signature, key.hex == fingerprint.lowercased() else {
                     throw AutomationError.fingerprintMismatch
                 }
             }
@@ -695,7 +729,8 @@ final class AutomationController {
     }
 
     func refreshRepository(_ snapshot: VerifiedSnapshot, expectedGeneration: UUID,
-                           acknowledgeUnverified: Bool = false) async throws -> RepositoryRecord {
+                           acknowledgeUnverified: Bool = false) async throws -> RepositoryRecord
+    {
         try await ingestRepository(snapshot, acknowledgeUnverified: acknowledgeUnverified, preflight: {
             let current = try await self.store.load().record(for: snapshot.url)
             guard current?.visible == true, current?.generation == expectedGeneration else {
@@ -710,7 +745,7 @@ final class AutomationController {
     private func seedRepository(_ snapshot: VerifiedSnapshot, descriptor: DefaultRepository) async throws -> RepositoryRecord {
         guard snapshot.url == descriptor.url else { throw AutomationError.invalidURL }
         guard snapshot.index.id == descriptor.repositoryID else { throw AutomationError.repositoryIdentityChanged }
-        guard case .signed(let key) = snapshot.signature, key.hex == descriptor.fingerprint else {
+        guard case let .signed(key) = snapshot.signature, key.hex == descriptor.fingerprint else {
             throw AutomationError.fingerprintMismatch
         }
         return try await ingestRepository(snapshot, acknowledgeUnverified: true) {
@@ -721,7 +756,8 @@ final class AutomationController {
 
     private func ingestRepository(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool,
                                   preflight: () async throws -> Void = {},
-                                  publish: () async throws -> RepositoryRecord) async throws -> RepositoryRecord {
+                                  publish: () async throws -> RepositoryRecord) async throws -> RepositoryRecord
+    {
         guard storeError == nil else { throw AutomationInputError.storeUnavailable }
         let leaseID = UUID()
         do {
@@ -816,8 +852,9 @@ final class AutomationController {
     }
 
     private func schedulePackageBackfill() {
-        guard hasCaptureConsent(), !Task.isCancelled else { return }
-        guard automaticPackageBackfill, let packageCatalog, let packageSynchronization, packageBackfillTask == nil else { return }
+        guard hasCaptureConsent(), !Task.isCancelled, automaticPackageBackfill,
+              let packageCatalog, let packageSynchronization, packageBackfillTask == nil
+        else { return }
         let pending: [VerifiedSnapshot]
         do {
             pending = try repositories.compactMap { record in
@@ -896,7 +933,7 @@ final class AutomationController {
     }
 
     static func live() -> AutomationController {
-        let catalogURL = defaultStoreURL(), activationURL = AutomationSharedConfiguration.activationURL()
+        let catalogURL = defaultStoreURL()
         let database: PackageCatalogDatabase?
         let databaseError: Error?
         do {
@@ -907,11 +944,14 @@ final class AutomationController {
             databaseError = error
         }
         return AutomationController(store: AutomationStore(fileURL: catalogURL), client: RepositoryClient(), executor: JavaScriptExecutor(),
-                             defaultRepository: testStoreName == nil ? .official : nil,
-                             packageCatalog: database, packageCatalogError: databaseError,
-                             activationStore: activationURL.map { PluginActivationStore(fileURL: $0, catalogURL: catalogURL) },
-                             installationCoordinator: InstallationCoordinator(catalogURL: catalogURL, activationURL: activationURL),
-                             installationAvailable: activationURL != nil,
-                             pendingRevocationStore: .shared)
+                                    defaultRepository: testStoreName == nil ? .official : nil,
+                                    packageCatalog: database, packageCatalogError: databaseError,
+                                    installationCoordinator: InstallationCoordinator(catalogURL: catalogURL, activationURL: nil),
+                                    installationAvailable: false,
+                                    pendingRevocationStore: .shared,
+                                    sharedStorage: {
+                                        AutomationSharedConfiguration.activationURL()
+                                            .map { SharedAutomationStorage(catalogURL: catalogURL, activationURL: $0) }
+                                    })
     }
 }
