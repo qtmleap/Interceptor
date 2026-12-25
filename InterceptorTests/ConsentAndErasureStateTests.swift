@@ -55,7 +55,7 @@ final class ConsentAndErasureStateTests: XCTestCase {
         XCTAssertTrue(wasBlocked)
         XCTAssertFalse(tuberose.isConsentGrantBlocked)
 
-        tuberose.acknowledgePendingError()
+        try tuberose.acknowledgePendingError(id: XCTUnwrap(tuberose.nextPendingError).id)
         XCTAssertNil(tuberose.pendingWithdrawalError)
     }
 
@@ -124,6 +124,11 @@ final class ConsentAndErasureStateTests: XCTestCase {
         XCTAssertTrue(tuberose.isDeletingSavedData)
         XCTAssertTrue(tuberose.isConsentGrantBlocked)
 
+        // Cleared away from the main actor, so not necessarily yet.
+        while fixture.failures.clears == 0, Date.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
         let second = await tuberose.deleteSavedData(in: fixture.context)
 
         XCTAssertFalse(second)
@@ -136,7 +141,7 @@ final class ConsentAndErasureStateTests: XCTestCase {
         XCTAssertFalse(succeeded)
         XCTAssertFalse(tuberose.isDeletingSavedData)
         XCTAssertTrue(tuberose.pendingDataErasureError?.contains("The failure log is locked") == true)
-        tuberose.acknowledgeDataErasureError()
+        try tuberose.acknowledgePendingError(id: XCTUnwrap(tuberose.pendingDataErasure).id)
         XCTAssertNil(tuberose.pendingDataErasureError)
     }
 
@@ -145,12 +150,12 @@ final class ConsentAndErasureStateTests: XCTestCase {
         tuberose.pendingDataErasureError = "deletion"
         tuberose.pendingWithdrawalError = "withdrawal"
 
-        tuberose.acknowledgePendingError()
+        try tuberose.acknowledgePendingError(id: XCTUnwrap(tuberose.nextPendingError).id)
 
         XCTAssertNil(tuberose.pendingWithdrawalError)
         XCTAssertEqual(tuberose.pendingDataErasureError, "deletion")
-        tuberose.acknowledgePendingError()
-        XCTAssertFalse(tuberose.hasPendingError)
+        try tuberose.acknowledgePendingError(id: XCTUnwrap(tuberose.nextPendingError).id)
+        XCTAssertNil(tuberose.nextPendingError)
     }
 
     func testTheNewStringsExistInBothLanguages() throws {

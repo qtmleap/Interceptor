@@ -58,6 +58,8 @@ enum PluginExecutionDiagnosticsError: LocalizedError, Equatable {
 /// two processes apart. Losing diagnostics is acceptable, so failures to record are ignored; failures to erase are thrown.
 final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     static let maxEntries = 64
+    /// Seconds a locked operation waits for another holder of the lock, which may be a suspended or stuck process.
+    static let defaultLockTimeout: TimeInterval = 5
     private static let maxFileBytes = 256 * 1_024
 
     /// Where the outcomes are kept.
@@ -89,6 +91,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private let flushDelay: TimeInterval
     private let isRecordingAllowed: @Sendable () -> Bool
     private let queue: DispatchQueue
+    /// For reading and writing; a clear is given its own.
+    private let lockTimeout: TimeInterval
     /// Outcomes not yet written, with the clear generation they were recorded in.
     private struct Buffered {
         let generation: Int
@@ -113,7 +117,9 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     init(
         storage: StorageBacking, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true },
         queue: DispatchQueue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility),
+        lockTimeout: TimeInterval = defaultLockTimeout,
     ) {
+        self.lockTimeout = lockTimeout
         self.queue = queue
         self.storage = storage
         self.flushDelay = flushDelay
@@ -123,8 +129,12 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     convenience init(
         fileURL: URL, flushDelay: TimeInterval = 1, isRecordingAllowed: @escaping @Sendable () -> Bool = { true },
         queue: DispatchQueue = DispatchQueue(label: "PluginExecutionDiagnosticsStore", qos: .utility),
+        lockTimeout: TimeInterval = defaultLockTimeout,
     ) {
-        self.init(storage: .file(fileURL), flushDelay: flushDelay, isRecordingAllowed: isRecordingAllowed, queue: queue)
+        self.init(
+            storage: .file(fileURL), flushDelay: flushDelay, isRecordingAllowed: isRecordingAllowed, queue: queue,
+            lockTimeout: lockTimeout,
+        )
     }
 
     private var fileURL: URL? {
@@ -132,22 +142,39 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         return url
     }
 
-    /// Erases every outcome. Advancing the generation also discards what another process still has buffered.
-    func clear() throws {
-        try queue.sync {
-            pending = [:]
-            // Reporting success here would claim a deletion that never happened.
-            guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
-            guard let fileURL, let markerURL else { return }
-            try locked {
-                // Advanced before the removal, so what survives a failed removal is no longer read.
-                let marker = try ClearMarker(clearGeneration: readGeneration() + 1)
-                try JSONEncoder().encode(marker).write(to: markerURL, options: writingOptions)
-                do {
-                    try FileManager.default.removeItem(at: fileURL)
-                } catch CocoaError.fileNoSuchFile {
-                    // Nothing was recorded yet.
-                }
+    /// Erases every outcome, blocking the caller. Advancing the generation also discards what another process still has
+    /// buffered. Throws `SharedStoreLockError.lockTimeout` when the files stay locked for `timeout` seconds.
+    func clear(timeout: TimeInterval = defaultLockTimeout) throws {
+        try queue.sync { try erase(lockTimeout: timeout) }
+    }
+
+    /// `clear` without blocking the caller, for the main actor. Time queued behind earlier work of this store counts
+    /// against `timeout`, but does not cut that work short: it may wait for the lock up to the store's own timeout
+    /// before this clear gets at least one attempt.
+    func clearAsync(timeout: TimeInterval = defaultLockTimeout) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            queue.async(qos: .userInitiated, flags: .enforceQoS) { [self] in
+                let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+                continuation.resume(with: Result { try erase(lockTimeout: remaining) })
+            }
+        }
+    }
+
+    /// Confined to `queue`.
+    private func erase(lockTimeout: TimeInterval) throws {
+        pending = [:]
+        // Reporting success here would claim a deletion that never happened.
+        guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
+        guard let fileURL, let markerURL else { return }
+        try locked(timeout: lockTimeout) {
+            // Advanced before the removal, so what survives a failed removal is no longer read.
+            let marker = try ClearMarker(clearGeneration: readGeneration() + 1)
+            try JSONEncoder().encode(marker).write(to: markerURL, options: writingOptions)
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch CocoaError.fileNoSuchFile {
+                // Nothing was recorded yet.
             }
         }
     }
@@ -196,7 +223,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     func entries() -> [PluginDiagnosticEntry] {
         queue.sync {
             write()
-            return (try? locked { try stored(in: readGeneration()) }) ?? []
+            return (try? locked(timeout: lockTimeout) { try stored(in: readGeneration()) }) ?? []
         }
     }
 
@@ -228,11 +255,11 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     }
 
     /// Runs `body` while no other store, in this process or another, changes the files. Not re-entrant.
-    private func locked<T>(_ body: () throws -> T) throws -> T {
+    private func locked<T>(timeout: TimeInterval, _ body: () throws -> T) throws -> T {
         // `nil` would be the lock of the history, so it is not passed on.
         guard let lockURL else { return try body() }
         try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        return try SharedStoreLock.withLock(lockURL: lockURL, body)
+        return try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, body)
     }
 
     /// Advanced by every `clear`, in whichever process ran it. Throws while the marker exists but cannot be read.
@@ -262,7 +289,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             return
         }
         // What cannot be locked or checked stays buffered for the next flush.
-        try? locked { try publish() }
+        try? locked(timeout: lockTimeout) { try publish() }
     }
 
     /// Merges the buffered outcomes into the file. Needs the lock.

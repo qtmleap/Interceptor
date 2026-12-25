@@ -46,7 +46,7 @@ final class HistoryStorage {
     @ObservationIgnored private(set) lazy var fallback = HistoryStorage.inMemoryContainer()
 
     private let openStore: @MainActor () throws -> ModelContainer
-    private let resetStore: @MainActor () throws -> Void
+    private let resetStore: @MainActor () async throws -> Void
     private let stopCapture: @MainActor () -> Void
     private let checkVPNStatus: @MainActor () async -> VPNStatusQueryResult
     private let waiter: VPNStopWaiter
@@ -61,10 +61,10 @@ final class HistoryStorage {
 
     init(
         open: @escaping @MainActor () throws -> ModelContainer = { try ModelContainer.openShared() },
-        reset: @escaping @MainActor () throws -> Void = {
+        reset: @escaping @MainActor () async throws -> Void = {
             try ModelContainer.resetSharedStore()
             // Kept apart from the store, but part of the history all the same.
-            try ProxyRecorder.clearRecentFailures()
+            try await CaptureFailureSource.live.clearAsync()
         },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
@@ -128,7 +128,7 @@ final class HistoryStorage {
         // Counted before the attempt: a reset that fails may already have deleted a part.
         storeGeneration += 1
         do {
-            try resetStore()
+            try await resetStore()
         } catch {
             failure = error.localizedDescription
             state = .failed

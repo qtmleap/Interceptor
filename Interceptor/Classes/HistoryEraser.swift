@@ -16,12 +16,13 @@ enum HistoryEraser {
     }
 
     /// Deletes the records that exist when called; what a running tunnel captures meanwhile is kept.
-    /// `shouldStop` is asked before every batch. `lockURL` and `afterBatch` exist for tests.
+    /// `shouldStop` is asked before every batch. `lockURL`, `save` and `afterBatch` exist for tests.
     static func deleteAll(
         in container: ModelContainer, batchSize: Int = batchSize, lockURL: URL? = nil,
+        save: @escaping (ModelContext) throws -> Void = { try $0.save() },
         shouldStop: @escaping () -> Bool = { false }, afterBatch: () throws -> Void = {},
     ) throws {
-        let store = Store(container: container, lockURL: lockURL, shouldStop: shouldStop)
+        let store = Store(container: container, lockURL: lockURL, save: save, shouldStop: shouldStop)
         // IDs rather than a count or a date: the tunnel inserts and prunes meanwhile, and its clock may be wrong.
         let ids = try store.transaction { context in
             var descriptor = FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])
@@ -34,6 +35,9 @@ enum HistoryEraser {
                 for record in try context.fetch(FetchDescriptor<Record>(predicate: #Predicate { batch.contains($0.id) })) {
                     // Delete the leaves explicitly: they hold the captured secrets.
                     let (request, response) = (record.request, record.response)
+                    // Load them first. SwiftData aborts the process when a failed deletion of an object that was never
+                    // loaded is rolled back ("Unexpected backing data for snapshot creation").
+                    _ = (request.id, response.id)
                     context.delete(record)
                     context.delete(request)
                     context.delete(response)
@@ -71,6 +75,7 @@ enum HistoryEraser {
     private struct Store {
         let container: ModelContainer
         let lockURL: URL?
+        let save: (ModelContext) throws -> Void
         let shouldStop: () -> Bool
 
         /// Runs `body` in a fresh context and saves it while holding the shared store lock.
@@ -82,7 +87,7 @@ enum HistoryEraser {
                     context.autosaveEnabled = false
                     do {
                         let result = try body(context)
-                        try context.save()
+                        try save(context)
                         return result
                     } catch {
                         context.rollback()

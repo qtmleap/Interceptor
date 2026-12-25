@@ -69,14 +69,14 @@ public final class Tuberose: ObservableObject {
 
     /// Why saved data could not be deleted; shown until acknowledged.
     @Published
-    var pendingDataErasureError: String?
+    var pendingDataErasure: PendingError?
 
     @Published
     var isWithdrawingConsent = false
 
     /// What the last withdrawal could not finish; shown until acknowledged.
     @Published
-    var pendingWithdrawalError: String?
+    var pendingWithdrawal: PendingError?
 
     /// The screens on display that can show those failures.
     @Published

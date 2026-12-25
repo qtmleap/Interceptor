@@ -29,7 +29,7 @@ extension Tuberose {
             failures.append((.history, error))
         }
         do { try clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
-        do { try diagnostics.clear() } catch { failures.append((.diagnostics, error)) }
+        do { try await diagnostics.clearAsync() } catch { failures.append((.diagnostics, error)) }
         if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
     }
 
@@ -54,7 +54,7 @@ extension Tuberose {
     func clearAllHistory(in context: ModelContext? = nil) async throws {
         // First, so they go even when the history cannot be deleted. Neither failing keeps the other from being tried.
         var failureLogError: (any Error)?
-        do { try captureFailures.clear() } catch { failureLogError = error }
+        do { try await captureFailures.clearAsync() } catch { failureLogError = error }
         do {
             try await deleteHistory(in: context)
         } catch {
@@ -94,12 +94,18 @@ extension Tuberose {
 struct CaptureFailureSource: Sendable {
     /// Throws when they cannot be read, which is not the same as there being none.
     var recent: @Sendable () throws -> [CaptureFailure]
+    /// Blocks while the tunnel holds the lock of the failures, so it is run through `clearAsync`.
     var clear: @Sendable () throws -> Void
 
     static let live = CaptureFailureSource(
         recent: { try ProxyRecorder.loadRecentFailures() },
         clear: { try ProxyRecorder.clearRecentFailures() },
     )
+
+    /// `clear` away from the caller's actor. Mudmouth gives up on a lock that stays taken.
+    func clearAsync() async throws {
+        try await Task.detached(priority: .userInitiated) { [clear] in try clear() }.value
+    }
 }
 
 /// What `clearAllCapturedData` could not delete.

@@ -42,7 +42,6 @@ extension Tuberose {
 
     private func finishWithdrawal() async -> ConsentWithdrawalResult {
         var result = ConsentWithdrawalResult()
-        do { try diagnostics.clear() } catch { result.diagnosticsError = error }
         // A stop already running keeps the flag, and clears it when it is done.
         let ownsUpdate = !isUpdatingConnection
         if ownsUpdate { isUpdatingConnection = true }
@@ -51,11 +50,14 @@ extension Tuberose {
             withdrawal = nil
             isWithdrawingConsent = false
         }
+        // Collected after the stop, so that waiting for its lock never delays the stop.
+        let erasure = Task { [diagnostics] in try await diagnostics.clearAsync() }
         // With nothing running there is nothing to wait for, and a failure to ask would be a false alarm.
         // A status that cannot be read is not "nothing running".
         if await !vpn.query().isStopped {
             do { try await stopVPNTunnelAndWait() } catch { result.captureStopError = error }
         }
+        do { try await erasure.value } catch { result.diagnosticsError = error }
         if let message = result.errorMessage { pendingWithdrawalError = message }
         return result
     }

@@ -131,6 +131,7 @@ final class FakeVPN {
 final class FakeFailures: @unchecked Sendable {
     private let lock = NSLock()
     private var clearCount = 0
+    private var mainThreadClearCount = 0
     private var error: (any Error)?
     private var stored: [CaptureFailure] = []
     private var loadError: (any Error)?
@@ -150,6 +151,10 @@ final class FakeFailures: @unchecked Sendable {
         lock.withLock { clearCount }
     }
 
+    var clearsOnMainThread: Int {
+        lock.withLock { mainThreadClearCount }
+    }
+
     /// Thrown by `clear` while set.
     var clearError: (any Error)? {
         get { lock.withLock { error } }
@@ -165,6 +170,7 @@ final class FakeFailures: @unchecked Sendable {
         }, clear: { [self] in
             try lock.withLock {
                 clearCount += 1
+                if Thread.isMainThread { mainThreadClearCount += 1 }
                 if let error { throw error }
             }
         })

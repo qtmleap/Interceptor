@@ -17,27 +17,46 @@ struct PendingErrorSurface: Equatable {
     let level: Level
 }
 
+/// A failure waiting to be acknowledged. Every one raised has its own identity, even with the same message.
+struct PendingError: Identifiable, Equatable {
+    enum Source: Equatable {
+        case withdrawal, dataErasure
+    }
+
+    let id = UUID()
+    let source: Source
+    let message: String
+}
+
 extension Tuberose {
+    /// Setting a message raises a new failure.
+    var pendingDataErasureError: String? {
+        get { pendingDataErasure?.message }
+        set { pendingDataErasure = newValue.map { PendingError(source: .dataErasure, message: $0) } }
+    }
+
+    var pendingWithdrawalError: String? {
+        get { pendingWithdrawal?.message }
+        set { pendingWithdrawal = newValue.map { PendingError(source: .withdrawal, message: $0) } }
+    }
+
     /// A sheet wins over a root, even one that appeared later; among equals, the latest does.
     var presentingErrorSurface: UUID? {
         (errorSurfaces.last { $0.level == .sheet } ?? errorSurfaces.last)?.id
     }
 
-    var hasPendingError: Bool {
-        pendingWithdrawalError != nil || pendingDataErasureError != nil
+    /// The failure to present when none is on display: a withdrawal's first, then a deletion's.
+    var nextPendingError: PendingError? {
+        pendingWithdrawal ?? pendingDataErasure
     }
 
-    /// Acknowledges the failure on display: a withdrawal's first, then a deletion's.
-    func acknowledgePendingError() {
-        if pendingWithdrawalError != nil {
-            pendingWithdrawalError = nil
-        } else {
-            acknowledgeDataErasureError()
+    /// Acknowledges that one failure only. One raised since is kept, so that it is shown too.
+    func acknowledgePendingError(id: PendingError.ID) {
+        if pendingWithdrawal?.id == id {
+            pendingWithdrawal = nil
+        } else if pendingDataErasure?.id == id {
+            pendingDataErasure = nil
         }
-    }
-
-    func acknowledgeDataErasureError() {
-        pendingDataErasureError = nil
     }
 }
 
@@ -45,32 +64,41 @@ private struct PendingErrorAlert: ViewModifier {
     let level: PendingErrorSurface.Level
     @EnvironmentObject private var client: Tuberose
     @State private var id = UUID()
+    /// The failure on display, kept until its button is pressed, so that a later one never takes its place under it.
+    @State private var shown: PendingError?
     /// Goes down with the button, so that the next failure is presented anew.
     @State private var isAcknowledging = false
 
+    /// What this screen should be showing now.
+    private var candidate: PendingError? {
+        guard !isAcknowledging, client.presentingErrorSurface == id, let next = client.nextPendingError else { return nil }
+        return shown ?? next
+    }
+
     private var title: LocalizedStringKey {
-        client.pendingWithdrawalError != nil ? "Consent Withdrawn" : "Unable to Delete"
+        shown?.source == .withdrawal ? "Consent Withdrawn" : "Unable to Delete"
     }
 
     private var isPresented: Binding<Bool> {
         // Only the button acknowledges: SwiftUI also writes `false` when the screen underneath is torn down.
-        Binding(get: { !isAcknowledging && client.hasPendingError && client.presentingErrorSurface == id }, set: { _ in })
+        Binding(get: { shown != nil && candidate != nil }, set: { _ in })
     }
 
     func body(content: Content) -> some View {
         content
             .onAppear { client.errorSurfaces.append(PendingErrorSurface(id: id, level: level)) }
             .onDisappear { client.errorSurfaces.removeAll { $0.id == id } }
-            .alert(title, isPresented: isPresented) {
-                Button("OK", role: .cancel, action: acknowledge)
-            } message: {
-                Text(verbatim: client.pendingWithdrawalError ?? client.pendingDataErasureError ?? "")
+            .onChange(of: candidate?.id, initial: true) { shown = candidate }
+            .alert(title, isPresented: isPresented, presenting: shown) { error in
+                Button("OK", role: .cancel) { acknowledge(error) }
+            } message: { error in
+                Text(verbatim: error.message)
             }
     }
 
-    private func acknowledge() {
+    private func acknowledge(_ error: PendingError) {
         isAcknowledging = true
-        client.acknowledgePendingError()
+        client.acknowledgePendingError(id: error.id)
         Task {
             // The alert has to be gone before another one can be presented.
             try? await Task.sleep(for: .milliseconds(500))

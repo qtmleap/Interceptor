@@ -115,6 +115,50 @@ final class PendingErrorAlertTests: XCTestCase {
         try await wait("alert on the gate") { presented.count == 1 && alert?.message == "unconfirmed" }
     }
 
+    func testAnAcknowledgementNeverDismissesAFailureRaisedSince() throws {
+        let tuberose = try TuberoseFixture(testCase: self).makeTuberose()
+        tuberose.pendingDataErasureError = "same message"
+        let first = try XCTUnwrap(tuberose.pendingDataErasure)
+        tuberose.pendingDataErasureError = "same message"
+        let second = try XCTUnwrap(tuberose.pendingDataErasure)
+
+        tuberose.acknowledgePendingError(id: first.id)
+
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(tuberose.pendingDataErasure, second)
+
+        tuberose.pendingWithdrawalError = "withdrawal"
+        tuberose.acknowledgePendingError(id: second.id)
+
+        XCTAssertNil(tuberose.pendingDataErasure)
+        XCTAssertEqual(tuberose.pendingWithdrawalError, "withdrawal")
+    }
+
+    /// The button of the failure on display acknowledges it, not one that arrived meanwhile and ranks above it.
+    func testASecondFailureDoesNotTakeOverTheAlertOnDisplay() async throws {
+        let tuberose = try show()
+        tuberose.pendingDataErasureError = "first"
+        try await wait("alert") { alert?.message == "first" }
+
+        tuberose.pendingWithdrawalError = "second"
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(alert?.message, "first")
+
+        try pressButton(of: XCTUnwrap(alert))
+
+        try await wait("the second follows") { presented.count == 1 && alert?.message == "second" }
+        XCTAssertNil(tuberose.pendingDataErasure)
+        XCTAssertEqual(tuberose.pendingWithdrawalError, "second")
+    }
+
+    /// UIKit has no public way to press an alert's button. The alert goes once its state says so.
+    private func pressButton(of alert: UIAlertController) throws {
+        typealias Handler = @convention(block) (UIAlertAction) -> Void
+        let action = try XCTUnwrap(alert.actions.first)
+        let block = try XCTUnwrap(action.value(forKey: "handler")) as AnyObject
+        unsafeBitCast(block, to: Handler.self)(action)
+    }
+
     /// Screens that cannot present it only delay it.
     func testAnUntaggedSheetDelaysTheAlertButNeverLosesIt() async throws {
         let tuberose = try show(isSheetTagged: false)
