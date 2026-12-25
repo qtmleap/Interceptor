@@ -15,7 +15,6 @@ struct StorageRecoveryView: View {
     @EnvironmentObject private var client: Tuberose
     @State private var isConfirmingTokenDeletion = false
     @State private var isConfirmingDiagnosticsDeletion = false
-    @State private var isDeletingDiagnostics = false
     @State private var isConfirmingWithdrawal = false
     @State private var report: Report?
     @State private var toast: FeedbackToast?
@@ -105,7 +104,7 @@ struct StorageRecoveryView: View {
 
     private var deleteDiagnosticsButton: some View {
         Button("Delete Plugin Diagnostics", role: .destructive) { isConfirmingDiagnosticsDeletion = true }
-            .disabled(isDeletingDiagnostics)
+            .disabled(client.isDeletingPluginDiagnostics)
             .accessibilityIdentifier("storage.deleteDiagnostics")
             .confirmationDialog("Delete Plugin Diagnostics?", isPresented: $isConfirmingDiagnosticsDeletion,
                                 titleVisibility: .visible)
@@ -139,15 +138,9 @@ struct StorageRecoveryView: View {
     }
 
     private func deleteDiagnostics() {
-        isDeletingDiagnostics = true
         Task {
-            defer { isDeletingDiagnostics = false }
-            do {
-                try await client.diagnostics.clearAsync()
-                toast = FeedbackToast("Plugin Diagnostics Deleted")
-            } catch {
-                report = Report(title: "Unable to Delete", message: line(DataErasureFailure.Part.diagnostics.title, error))
-            }
+            // A failure is kept and shown by `pendingErrorAlert`: a retry may replace this screen meanwhile.
+            if await client.deletePluginDiagnostics() { toast = FeedbackToast("Plugin Diagnostics Deleted") }
         }
     }
 

@@ -7,6 +7,8 @@ import SwiftData
 /// starved. A failure rolls back that batch and keeps the earlier ones deleted.
 enum HistoryEraser {
     static let batchSize = 25
+    /// Seconds each transaction waits for the lock at most, so that a holder that is stuck cannot hold up the deletion.
+    static let lockTimeout: TimeInterval = 5
 
     /// Stopped on request between two batches. The batches before it stay deleted.
     struct Interrupted: LocalizedError {
@@ -16,13 +18,15 @@ enum HistoryEraser {
     }
 
     /// Deletes the records that exist when called; what a running tunnel captures meanwhile is kept.
-    /// `shouldStop` is asked before every batch. `lockURL`, `save` and `afterBatch` exist for tests.
+    /// `shouldStop` is asked before every batch, and again once its lock is held. Throws `SharedStoreLockError.lockTimeout`
+    /// when another holder keeps the lock for `lockTimeout` seconds. `lockURL`, `save` and `afterBatch` exist for tests.
     static func deleteAll(
         in container: ModelContainer, batchSize: Int = batchSize, lockURL: URL? = nil,
+        lockTimeout: TimeInterval = lockTimeout,
         save: @escaping (ModelContext) throws -> Void = { try $0.save() },
         shouldStop: @escaping () -> Bool = { false }, afterBatch: () throws -> Void = {},
     ) throws {
-        let store = Store(container: container, lockURL: lockURL, save: save, shouldStop: shouldStop)
+        let store = Store(container: container, lockURL: lockURL, lockTimeout: lockTimeout, save: save, shouldStop: shouldStop)
         // IDs rather than a count or a date: the tunnel inserts and prunes meanwhile, and its clock may be wrong.
         let ids = try store.transaction { context in
             var descriptor = FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])
@@ -75,14 +79,17 @@ enum HistoryEraser {
     private struct Store {
         let container: ModelContainer
         let lockURL: URL?
+        let lockTimeout: TimeInterval
         let save: (ModelContext) throws -> Void
         let shouldStop: () -> Bool
 
         /// Runs `body` in a fresh context and saves it while holding the shared store lock.
         func transaction<T>(_ body: (ModelContext) throws -> T) throws -> T {
             guard !shouldStop() else { throw Interrupted() }
-            return try SharedStoreLock.withLock(lockURL: lockURL) {
-                try autoreleasepool {
+            return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
+                // The wait for the lock may have outlasted the time there was.
+                guard !shouldStop() else { throw Interrupted() }
+                return try autoreleasepool {
                     let context = ModelContext(container)
                     context.autosaveEnabled = false
                     do {

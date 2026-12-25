@@ -45,6 +45,7 @@ struct VPNSetting: View {
                     .tint(Color(uiColor: .systemBlue))
                     .presentationDetents([.large])
                     .modifier(CaptureSetupSheetSizing())
+                    .pendingErrorAlert(.sheet)
             }
             Label(systemName: "autostartstop", color: .blue, title: {
                 Toggle(isOn: client.$activateOnForeground, label: {

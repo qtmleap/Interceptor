@@ -71,6 +71,14 @@ public final class Tuberose: ObservableObject {
     @Published
     var pendingDataErasure: PendingError?
 
+    /// Deleting the plugin diagnostics alone, which storage recovery offers and may be replaced during.
+    @Published
+    var isDeletingPluginDiagnostics = false
+
+    /// Why they could not be deleted; kept apart, so that it never takes the place of another failure.
+    @Published
+    var pendingDiagnosticsErasure: PendingError?
+
     @Published
     var isWithdrawingConsent = false
 
@@ -99,6 +107,8 @@ public final class Tuberose: ObservableObject {
 
     /// Tests replace the lock shared with the tunnel; `nil` is the shared one.
     var historyLockURL: URL?
+    /// Tests shorten how long a deletion of the history waits for that lock.
+    var historyLockTimeout = HistoryEraser.lockTimeout
     var historyObservation: AnyCancellable?
     let pendingRevocations: PendingRevocationStore
     private let storage: any TokenStorage

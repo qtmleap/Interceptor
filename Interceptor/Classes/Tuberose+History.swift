@@ -49,6 +49,23 @@ extension Tuberose {
         }
     }
 
+    /// Deletes the plugin diagnostics only, one request at a time, with the failure kept until acknowledged.
+    /// `true` when they were deleted; `false` also when a deletion was already running.
+    @discardableResult
+    func deletePluginDiagnostics(timeout: TimeInterval = PluginExecutionDiagnosticsStore.defaultLockTimeout) async -> Bool {
+        guard !isDeletingPluginDiagnostics else { return false }
+        isDeletingPluginDiagnostics = true
+        defer { isDeletingPluginDiagnostics = false }
+        do {
+            try await diagnostics.clearAsync(timeout: timeout)
+            return true
+        } catch {
+            let message = "\(DataErasureFailure.Part.diagnostics.title): \(error.localizedDescription)"
+            pendingDiagnosticsErasure = PendingError(source: .diagnosticsErasure, message: message)
+            return false
+        }
+    }
+
     /// Deletes the capture history and recent failures only; stored tokens are kept. Batches already saved stay deleted
     /// if a later one fails.
     func clearAllHistory(in context: ModelContext? = nil) async throws {
@@ -72,7 +89,7 @@ extension Tuberose {
     }
 
     private func deleteHistory(from container: ModelContainer) async throws {
-        let lockURL = historyLockURL
+        let (lockURL, lockTimeout) = (historyLockURL, historyLockTimeout)
         // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
         let isExpired = OSAllocatedUnfairLock(initialState: false)
         let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "HistoryDeletion") {
@@ -84,7 +101,9 @@ extension Tuberose {
             historyDidChange()
         }
         try await Task.detached(priority: .userInitiated) {
-            try HistoryEraser.deleteAll(in: container, lockURL: lockURL, shouldStop: { isExpired.withLock { $0 } })
+            try HistoryEraser.deleteAll(
+                in: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldStop: { isExpired.withLock { $0 } },
+            )
         }.value
         forgetProcessedRecords()
     }

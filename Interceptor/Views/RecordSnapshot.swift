@@ -1,6 +1,7 @@
 import Foundation
 import Mudmouth
 import SwiftData
+import SwiftyLogger
 
 // History screens only ever hold these copies. The tunnel prunes old records while the app is open, and touching a
 // deleted model object traps.
@@ -59,11 +60,15 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
 
     private static let pageSize = 100
 
-    /// The host's records in a fresh context, unsorted. Bodies are not loaded.
-    static func load(host: String, in container: ModelContainer) throws -> [RecordSummary] {
+    /// The host's records in a fresh context, unsorted. Bodies are not loaded. Tests replace the lock shared with the
+    /// tunnel and shorten the wait for it.
+    static func load(
+        host: String, in container: ModelContainer, lockURL: URL? = nil, lockTimeout: TimeInterval = 5,
+    ) throws -> [RecordSummary] {
         var summaries: [RecordSummary] = []
         var seen = Set<UUID>()
         var offset = 0
+        var backfills = true
         while true {
             try Task.checkCancellation()
             let context = ModelContext(container)
@@ -79,7 +84,9 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
                 let status: (code: Int, phrase: String)
                 if let code = record.cachedStatusCode, let phrase = record.cachedStatusPhrase {
                     status = (code, phrase)
-                } else if let stored = try storedStatus(of: record.id, in: container) {
+                } else if let stored = try storedStatus(
+                    of: record.id, in: container, lockURL: lockURL, lockTimeout: lockTimeout, backfills: &backfills,
+                ) {
                     status = stored
                 } else {
                     continue
@@ -95,8 +102,11 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
     }
 
     /// For records saved before the status was copied. The response comes with its body, so each one gets its own
-    /// context and is released before the next, and the copy is stored so that this happens only once.
-    private static func storedStatus(of id: UUID, in container: ModelContainer) throws -> (code: Int, phrase: String)? {
+    /// context and is released before the next, and the copy is stored so that this happens only once. `backfills` ends
+    /// up `false` once the lock could not be taken, so that one load waits for a stuck holder only once.
+    private static func storedStatus(
+        of id: UUID, in container: ModelContainer, lockURL: URL?, lockTimeout: TimeInterval, backfills: inout Bool,
+    ) throws -> (code: Int, phrase: String)? {
         try autoreleasepool {
             var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == id })
             descriptor.fetchLimit = 1
@@ -104,10 +114,16 @@ struct RecordSummary: Identifiable, Equatable, Sendable {
             let context = ModelContext(container)
             guard let record = try context.fetch(descriptor).first else { return nil }
             let status = (code: Int(record.response.code), phrase: record.response.phrase)
+            guard backfills else { return status }
             record.cachedStatusCode = status.code
             record.cachedStatusPhrase = status.phrase
             // Losing this, to a pruning for instance, only means reading the response again next time.
-            try? context.save()
+            do {
+                try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) { try? context.save() }
+            } catch {
+                backfills = false
+                SwiftyLogger.error("Failed to lock the history for a status backfill: \(error)")
+            }
             return status
         }
     }

@@ -310,3 +310,14 @@ final class TuberoseFixture {
         UserDefaults().removePersistentDomain(forName: suites[2])
     }
 }
+
+extension XCTestCase {
+    /// Another open of the lock file excludes the app just as another process does. Held until the test ends.
+    func holdLock(at url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let descriptor = open(url.path, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        addTeardownBlock { close(descriptor) }
+    }
+}
