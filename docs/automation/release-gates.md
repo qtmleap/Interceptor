@@ -18,7 +18,7 @@ A future review submission must describe the actual execution surface and data f
 
 - Integrate the published PR23 UI head without rewriting existing commits; keep the native Close/Disagree sheet and add only the Plugins route and engine license integration.
 - App and PacketTunnel Debug/Release marketing versions are 1.1.0; test bundle versions stay unchanged. CI allocates build numbers.
-- Keep the Mudmouth pin at `dddd2cb92fc67e414517dd316de33f6f2c6a9f4c` in native builds and both CI workflows/release config.
+- Keep the Mudmouth pin at `87820ca46b62c0e0705a25ce107187a1c39d303f` in native builds and both CI workflows/release config.
 - Declare the catalog fstat use with C617.1, verify the bundled upstream license, and confirm AutomationRuntime is linked only into the app and its tests.
 - Keep PR23 upload ahead of PR18: do not advance develop to 1.1.0 before the separate 1.0.1 upload completes and its artifact is verified.
 - Use the [1.1.0 beta review notes](../app-review/review-notes-1.1.0-beta.md). Assign the preview to a separate beta group and retain earlier builds. Processing VALID alone is not external beta approval.

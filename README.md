@@ -44,15 +44,13 @@ From the Interceptor directory, clone Mudmouth if it does not already exist:
 
 ```bash
 git clone https://github.com/qtmleap/Mudmouth.git ../Mudmouth
-git -C ../Mudmouth checkout dddd2cb92fc67e414517dd316de33f6f2c6a9f4c
+git -C ../Mudmouth checkout 87820ca46b62c0e0705a25ce107187a1c39d303f
 xcodebuild -resolvePackageDependencies -project Interceptor.xcodeproj -scheme Interceptor
 open Interceptor.xcodeproj
 ```
 
-The revision above is the Mudmouth revision selected for the local setup on
-2026-10-14 and matches simulator CI and TestFlight. It adds the focused capture
-setup flow, bottom-aligned scrollable controls, bounded button widths, and explicit
-notification permission choices, while keeping
+The revision above matches simulator CI and TestFlight. It hardens certificate
+authority storage and leaf certificates and requires SwiftNIO 2.101 or later, while keeping
 QuantumLeap 1.0.1 compatible with Introspect 27.x. Keep the checkout on its development branch when editing Mudmouth;
 record any dependency revision changes alongside the application changes.
 
@@ -81,7 +79,7 @@ On first use, approve the package build plugins in Xcode when prompted. For
 unattended builds of these pinned dependencies, CI supplies
 `-skipPackagePluginValidation` to avoid the interactive approval step.
 
-The current test targets require an iOS 18.5 or later simulator. Testing the VPN
+The current test targets require an iOS 17.0 or later simulator. Testing the VPN
 and traffic capture requires an iOS device and signing configured for the app
 and PacketTunnel extension.
 

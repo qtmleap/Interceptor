@@ -49,17 +49,31 @@ struct ServiceTokenLink: View {
 }
 
 struct ServiceTokenView: View {
-    @State private var isTokenVisible = false
+    @EnvironmentObject private var client: Tuberose
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isCopied = false
-    @State private var copyGeneration = 0
+    @State private var isTokenVisible = false
+    @State private var isDeletePresented = false
+    @State private var deletionError: String?
+    @State private var toast: FeedbackToast?
     let token: AccessToken
 
     private func copyToken() {
-        UIPasteboard.general.string = token.accessToken
-        isCopied = true
-        copyGeneration += 1
-        AccessibilityNotification.Announcement(String(localized: "LABEL_TOKEN_COPIED")).post()
+        // The token grants account access: keep it off Universal Clipboard and let it expire.
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: token.accessToken]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)],
+        )
+        toast = FeedbackToast("Copied")
+    }
+
+    private func deleteToken() {
+        do {
+            try client.deleteToken(forHost: token.host)
+            dismiss()
+        } catch {
+            deletionError = error.localizedDescription
+        }
     }
 
     var body: some View {
@@ -75,12 +89,12 @@ struct ServiceTokenView: View {
                                 Text("LABEL_TOKEN_HIDDEN")
                                     .foregroundStyle(.secondary)
                             }
-                            Text(isCopied ? "LABEL_TOKEN_COPIED" : "LABEL_TOKEN_COPY_HINT")
+                            Text("LABEL_TOKEN_COPY_HINT")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        Image(systemName: "doc.on.doc")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
@@ -100,7 +114,7 @@ struct ServiceTokenView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text("LABEL_COPY_TOKEN"))
                 .accessibilityIdentifier("access-token-copy")
-                .accessibilityValue(isCopied ? Text("LABEL_TOKEN_COPIED") : (isTokenVisible ? Text(verbatim: token.accessToken) : Text("LABEL_TOKEN_HIDDEN")))
+                .accessibilityValue(isTokenVisible ? Text(verbatim: token.accessToken) : Text("LABEL_TOKEN_HIDDEN"))
                 .accessibilityHint(Text("LABEL_TOKEN_COPY_ACCESSIBILITY_HINT"))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction(named: Text(isTokenVisible ? "LABEL_HIDE_TOKEN" : "LABEL_SHOW_TOKEN")) {
@@ -155,26 +169,83 @@ struct ServiceTokenView: View {
             }, label: {
                 Text("LABEL_OPEN_APP")
             })
+            deleteSection
         })
-        .task(id: copyGeneration) {
-            guard isCopied else { return }
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            isCopied = false
-        }
+        .feedbackToast($toast)
         .onDisappear {
             isTokenVisible = false
-            isCopied = false
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 isTokenVisible = false
-                isCopied = false
             }
         }
         .monospacedDigit()
         .navigationTitle(Text(token.host))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var deleteSection: some View {
+        Section {
+            Button("Delete Token", role: .destructive) { isDeletePresented = true }
+                .accessibilityIdentifier("access-token-delete")
+                .confirmationDialog("Delete Token?", isPresented: $isDeletePresented, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive, action: deleteToken)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("DELETE_TOKEN_CONFIRMATION")
+                }
+                .alert("Unable to Delete", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(verbatim: deletionError ?? "")
+                }
+        }
+    }
+}
+
+/// Short-lived feedback that floats above the content without changing its layout.
+struct FeedbackToast: Equatable {
+    /// Makes repeated messages distinct, so each one restarts the timer.
+    private let id = UUID()
+    let message: LocalizedStringResource
+
+    init(_ message: LocalizedStringResource) {
+        self.message = message
+    }
+}
+
+extension View {
+    func feedbackToast(_ toast: Binding<FeedbackToast?>) -> some View {
+        modifier(FeedbackToastModifier(toast: toast))
+    }
+}
+
+private struct FeedbackToastModifier: ViewModifier {
+    @Binding var toast: FeedbackToast?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottom) {
+                if let toast {
+                    Label { Text(toast.message) } icon: { Image(systemName: "checkmark.circle.fill") }
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding()
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.default, value: toast)
+            .task(id: toast) {
+                guard let toast else { return }
+                AccessibilityNotification.Announcement(String(localized: toast.message)).post()
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                guard !Task.isCancelled, self.toast == toast else { return }
+                self.toast = nil
+            }
     }
 }
 

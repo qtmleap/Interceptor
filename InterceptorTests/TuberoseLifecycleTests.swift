@@ -1,0 +1,271 @@
+//
+//  TuberoseLifecycleTests.swift
+//  InterceptorTests
+//
+//  Covers [UT-P0-1] default hosts, [UT-P0-2] consent lifecycle and [UT-P0-3] deletion.
+//
+
+import Foundation
+@testable import Interceptor
+@testable import Mudmouth
+import SwiftData
+import XCTest
+
+@MainActor
+final class TuberoseLifecycleTests: XCTestCase {
+    private let splatoon2 = "app.splatoon2.nintendo.net"
+    private let splatoon3 = "api.lp1.av5ja.srv.nintendo.net"
+    private let smash = "app.smashbros.nintendo.net"
+
+    // MARK: - [UT-P0-1] Default hosts
+
+    func testDefaultHostsAreUniqueAndUsedByDefault() throws {
+        let hosts = SSLProxyingListStore.defaultOptions.map(\.host)
+        XCTAssertFalse(hosts.isEmpty)
+        XCTAssertEqual(Set(hosts).count, hosts.count, "Hosts must be unique")
+        XCTAssertNoThrow(try CaptureHostList.enabledTargets(in: SSLProxyingListStore.defaultOptions))
+
+        let tuberose = try TuberoseFixture(testCase: self, consented: false).makeTuberose()
+        XCTAssertEqual(tuberose.options.map(\.host), hosts)
+    }
+
+    func testTokenHostsAreCapturedAndAccountHostsAreNot() {
+        let hosts = SSLProxyingListStore.defaultOptions.map(\.host)
+        XCTAssertEqual(Set(Tuberose.tokenHosts), [splatoon2, splatoon3, smash])
+        XCTAssertTrue(Set(Tuberose.tokenHosts).isSubset(of: hosts))
+        // Login traffic must not be captured by default.
+        for host in ["accounts.nintendo.com", "api.accounts.nintendo.com"] {
+            XCTAssertFalse(hosts.contains(host), host)
+        }
+    }
+
+    // MARK: - [UT-P0-2] Consent lifecycle
+
+    func testUnconsentedInitNeverTouchesStorage() throws {
+        let fixture = try TuberoseFixture(testCase: self, consented: false)
+        fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
+        fixture.storage.legacy[splatoon3] = try TokenFixture.token(host: splatoon3)
+
+        let tuberose = fixture.makeTuberose()
+
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+        XCTAssertThrowsError(try tuberose.refreshTokensFromRecords(in: fixture.context)) {
+            XCTAssertTrue($0 is CaptureAuthorization.Failure)
+        }
+        XCTAssertEqual(fixture.storage.readCount, 0)
+        XCTAssertEqual(fixture.storage.legacyReadCount, 0)
+        XCTAssertEqual(fixture.storage.writeCount, 0)
+    }
+
+    func testConsentedInitLoadsLocalAndMigratesLegacyWithoutDeletingIt() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let local = try TokenFixture.token(host: splatoon2, accessToken: "local")
+        let staleLegacy = try TokenFixture.token(host: splatoon2, accessToken: "stale-legacy")
+        let legacy = try TokenFixture.token(host: splatoon3, accessToken: "legacy")
+        fixture.storage.local[splatoon2] = local
+        fixture.storage.legacy = [splatoon2: staleLegacy, splatoon3: legacy]
+
+        let tuberose = fixture.makeTuberose()
+
+        XCTAssertEqual(tuberose.tokens, [legacy, local], "Tokens follow the default host order")
+        XCTAssertEqual(fixture.storage.local, [splatoon2: local, splatoon3: legacy])
+        XCTAssertEqual(fixture.storage.legacy, [splatoon2: staleLegacy, splatoon3: legacy])
+        XCTAssertEqual(fixture.storage.writeCount, 1, "Only the legacy token is copied")
+        XCTAssertEqual(fixture.storage.deleteCount, 0)
+
+        // The migrated copy is now local, so a relaunch must not write again.
+        XCTAssertEqual(fixture.makeTuberose().tokens, [legacy, local])
+        XCTAssertEqual(fixture.storage.writeCount, 1)
+    }
+
+    func testUnreadableLocalTokenIsNotReplacedByLegacyData() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.legacy[splatoon2] = try TokenFixture.token(host: splatoon2)
+        fixture.storage.readErrorHosts = [splatoon2]
+
+        XCTAssertTrue(fixture.makeTuberose().tokens.isEmpty)
+        XCTAssertEqual(fixture.storage.writeCount, 0)
+    }
+
+    func testGrantingConsentLoadsStoredTokens() async throws {
+        let fixture = try TuberoseFixture(testCase: self, consented: false)
+        let stored = try TokenFixture.token(host: splatoon2)
+        fixture.storage.local[splatoon2] = stored
+        let tuberose = fixture.makeTuberose(observeLifecycle: true)
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+
+        CaptureAuthorization.grant(in: fixture.consentStore)
+
+        let deadline = Date.now.addingTimeInterval(5)
+        while tuberose.tokens.isEmpty, Date.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(tuberose.tokens, [stored])
+    }
+
+    func testWithdrawRevokesInjectedConsentAndClearsState() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
+        let tuberose = fixture.makeTuberose()
+        tuberose.activateOnForeground = true
+        XCTAssertEqual(tuberose.tokens.count, 1)
+        XCTAssertTrue(fixture.preferences.bool(forKey: "ACTIVATE_ON_FOREGROUND"))
+
+        tuberose.withdrawCaptureConsent()
+
+        XCTAssertFalse(CaptureAuthorization.isGranted(in: fixture.consentStore))
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+        XCTAssertFalse(tuberose.activateOnForeground)
+        XCTAssertFalse(fixture.preferences.bool(forKey: "ACTIVATE_ON_FOREGROUND"))
+        XCTAssertEqual(fixture.storage.deleteCount, 0, "Withdrawal hides tokens; deletion is a separate choice")
+        XCTAssertThrowsError(try tuberose.refreshTokensFromRecords(in: fixture.context))
+
+        // Withdrawing twice, with nothing running, is a clean no-op.
+        tuberose.withdrawCaptureConsent()
+        XCTAssertFalse(CaptureAuthorization.isGranted(in: fixture.consentStore))
+    }
+
+    /// The certificate server watches the shared consent, so this test must use the shared store.
+    func testWithdrawClosesRunningCertificateServer() async throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Shared X509Proxy withdrawal test is restricted to Simulator.")
+        #endif
+        let shared = CaptureAuthorization.defaults
+        let original = shared.object(forKey: CaptureAuthorization.key)
+        let proxy = X509Proxy.default
+        defer {
+            try? proxy.stop()
+            shared.set(original, forKey: CaptureAuthorization.key)
+        }
+        CaptureAuthorization.grant()
+        try proxy.stop()
+        try proxy.start()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 2
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(from: proxy.url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.makeTuberose(consentStore: shared).withdrawCaptureConsent()
+
+        XCTAssertFalse(CaptureAuthorization.isGranted)
+        var isClosed = false
+        let deadline = Date.now.addingTimeInterval(5)
+        while !isClosed, Date.now < deadline {
+            do {
+                _ = try await session.data(from: proxy.url)
+                try await Task.sleep(for: .milliseconds(100))
+            } catch let error as URLError {
+                isClosed = error.code == .cannotConnectToHost
+            }
+        }
+        XCTAssertTrue(isClosed, "Certificate listener must close after withdrawal")
+    }
+
+    // MARK: - [UT-P0-3] Deletion
+
+    func testDeleteTokenRemovesOnlyTargetAndStaysDeleted() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let kept = try TokenFixture.token(host: splatoon3)
+        let deleted = try TokenFixture.token(host: splatoon2)
+        fixture.storage.local = [splatoon3: kept, splatoon2: deleted]
+        fixture.storage.legacy = [splatoon2: deleted]
+        try fixture.insertSplatoon2Record(session: "before-deletion", capturedAt: .now.addingTimeInterval(-60))
+        let tuberose = fixture.makeTuberose()
+
+        try tuberose.deleteToken(forHost: splatoon2)
+
+        XCTAssertEqual(tuberose.tokens, [kept])
+        XCTAssertEqual(fixture.storage.local, [splatoon3: kept])
+        XCTAssertEqual(fixture.storage.deleteCount, 1)
+        // Neither an older record nor the synced copy may bring it back.
+        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        XCTAssertEqual(tuberose.tokens, [kept])
+        XCTAssertEqual(fixture.makeTuberose().tokens, [kept])
+        XCTAssertEqual(fixture.storage.legacy, [splatoon2: deleted])
+    }
+
+    func testClearAllStoredTokensRemovesDefaultAndUserAddedHosts() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let defaults = SSLProxyingListStore.defaultOptions.map(\.host)
+        let added = "added.example.com"
+        let tuberose = fixture.makeTuberose()
+        try tuberose.store.add(added)
+        // A default host the user removed must still be cleared.
+        tuberose.store.delete(at: [0])
+        for host in defaults + [added] {
+            fixture.storage.local[host] = try TokenFixture.token(host: host)
+        }
+
+        try tuberose.clearAllStoredTokens()
+
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+        XCTAssertTrue(fixture.storage.local.isEmpty)
+        XCTAssertEqual(fixture.storage.deleteCount, defaults.count + 1, "Each host is deleted once")
+    }
+
+    func testRemovingHostFromListKeepsItsStoredToken() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let stored = try TokenFixture.token(host: splatoon3)
+        fixture.storage.local[splatoon3] = stored
+        let tuberose = fixture.makeTuberose()
+        let index = try XCTUnwrap(tuberose.options.firstIndex { $0.host == splatoon3 })
+
+        tuberose.store.delete(at: [index])
+        try tuberose.refreshTokensFromRecords(in: fixture.context)
+
+        XCTAssertFalse(tuberose.options.contains { $0.host == splatoon3 })
+        XCTAssertEqual(tuberose.tokens, [stored])
+    }
+
+    func testClearAllCapturedDataDeletesHistoryAndTokens() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
+        try fixture.insertSplatoon2Record(session: "one")
+        try fixture.insertSplatoon2Record(session: "two")
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<RecordGroup>()), 2)
+        XCTAssertGreaterThanOrEqual(try fixture.context.fetchCount(FetchDescriptor<Record>()), 2)
+        let tuberose = fixture.makeTuberose()
+
+        try tuberose.clearAllCapturedData(in: fixture.context)
+
+        // A separate context proves the deletion was saved rather than left pending.
+        let verification = ModelContext(fixture.container)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<RecordGroup>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<Record>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<HTTP.Request>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<HTTP.Response>()), 0)
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+        XCTAssertTrue(fixture.storage.local.isEmpty)
+    }
+
+    func testDeletionFailuresPropagateAfterTryingEveryHost() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let stuck = try TokenFixture.token(host: splatoon3)
+        fixture.storage.local = try [
+            splatoon3: stuck,
+            splatoon2: TokenFixture.token(host: splatoon2),
+            smash: TokenFixture.token(host: smash),
+        ]
+        fixture.storage.deleteErrorHosts = [splatoon3]
+        let tuberose = fixture.makeTuberose()
+
+        XCTAssertThrowsError(try tuberose.deleteToken(forHost: splatoon3)) {
+            XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
+        }
+        XCTAssertEqual(tuberose.tokens.count, 3, "A failed deletion must not look successful")
+
+        XCTAssertThrowsError(try tuberose.clearAllStoredTokens()) {
+            XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
+        }
+        XCTAssertEqual(tuberose.tokens, [stuck], "Later hosts are still deleted")
+        XCTAssertEqual(fixture.storage.local, [splatoon3: stuck])
+
+        XCTAssertThrowsError(try tuberose.clearAllCapturedData(in: fixture.context)) {
+            XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
+        }
+        XCTAssertEqual(tuberose.tokens, [stuck])
+    }
+}

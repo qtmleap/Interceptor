@@ -1,10 +1,12 @@
 import Mudmouth
+import SwiftData
 import SwiftUI
 
 /// Shared disclosure for the initial gate and Settings; only the contextual action differs.
 struct DataUseDetailsView: View {
     @EnvironmentObject private var client: Tuberose
     @State private var confirmWithdrawal = false
+    @State private var toast: FeedbackToast?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var showsWithdrawal = false
 
@@ -18,6 +20,8 @@ struct DataUseDetailsView: View {
                 disclosure("Storage and Sharing", "CONSENT_STORAGE", symbol: "internaldrive")
                 disclosure("Certificate and VPN", "CONSENT_CERTIFICATE", symbol: "key.horizontal")
                 disclosure("Your Choices", "CONSENT_CHOICES", symbol: "slider.horizontal.3")
+                // Also offered before consent: withdrawing must not prevent erasing saved data.
+                DeleteSavedDataButton { toast = FeedbackToast("Saved Data Deleted") }
             }
             .frame(maxWidth: 620, alignment: .leading)
             .padding(.horizontal, 24)
@@ -28,6 +32,7 @@ struct DataUseDetailsView: View {
         .background {
             Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
         }
+        .feedbackToast($toast)
         .navigationTitle("Data Use & Consent")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -107,6 +112,46 @@ struct DataUseDetailsView: View {
             .frame(width: 40, height: 40)
             .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             .accessibilityHidden(true)
+    }
+}
+
+/// Erases the capture history and stored tokens after confirmation.
+private struct DeleteSavedDataButton: View {
+    @EnvironmentObject private var client: Tuberose
+    @Environment(\.modelContext) private var modelContext
+    @State private var isPresented = false
+    @State private var deletionError: String?
+    let onDelete: () -> Void
+
+    var body: some View {
+        Button(role: .destructive) { isPresented = true } label: {
+            Text("Delete Saved Data")
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        // The consent screen's tint must not replace the destructive color.
+        .tint(.red)
+        .accessibilityIdentifier("consent.deleteSavedData")
+        .confirmationDialog("Delete Saved Data?", isPresented: $isPresented, titleVisibility: .visible) {
+            Button("Delete", role: .destructive, action: delete)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("DELETE_SAVED_DATA_CONFIRMATION")
+        }
+        .alert("Unable to Delete", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: deletionError ?? "")
+        }
+    }
+
+    private func delete() {
+        do {
+            try client.clearAllCapturedData(in: modelContext)
+            onDelete()
+        } catch {
+            deletionError = error.localizedDescription
+        }
     }
 }
 

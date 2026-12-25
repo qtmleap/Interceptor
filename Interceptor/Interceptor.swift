@@ -9,10 +9,23 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         UNUserNotificationCenter.current().delegate = self
         return true
     }
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        await MainActor.run { try? self.tuberose?.setToken(response) }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void,
+    ) {
+        let recordID = response.notification.request.content.userInfo["recordID"] as? String
+        // Safe: only called once, from the main actor task below.
+        nonisolated(unsafe) let completionHandler = completionHandler
+        Task { @MainActor in
+            // A cold-launch tap can arrive before any view appears, so never depend on the injected reference.
+            try? (tuberose ?? .default).setToken(recordID: recordID)
+            completionHandler()
+        }
     }
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler(CaptureAuthorization.isGranted ? [.banner, .sound] : [])
     }
 }
@@ -22,6 +35,11 @@ struct Interceptor: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     private let tuberose = Tuberose.default
     @State private var automation = AutomationController.live()
+
+    init() {
+        appDelegate.tuberose = tuberose
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -30,7 +48,6 @@ struct Interceptor: App {
                 .environment(automation)
                 .environmentIsFirstLaunch()
                 .modelContainer(ModelContainer.default)
-                .onAppear { appDelegate.tuberose = tuberose }
                 .task { await automation.start() }
         }
     }

@@ -63,11 +63,15 @@ struct HomeView: View {
                 .confirmationDialog(NSLocalizedString("LABEL_CLEAR_REQUESTS", comment: ""), isPresented: $isPresented, titleVisibility: .visible, actions: {
                     Button(role: .destructive, action: {
                         // 全削除
-                        Task(priority: .background, operation: {
-                            withAnimation(.spring) {
-                                try? modelContext.delete(model: RecordGroup.self)
+                        withAnimation(.spring) {
+                            do {
+                                try modelContext.delete(model: RecordGroup.self)
+                                try modelContext.save()
+                            } catch {
+                                modelContext.rollback()
+                                SwiftyLogger.error("Failed to delete records: \(error)")
                             }
-                        })
+                        }
                     }, label: {
                         Text("LABEL_CLEAR")
                     })
