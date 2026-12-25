@@ -18,6 +18,8 @@ struct HomeView: View {
     /// A copy rather than a `@Query`, which does not see what the tunnel writes from its own process.
     @State private var hosts = LoadPhase<[HostSummary]>.loading
     @State private var attempt = 0
+    /// Exchanges the tunnel had to drop and the user has not dismissed yet.
+    @State private var droppedCount = 0
     @State private var toast: FeedbackToast?
     @State private var isPresented: Bool = false
     @State private var showCaptureSetup = false
@@ -45,9 +47,7 @@ struct HomeView: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Spacer()
-                                Text(group.count, format: .number)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
+                                HostCounts(summary: group)
                             })
                         }, icon: {
                             Image(systemName: "folder.fill")
@@ -59,6 +59,15 @@ struct HomeView: View {
         })
         .listStyle(.plain)
         .overlay { status }
+        // Outside the list, so the empty state never covers it.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if droppedCount > 0 {
+                DroppedExchangesBar(count: droppedCount) {
+                    ProxyRecorder.acknowledgeDroppedExchanges()
+                    droppedCount = ProxyRecorder.droppedExchangeSummary().count
+                }
+            }
+        }
         .coalescedReload(revision: client.historyRevision,
                          restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
         {
@@ -203,10 +212,11 @@ struct HomeView: View {
     private func reload() async {
         // The trigger also fires on the way out of the foreground.
         guard scenePhase == .active else { return }
-        let container = modelContext.container
+        droppedCount = ProxyRecorder.droppedExchangeSummary().count
+        let (container, source) = (modelContext.container, client.captureFailures)
         do {
             let loaded = try await Task.detached(priority: .userInitiated) {
-                try HostSummary.load(in: container)
+                try HostSummary.load(in: container, failures: source.recent())
             }.value
             guard !Task.isCancelled else { return }
             _ = hosts.resolve(.success(loaded))
@@ -238,6 +248,42 @@ struct HomeView: View {
                 deletionError = error.localizedDescription
             }
         }
+    }
+}
+
+/// How many requests a host has, and whether any of its exchanges failed.
+private struct HostCounts: View {
+    let summary: HostSummary
+
+    var body: some View {
+        if summary.failureCount > 0 {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(Color("StatusWarning"))
+                .accessibilityLabel(Text("Recent Failures (\(summary.failureCount))"))
+        }
+        Text(summary.count, format: .number)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+    }
+}
+
+private struct DroppedExchangesBar: View {
+    let count: Int
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack {
+            Text("\(count) exchanges could not be recorded")
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer(minLength: 8)
+            Button("Dismiss", action: dismiss)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("home.dismissDropped")
+        }
+        .font(.subheadline)
+        .padding()
+        .background(.bar)
     }
 }
 

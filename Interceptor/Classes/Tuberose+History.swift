@@ -21,7 +21,13 @@ extension Tuberose {
     /// Deletes the capture history, all stored tokens and plugin diagnostics. Each is attempted even when another fails.
     func clearAllCapturedData(in context: ModelContext? = nil) async throws {
         var failures: [DataErasureFailure.Failure] = []
-        do { try await clearAllHistory(in: context) } catch { failures.append((.history, error)) }
+        do {
+            try await clearAllHistory(in: context)
+        } catch let error as DataErasureFailure {
+            failures += error.failures
+        } catch {
+            failures.append((.history, error))
+        }
         do { try clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
         do { try diagnostics.clear() } catch { failures.append((.diagnostics, error)) }
         if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
@@ -30,8 +36,19 @@ extension Tuberose {
     /// Deletes the capture history and recent failures only; stored tokens are kept. Batches already saved stay deleted
     /// if a later one fails.
     func clearAllHistory(in context: ModelContext? = nil) async throws {
-        // First, so they go even when the history cannot be deleted.
-        captureFailures.clear()
+        // First, so they go even when the history cannot be deleted. Neither failing keeps the other from being tried.
+        var failureLogError: (any Error)?
+        do { try captureFailures.clear() } catch { failureLogError = error }
+        do {
+            try await deleteHistory(in: context)
+        } catch {
+            guard let failureLogError else { throw error }
+            throw DataErasureFailure(failures: [(.failureLog, failureLogError), (.history, error)])
+        }
+        if let failureLogError { throw DataErasureFailure(failures: [(.failureLog, failureLogError)]) }
+    }
+
+    private func deleteHistory(in context: ModelContext?) async throws {
         let container = try context?.container ?? historyContainer()
         let lockURL = historyLockURL
         // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
@@ -54,22 +71,23 @@ extension Tuberose {
 /// The exchanges that never completed, which the tunnel keeps beside the history; tests replace it.
 struct CaptureFailureSource: Sendable {
     var recent: @Sendable () -> [CaptureFailure]
-    var clear: @Sendable () -> Void
+    var clear: @Sendable () throws -> Void
 
     static let live = CaptureFailureSource(
         recent: { ProxyRecorder.recentFailures() },
-        clear: { ProxyRecorder.clearRecentFailures() },
+        clear: { try ProxyRecorder.clearRecentFailures() },
     )
 }
 
 /// What `clearAllCapturedData` could not delete.
 struct DataErasureFailure: LocalizedError {
     enum Part: Equatable {
-        case history, tokens, diagnostics
+        case history, failureLog, tokens, diagnostics
 
         var title: String {
             switch self {
                 case .history: String(localized: "DATA_ERASURE_HISTORY")
+                case .failureLog: String(localized: "DATA_ERASURE_FAILURE_LOG")
                 case .tokens: String(localized: "DATA_ERASURE_TOKENS")
                 case .diagnostics: String(localized: "DATA_ERASURE_DIAGNOSTICS")
             }

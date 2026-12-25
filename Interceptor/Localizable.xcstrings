@@ -7205,6 +7205,120 @@
           }
         }
       }
+    },
+    "CAPTURE_FAILURE_TLS_CLIENT_REJECTED": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Client rejected capture certificate (app may use certificate pinning)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クライアントが証明書を拒否しました（証明書ピンニングの可能性）"
+          }
+        }
+      }
+    },
+    "CAPTURE_FAILURE_TLS_UPSTREAM_FAILED": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upstream TLS handshake failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続先サーバーとのTLSハンドシェイクに失敗しました"
+          }
+        }
+      }
+    },
+    "Recent Failures (%lld)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent Failures (%lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近の失敗（%lld）"
+          }
+        }
+      }
+    },
+    "No Recent Failures": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Recent Failures"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近の失敗はありません"
+          }
+        }
+      }
+    },
+    "%lld exchanges could not be recorded": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld exchange could not be recorded"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld exchanges could not be recorded"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件の通信を記録できませんでした"
+          }
+        }
+      }
+    },
+    "DATA_ERASURE_FAILURE_LOG": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent Failures"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近の失敗"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

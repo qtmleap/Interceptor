@@ -16,6 +16,10 @@ struct StorageRecoveryView: View {
         } description: {
             Text(verbatim: storage.failure ?? "")
         } actions: {
+            if storage.state == .resetting || storage.state == .retrying {
+                ProgressView()
+                    .accessibilityIdentifier("storage.progress")
+            }
             // Offered for as long as the tunnel is up, including while it is still connecting.
             if client.isCaptureRunning {
                 Button("Stop Capture") { Task { await client.stopCaptureDuringRecovery() } }

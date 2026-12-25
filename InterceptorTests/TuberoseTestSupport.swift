@@ -128,13 +128,25 @@ final class FakeVPN {
 final class FakeFailures: @unchecked Sendable {
     private let lock = NSLock()
     private var clearCount = 0
+    private var error: (any Error)?
 
     var clears: Int {
         lock.withLock { clearCount }
     }
 
+    /// Thrown by `clear` while set.
+    var clearError: (any Error)? {
+        get { lock.withLock { error } }
+        set { lock.withLock { error = newValue } }
+    }
+
     var source: CaptureFailureSource {
-        CaptureFailureSource(recent: { [] }, clear: { [self] in lock.withLock { clearCount += 1 } })
+        CaptureFailureSource(recent: { [] }, clear: { [self] in
+            try lock.withLock {
+                clearCount += 1
+                if let error { throw error }
+            }
+        })
     }
 }
 

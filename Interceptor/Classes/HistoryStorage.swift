@@ -48,7 +48,7 @@ final class HistoryStorage {
         reset: @escaping @MainActor () throws -> Void = {
             try ModelContainer.resetSharedStore()
             // Kept apart from the store, but part of the history all the same.
-            ProxyRecorder.clearRecentFailures()
+            try ProxyRecorder.clearRecentFailures()
         },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },

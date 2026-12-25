@@ -9,19 +9,42 @@ import SwiftData
 struct HostSummary: Identifiable, Equatable, Sendable {
     let host: String
     let count: Int
+    /// Exchanges that never completed. A host can have only these.
+    var failureCount = 0
 
     var id: String {
         host
     }
 
     /// Read in a fresh context, so that what the tunnel wrote from its own process is seen.
-    static func load(in container: ModelContainer) throws -> [HostSummary] {
+    static func load(in container: ModelContainer, failures: [CaptureFailure] = []) throws -> [HostSummary] {
         let context = ModelContext(container)
-        return try context.fetch(FetchDescriptor<RecordGroup>(sortBy: [SortDescriptor(\.host)])).map { group in
+        let recorded = try context.fetch(FetchDescriptor<RecordGroup>(sortBy: [SortDescriptor(\.host)])).map { group in
             let host = group.host
             let records = FetchDescriptor<Record>(predicate: #Predicate { $0.host?.host == host })
             return try HostSummary(host: host, count: context.fetchCount(records))
         }
+        return merged(recorded, failures: failures)
+    }
+
+    /// Adds each failure to its host, ignoring case. A host without records gets a row of its own.
+    private static func merged(_ recorded: [HostSummary], failures: [CaptureFailure]) -> [HostSummary] {
+        var summaries = recorded
+        var indices: [String: Int] = [:]
+        for (index, summary) in summaries.enumerated() {
+            indices[summary.host.lowercased()] = index
+        }
+        for failure in failures {
+            let key = failure.host.lowercased()
+            if let index = indices[key] {
+                summaries[index].failureCount += 1
+            } else {
+                indices[key] = summaries.count
+                summaries.append(HostSummary(host: failure.host, count: 0, failureCount: 1))
+            }
+        }
+        // The order the fetch of the groups sorts by.
+        return summaries.sorted { $0.host.localizedStandardCompare($1.host) == .orderedAscending }
     }
 }
 

@@ -15,6 +15,7 @@ struct VPNSetting: View {
     @AppStorage(CaptureAuthorization.key, store: CaptureAuthorization.defaults) private var consentVersion = 0
     @State private var connectionError: String?
     @State private var connectionErrorKind = ConnectionErrorKind.start
+    @State private var showCaptureSetup = false
 
     var body: some View {
         // Read here so the view observes the status.
@@ -26,7 +27,7 @@ struct VPNSetting: View {
                         do {
                             try await client.updateCapture(enabled: enabled)
                         } catch {
-                            connectionErrorKind = enabled ? .start : .stop
+                            connectionErrorKind = enabled ? ConnectionErrorKind(startFailure: error) : .stop
                             connectionError = error.localizedDescription
                             // Shown here, so Home does not repeat it.
                             client.lastConnectionError = nil
@@ -37,6 +38,14 @@ struct VPNSetting: View {
                 })
                 .disabled(client.isCaptureControlDisabled)
             })
+            // On a row, not the section, which would present it once per row.
+            .sheet(isPresented: $showCaptureSetup) {
+                FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
+                                startCapture: { try await client.startCapture() })
+                    .tint(Color(uiColor: .systemBlue))
+                    .presentationDetents([.large])
+                    .modifier(CaptureSetupSheetSizing())
+            }
             Label(systemName: "autostartstop", color: .blue, title: {
                 Toggle(isOn: client.$activateOnForeground, label: {
                     Text("LABEL_ACTIVATE_ON_FOREGROUND")
@@ -53,6 +62,9 @@ struct VPNSetting: View {
             }
         }
         .alert(connectionErrorKind.title, isPresented: Binding(get: { connectionError != nil }, set: { if !$0 { connectionError = nil } })) {
+            if connectionErrorKind == .startNeedsSetup {
+                Button("Set Up Capture") { showCaptureSetup = true }
+            }
             Button("OK", role: .cancel) { connectionError = nil }
         } message: { Text(connectionError ?? "") }
     }

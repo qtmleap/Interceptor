@@ -103,10 +103,15 @@ struct RecordsView: View {
     var body: some View {
         let records = Self.filteredRecords(phase.value ?? [], query: searchText)
         // A search is over the recorded requests, so failures step aside.
-        let shownFailures = searchText.isEmpty ? failures : []
+        let failureCount = searchText.isEmpty ? failures.count : 0
         List(content: {
-            if !shownFailures.isEmpty {
-                RecentFailuresSection(failures: shownFailures)
+            if failureCount > 0 {
+                NavigationLink {
+                    RecentFailuresView(host: host)
+                } label: {
+                    Label("Recent Failures (\(failureCount))", systemImage: "exclamationmark.triangle")
+                }
+                .accessibilityIdentifier("records.recentFailures")
             }
             ForEach(records, content: { record in
                 NavigationLink(destination: {
@@ -117,8 +122,8 @@ struct RecordsView: View {
             })
         })
         .listStyle(.plain)
-        // The empty state would cover the failures, which are something to show.
-        .overlay { status(isEmpty: records.isEmpty && shownFailures.isEmpty) }
+        // The empty state would cover the link to the failures, which are something to show.
+        .overlay { status(isEmpty: records.isEmpty && failureCount == 0) }
         // Runs on appear, and again after a return to the app, a change of the history or a retry.
         .coalescedReload(revision: client.historyRevision,
                          restart: ReloadTrigger(isActive: scenePhase == .active, attempt: attempt))
