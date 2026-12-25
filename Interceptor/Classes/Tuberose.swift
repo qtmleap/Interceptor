@@ -15,7 +15,7 @@ import UserNotifications
 @MainActor
 public final class Tuberose: ObservableObject {
     /// Hosts whose captured records can produce an access token.
-    static let tokenHosts: [String] = [
+    nonisolated static let tokenHosts: [String] = [
         "api.lp1.av5ja.srv.nintendo.net",
         "app.splatoon2.nintendo.net",
         "app.smashbros.nintendo.net",
@@ -36,7 +36,19 @@ public final class Tuberose: ObservableObject {
     @Published
     private(set) var tokens: [AccessToken] = []
 
+    /// Why capture last failed to start; shown to the user until dismissed.
+    @Published
+    var lastConnectionError: String?
+
+    @Published
+    private(set) var isUpdatingConnection = false
+
+    /// Newest capture already examined per token host, so it is not parsed again.
+    private(set) var lastProcessedRecordDate: [String: Date] = [:]
+
     let mudmouth: Mudmouth
+    private var containerOverride: ModelContainer?
+    private let pendingRevocations: PendingRevocationStore
     private let storage: any TokenStorage
     private let consentStore: UserDefaults
     private var wasConsentGranted: Bool
@@ -44,6 +56,10 @@ public final class Tuberose: ObservableObject {
 
     var isConnected: Bool {
         mudmouth.isConnected
+    }
+
+    var enabledCaptureHosts: [String] {
+        store.loadError == nil ? options.filter(\.capture).map(\.host) : []
     }
 
     private var isConsentGranted: Bool {
@@ -57,12 +73,14 @@ public final class Tuberose: ObservableObject {
         consentStore: UserDefaults = CaptureAuthorization.defaults,
         preferences: UserDefaults = .standard,
         mudmouth: Mudmouth? = nil,
+        pendingRevocations: PendingRevocationStore = .shared,
         observeLifecycle: Bool = true,
     ) {
         _activateOnForeground = AppStorage(wrappedValue: false, "ACTIVATE_ON_FOREGROUND", store: preferences)
         self.store = store ?? SSLProxyingListStore()
         self.storage = storage
         self.consentStore = consentStore
+        self.pendingRevocations = pendingRevocations
         self.mudmouth = mudmouth ?? .default
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
         // Neither read the Keychain nor migrate synced tokens before the user agrees.
@@ -83,16 +101,73 @@ public final class Tuberose: ObservableObject {
         // Validate before Mudmouth generates the certificate.
         let targets = try CaptureHostList.enabledTargets(in: options)
         try await mudmouth.startVPNTunnel(options: targets)
+        lastConnectionError = nil
     }
 
     func stopVPNTunnel() {
         mudmouth.stopVPNTunnel()
     }
 
+    /// The one entry point of the start and stop controls, so they are all disabled while either is working.
+    func updateCapture(enabled: Bool) async throws {
+        guard !isUpdatingConnection else { return }
+        isUpdatingConnection = true
+        defer { isUpdatingConnection = false }
+        guard enabled else { return stopVPNTunnel() }
+        try await startVPNTunnel()
+    }
+
+    /// `updateCapture` with the failure published instead of thrown.
+    func setCapture(enabled: Bool) async {
+        await reportingConnectionFailure { try await self.updateCapture(enabled: enabled) }
+    }
+
+    /// Starts capture on foreground when the user asked for it. `connect` exists for tests.
+    func autoConnect(connect: (@MainActor () async throws -> Void)? = nil) async {
+        guard activateOnForeground, isConsentGranted, !isUpdatingConnection else { return }
+        // A plugin the user revoked may still hold its grant, so nothing reconnects on its own.
+        guard !pendingRevocations.hasPending else {
+            lastConnectionError = String(localized: "AUTO_CONNECT_REVOCATION_PENDING")
+            return
+        }
+        isUpdatingConnection = true
+        defer { isUpdatingConnection = false }
+        await reportingConnectionFailure {
+            if let connect {
+                try await connect()
+            } else {
+                try await self.startVPNTunnel()
+            }
+        }
+    }
+
+    private func reportingConnectionFailure(_ operation: () async throws -> Void) async {
+        do {
+            try await operation()
+            lastConnectionError = nil
+        } catch is CancellationError {
+            // A newer request superseded this one.
+        } catch {
+            lastConnectionError = error.localizedDescription
+        }
+    }
+
+    /// Tests replace the shared history with their own.
+    func useHistoryContainer(_ container: ModelContainer) {
+        containerOverride = container
+    }
+
+    /// Mudmouth keeps one shared container, so nothing is cached here across a history reset.
+    func historyContainer() throws -> ModelContainer {
+        try containerOverride ?? ModelContainer.openShared()
+    }
+
     func withdrawCaptureConsent() {
         CaptureAuthorization.revoke(in: consentStore)
         wasConsentGranted = false
         activateOnForeground = false
+        lastConnectionError = nil
+        lastProcessedRecordDate = [:]
         stopVPNTunnel()
         // The certificate server and the tunnel watch the shared consent and close themselves.
         tokens = []
@@ -101,74 +176,40 @@ public final class Tuberose: ObservableObject {
     }
 
     /// Refreshes tokens after a capture notification is tapped.
-    func setToken(recordID rawID: String?) throws {
+    func setToken(recordID rawID: String?) async throws {
         try requireConsent()
         guard let rawID,
               let recordID = UUID(uuidString: rawID) else { return }
         var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == recordID })
         descriptor.fetchLimit = 1
-        guard try ModelContainer.default.mainContext.fetch(descriptor).first != nil else { return }
+        guard try historyContainer().mainContext.fetch(descriptor).first != nil else { return }
         // A delayed notification must not overwrite a newer token with an older record.
-        try refreshTokensFromRecords()
+        try await refreshTokensFromRecords()
     }
 
-    func refreshTokensFromRecords(in context: ModelContext? = nil) throws {
-        let context = context ?? ModelContainer.default.mainContext
+    /// Reads and parses records off the main actor, then stores what changed.
+    func refreshTokensFromRecords(in context: ModelContext? = nil) async throws {
         try requireConsent()
-        for host in Self.tokenHosts {
-            guard let token = try latestToken(forHost: host, in: context),
-                  (try? storage.token(forHost: host)) != token else { continue }
-            try storage.setToken(token, forHost: host)
+        let container = try context?.container ?? historyContainer()
+        let since = lastProcessedRecordDate.merging(deletionDates) { max($0, $1) }
+        // The defaults are used because the user may have removed or renamed a host since the capture.
+        let paths = Dictionary(uniqueKeysWithValues: SSLProxyingListStore.defaultOptions.map { ($0.host, $0.paths.map(\.path)) })
+        let results = try await Task.detached(priority: .userInitiated) {
+            try TokenRecordScanner.scan(Self.tokenHosts, in: container, after: since, paths: paths)
+        }.value
+        // Consent and deletions may have changed while parsing.
+        try requireConsent()
+        for result in results {
+            // An overlapping refresh already handled something at least as new.
+            guard result.newest > (lastProcessedRecordDate[result.host] ?? .distantPast) else { continue }
+            if let match = result.match, match.capturedAt > (deletionDates[result.host] ?? .distantPast),
+               (try? storage.token(forHost: result.host)) != match.token
+            {
+                try storage.setToken(match.token, forHost: result.host)
+            }
+            lastProcessedRecordDate[result.host] = result.newest
         }
         loadStoredTokens()
-    }
-
-    private func latestToken(forHost host: String, in context: ModelContext) throws -> AccessToken? {
-        let deletedAt = deletionDates[host] ?? .distantPast
-        let recent = #Predicate<Record> { $0.request.host == host && $0.capturedAt > deletedAt }
-        if let token = try firstToken(matching: recent, in: context) { return token }
-        // Every request to a host is recorded, so newer API calls can push the token response out of the window.
-        // The defaults are used because the user may have removed or renamed the host since the capture.
-        let tokenPaths = SSLProxyingListStore.defaultOptions.first { $0.host == host }?.paths.map(\.path) ?? []
-        for path in tokenPaths where path != "/" {
-            let tokenPath = #Predicate<Record> {
-                $0.request.host == host && $0.capturedAt > deletedAt && $0.path.starts(with: path)
-            }
-            if let token = try firstToken(matching: tokenPath, in: context) { return token }
-        }
-        return nil
-    }
-
-    private func firstToken(matching predicate: Predicate<Record>, in context: ModelContext) throws -> AccessToken? {
-        var descriptor = FetchDescriptor<Record>(predicate: predicate, sortBy: [SortDescriptor(\Record.capturedAt, order: .reverse)])
-        descriptor.fetchLimit = 50
-        // Bad or unrelated responses are ignored; they must not erase saved tokens.
-        return try context.fetch(descriptor).lazy.compactMap { try? Self.token(from: $0) }.first
-    }
-
-    static func token(from record: Record) throws -> AccessToken? {
-        let host = record.request.host
-        let headers = record.request.headers.values
-        let cookies = record.request.cookies.values
-        let gtokenHeader = headers.first { $0.key.caseInsensitiveCompare("X-GameWebToken") == .orderedSame }?.value
-        switch host {
-            case "app.smashbros.nintendo.net":
-                guard let token = cookies.first(where: { $0.key == "super_smash_session" })?.value,
-                      let gtoken = gtokenHeader else { return nil }
-                return try AccessToken(contentId: .SMSP, host: host, gtoken: gtoken, accessToken: token, capturedAt: record.capturedAt)
-            case "app.splatoon2.nintendo.net":
-                guard let token = cookies.first(where: { $0.key == "iksm_session" })?.value,
-                      let gtoken = gtokenHeader else { return nil }
-                return try AccessToken(contentId: .SP2, host: host, gtoken: gtoken, accessToken: token, capturedAt: record.capturedAt)
-            case "api.lp1.av5ja.srv.nintendo.net":
-                guard let data = record.response.body,
-                      let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let token = body["bulletToken"] as? String,
-                      let gtoken = cookies.first(where: { $0.key == "_gtoken" })?.value else { return nil }
-                return try AccessToken(contentId: .SP3, host: host, gtoken: gtoken, accessToken: token, capturedAt: record.capturedAt)
-            default:
-                return nil
-        }
     }
 
     private func requireConsent() throws {
@@ -205,19 +246,15 @@ public final class Tuberose: ObservableObject {
             return
         }
         loadStoredTokens()
-        try? refreshTokensFromRecords()
+        Task { try? await refreshTokensFromRecords() }
     }
 
     @objc
     private func didBecomeActiveNotification() {
         guard isConsentGranted else { return }
         // Capture remains useful when notification permission is denied or no notification is tapped.
-        try? refreshTokensFromRecords()
-        if activateOnForeground {
-            Task(priority: .background, operation: {
-                try? await startVPNTunnel()
-            })
-        }
+        Task { try? await refreshTokensFromRecords() }
+        Task { await autoConnect() }
     }
 }
 
@@ -248,20 +285,28 @@ extension Tuberose {
     }
 
     /// Deletes the capture history and all stored tokens.
-    func clearAllCapturedData(in context: ModelContext? = nil) throws {
-        try clearAllHistory(in: context)
+    func clearAllCapturedData(in context: ModelContext? = nil) async throws {
+        try await clearAllHistory(in: context)
         try clearAllStoredTokens()
     }
 
     /// Deletes the capture history only; stored tokens are kept. Nothing is removed if any part fails.
-    func clearAllHistory(in context: ModelContext? = nil) throws {
-        let context = context ?? ModelContainer.default.mainContext
+    func clearAllHistory(in context: ModelContext? = nil) async throws {
+        let container = try context?.container ?? historyContainer()
+        try await Task.detached(priority: .userInitiated) {
+            try Self.deleteHistory(in: ModelContext(container))
+        }.value
+        lastProcessedRecordDate = [:]
+    }
+
+    private nonisolated static func deleteHistory(in context: ModelContext) throws {
+        context.autosaveEnabled = false
         do {
             // Delete the leaves explicitly too: they hold the secrets and may have lost their parent.
-            try Self.deleteAll(RecordGroup.self, in: context)
-            try Self.deleteAll(Record.self, in: context)
-            try Self.deleteAll(HTTP.Request.self, in: context)
-            try Self.deleteAll(HTTP.Response.self, in: context)
+            try deleteAll(RecordGroup.self, in: context)
+            try deleteAll(Record.self, in: context)
+            try deleteAll(HTTP.Request.self, in: context)
+            try deleteAll(HTTP.Response.self, in: context)
             try context.save()
         } catch {
             context.rollback()
@@ -269,7 +314,7 @@ extension Tuberose {
         }
     }
 
-    private static func deleteAll<Model: PersistentModel>(_: Model.Type, in context: ModelContext) throws {
+    private nonisolated static func deleteAll<Model: PersistentModel>(_: Model.Type, in context: ModelContext) throws {
         for model in try context.fetch(FetchDescriptor<Model>()) {
             context.delete(model)
         }
@@ -278,55 +323,4 @@ extension Tuberose {
 
 public extension Tuberose {
     static let `default`: Tuberose = .init()
-}
-
-extension [String: String] {
-    var host: String? {
-        value(forKey: "Host")
-    }
-
-    var cookies: [String: String]? {
-        guard let value: String = first(where: { $0.key.lowercased() == "cookie" })?.value as? String
-        else {
-            return nil
-        }
-        return value.split(separator: ";").reduce(into: [String: String]()) { result, component in
-            let parts = component.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            if parts.count == 2, !parts[0].isEmpty {
-                result[parts[0]] = parts[1]
-            }
-        }
-    }
-
-    func value(forKey key: String) -> String? {
-        first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame })?.value
-    }
-}
-
-extension [String: Any] {
-    func value(forKey key: String) -> Any? {
-        first(where: { $0.key == key })?.value
-    }
-}
-
-extension [HTTP.Parameter] {
-    var host: String? {
-        value(forKey: "Host")
-    }
-
-    func value(forKey key: String) -> String? {
-        first(where: { $0.key == key })?.value
-    }
-}
-
-extension [AnyHashable: Any] {
-    func data(forKey key: String) -> Data? {
-        guard let value = (self[key] as? String).map(\.base64DecodedString),
-              let data: Data = value?.data(using: .utf8)
-        else {
-            return nil
-        }
-        return data
-    }
 }

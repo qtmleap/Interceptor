@@ -10,14 +10,10 @@ import SwiftUI
 /// One captured header, query item or cookie. Credentials stay masked until revealed, and leave the app only through
 /// an expiring, local-only pasteboard item, so system text selection is never offered for them.
 struct ParameterRow: View {
-    private static let sensitiveKeys: Set<String> = [
-        "authorization", "cookie", "set-cookie", "x-gamewebtoken", "_gtoken", "iksm_session", "super_smash_session",
-        "x-api-key", "proxy-authorization",
-    ]
     static let mask = "••••••••••••"
 
     static func isSensitive(key: String) -> Bool {
-        sensitiveKeys.contains(key.lowercased())
+        SensitiveKeys.contains(key)
     }
 
     let key: String

@@ -121,6 +121,7 @@ private struct DeleteSavedDataButton: View {
     @Environment(\.modelContext) private var modelContext
     @State private var isPresented = false
     @State private var deletionError: String?
+    @State private var isDeleting = false
     let onDelete: () -> Void
 
     var body: some View {
@@ -131,6 +132,7 @@ private struct DeleteSavedDataButton: View {
         }
         // The consent screen's tint must not replace the destructive color.
         .tint(.red)
+        .disabled(isDeleting)
         .accessibilityIdentifier("consent.deleteSavedData")
         .confirmationDialog("Delete Saved Data?", isPresented: $isPresented, titleVisibility: .visible) {
             Button("Delete", role: .destructive, action: delete)
@@ -146,11 +148,15 @@ private struct DeleteSavedDataButton: View {
     }
 
     private func delete() {
-        do {
-            try client.clearAllCapturedData(in: modelContext)
-            onDelete()
-        } catch {
-            deletionError = error.localizedDescription
+        isDeleting = true
+        Task {
+            defer { isDeleting = false }
+            do {
+                try await client.clearAllCapturedData(in: modelContext)
+                onDelete()
+            } catch {
+                deletionError = error.localizedDescription
+            }
         }
     }
 }

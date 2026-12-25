@@ -71,6 +71,20 @@ enum TokenFixture {
     }
 }
 
+func assertThrowsErrorAsync(
+    _ operation: () async throws -> Void,
+    verify: (any Error) -> Void = { _ in },
+    file: StaticString = #filePath,
+    line: UInt = #line,
+) async {
+    do {
+        try await operation()
+        XCTFail("Expected an error", file: file, line: line)
+    } catch {
+        verify(error)
+    }
+}
+
 /// Isolated dependencies for one test. The teardown block keeps the container alive until the test ends.
 @MainActor
 final class TuberoseFixture {
@@ -79,6 +93,9 @@ final class TuberoseFixture {
     let consentStore: UserDefaults
     let preferences: UserDefaults
     private let suites = (0 ..< 2).map { _ in "InterceptorTests.\(UUID().uuidString)" }
+    let pendingRevocations = PendingRevocationStore(
+        fileURL: URL.temporaryDirectory.appending(path: "pending-\(UUID().uuidString).json"),
+    )
 
     var context: ModelContext {
         container.mainContext
@@ -94,13 +111,16 @@ final class TuberoseFixture {
     }
 
     func makeTuberose(consentStore: UserDefaults? = nil, observeLifecycle: Bool = false) -> Tuberose {
-        Tuberose(
+        let tuberose = Tuberose(
             store: SSLProxyingListStore(defaults: preferences),
             storage: storage,
             consentStore: consentStore ?? self.consentStore,
             preferences: preferences,
+            pendingRevocations: pendingRevocations,
             observeLifecycle: observeLifecycle,
         )
+        tuberose.useHistoryContainer(container)
+        return tuberose
     }
 
     /// Mudmouth's preview group is the only public way to build related models. Its host is unique, so rename it.
@@ -128,5 +148,6 @@ final class TuberoseFixture {
     private func removeSuites() {
         consentStore.removePersistentDomain(forName: suites[0])
         preferences.removePersistentDomain(forName: suites[1])
+        try? pendingRevocations.replace([])
     }
 }

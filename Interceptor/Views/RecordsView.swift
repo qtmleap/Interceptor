@@ -48,7 +48,7 @@ private struct RecordRow: View {
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .layoutPriority(1)
             }
-            Text(record.path)
+            Text(SensitivePathRedactor.redact(record.path))
                 .font(.body)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 .truncationMode(.middle)

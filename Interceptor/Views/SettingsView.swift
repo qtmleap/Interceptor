@@ -51,7 +51,8 @@ struct SettingsView: View {
             QuantumLeap.Version()
         })
         .sheet(isPresented: $showCaptureSetup) {
-            FirstLaunchView(flow: .captureSetup, startCapture: { try await client.startVPNTunnel() })
+            FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
+                            startCapture: { try await client.startVPNTunnel() })
                 .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())

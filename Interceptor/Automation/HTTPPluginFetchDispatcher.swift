@@ -1,3 +1,4 @@
+import AutomationRuntime
 import Foundation
 
 /// Tracked background runner for fetch-capable hooks. At most one job is active per processor;
@@ -16,13 +17,20 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
 
     private let lock = NSLock()
     private let observer: Observer?
+    private let diagnostics: PluginDiagnosticsRecorder?
     private var active: UUID?
     private var task: Task<Void, Never>?
     private var invalidated = false
     private var drainWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
-    init(observer: Observer? = nil) {
+    convenience init(observer: Observer? = nil) {
+        self.init(observer: observer, diagnostics: nil)
+    }
+
+    /// No defaults, so a trailing closure can only ever be the observer of the initializer above.
+    init(observer: Observer?, diagnostics: PluginDiagnosticsRecorder?) {
         self.observer = observer
+        self.diagnostics = diagnostics
     }
 
     var isActive: Bool {
@@ -32,14 +40,17 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
     /// `work` returns normally on success and throws on any failure; `CancellationError` maps to `.cancelled`.
     /// It must stop its own non-Task resources (the fetch executor) when its Task is cancelled.
     @discardableResult
-    func submit(_ work: @escaping @Sendable () async throws -> Void) -> Bool {
+    func submit(subjects: [PluginDiagnosticSubject] = [], _ work: @escaping @Sendable () async throws -> Void) -> Bool {
         let id = UUID()
-        let admitted = lock.withLock {
-            guard !invalidated, active == nil else { return false }
+        let (admitted, isBusy) = lock.withLock {
+            guard !invalidated, active == nil else { return (false, !invalidated) }
             active = id
-            return true
+            return (true, false)
         }
         guard admitted else {
+            if isBusy {
+                record(.rejectedBusy, for: subjects)
+            }
             observer?(.rejected)
             return false
         }
@@ -52,6 +63,9 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
                 completion = .cancelled
             } catch {
                 completion = Task.isCancelled || !isLive(id) ? .cancelled : .failed
+                if completion == .failed {
+                    record(Self.outcome(for: error), for: subjects)
+                }
             }
             finish(id, completion)
         }
@@ -73,6 +87,20 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
             return task
         }
         job?.cancel()
+    }
+
+    private static func outcome(for error: any Error) -> PluginExecutionOutcome {
+        switch error as? JavaScriptExecutionError {
+            case .timeout: .timedOut
+            case .busy: .rejectedBusy
+            default: .failed
+        }
+    }
+
+    private func record(_ outcome: PluginExecutionOutcome, for subjects: [PluginDiagnosticSubject]) {
+        for subject in subjects {
+            diagnostics?(subject, outcome)
+        }
     }
 
     private func isLive(_ id: UUID) -> Bool {

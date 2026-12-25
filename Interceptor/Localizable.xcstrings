@@ -326,13 +326,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Settings → Capture Setup, finish the steps, then turn on Status to start capturing requests."
+            "value": "Requests appear here while capture is on."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "設定 →「キャプチャ設定」の手順を済ませ、接続状態をオンにすると通信履歴が表示されます。"
+            "value": "キャプチャ中の通信がここに表示されます。"
           }
         }
       }
@@ -1846,13 +1846,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agree to this notice to access the app. Until you agree, this screen remains open and capture is unavailable. Notifications are optional and contain only a generic message and a local record identifier.\n\nPlugins run on captured traffic, and can send data externally, only after you approve each one. You can revoke an approval in Settings → Plugins. You can withdraw consent in Settings → Data Use & Consent to stop capture and plugin processing and clear notifications. Withdrawal does not delete existing records, tokens, or installed certificates.\n\nDelete Saved Data erases captured history and saved tokens at any time, even without agreeing. Clear on Home deletes history only; uninstalling the app does not guarantee removal of Keychain items or older iCloud copies."
+            "value": "Agree to this notice to access the app. Until you agree, this screen remains open and capture is unavailable. Notifications are optional and contain only a generic message and a local record identifier.\n\nPlugins run on captured traffic, and can send data externally, only after you approve each one. You can revoke an approval in Settings → Plugins. Agreeing also turns on automatic syncing of the plugin catalog from its repositories. You can withdraw consent in Settings → Data Use & Consent to stop capture and plugin processing and clear notifications. Withdrawal does not delete existing records, tokens, or installed certificates.\n\nDelete Saved Data erases captured history and saved tokens at any time, even without agreeing. Clear on Home deletes history only; uninstalling the app does not guarantee removal of Keychain items or older iCloud copies."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この説明に同意するとアプリを利用できます。同意するまではこの画面を表示し、通信の記録は行いません。通知は任意で、一般的なメッセージと端末内の記録IDだけを含みます。\n\nプラグインは、1つずつ承認した場合にのみ、取得中の通信に対して実行され、外部へデータを送信できます。承認は設定の「プラグイン」で取り消せます。設定の「データ利用と同意」から同意を撤回すると、記録とプラグインの処理を停止し、通知を消去します。既存の記録・トークン・インストール済み証明書は削除されません。\n\n「保存データを削除」を使うと、同意していなくても取得した履歴と保存済みトークンをいつでも削除できます。ホームの「消去」は履歴のみを削除します。アプリの削除でもKeychainや旧iCloudコピーが必ず消えるとは限りません。"
+            "value": "この説明に同意するとアプリを利用できます。同意するまではこの画面を表示し、通信の記録は行いません。通知は任意で、一般的なメッセージと端末内の記録IDだけを含みます。\n\nプラグインは、1つずつ承認した場合にのみ、取得中の通信に対して実行され、外部へデータを送信できます。承認は設定の「プラグイン」で取り消せます。同意すると、リポジトリからのプラグインカタログの自動同期も有効になります。設定の「データ利用と同意」から同意を撤回すると、記録とプラグインの処理を停止し、通知を消去します。既存の記録・トークン・インストール済み証明書は削除されません。\n\n「保存データを削除」を使うと、同意していなくても取得した履歴と保存済みトークンをいつでも削除できます。ホームの「消去」は履歴のみを削除します。アプリの削除でもKeychainや旧iCloudコピーが必ず消えるとは限りません。"
           }
         }
       }
@@ -2518,13 +2518,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remove this repository from the list. Installed scripts stay."
+            "value": "Installed packages are kept. Approved packages stay active until you disable or remove each one."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "リポジトリを一覧から削除します。スクリプトは残ります。"
+            "value": "インストール済みのパッケージは残ります。承認済みのパッケージは、個別に無効化または削除するまで有効なままです。"
           }
         }
       }
@@ -5718,13 +5718,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Added Packages are kept."
+            "value": "Installed packages are kept. Approved packages stay active until you disable or remove each one."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "インストール済みのパッケージは残ります。"
+            "value": "インストール済みのパッケージは残ります。承認済みのパッケージは、個別に無効化または削除するまで有効なままです。"
           }
         }
       }
@@ -6313,6 +6313,438 @@
           "stringUnit": {
             "state": "translated",
             "value": "なし"
+          }
+        }
+      }
+    },
+    "BODY_UNSUPPORTED_ENCODING": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview unavailable for %@ encoding"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 圧縮の本文はプレビューできません"
+          }
+        }
+      }
+    },
+    "BODY_DECODE_FAILED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to decode %@ body"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 圧縮の本文を展開できません"
+          }
+        }
+      }
+    },
+    "BODY_TRUNCATED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Body truncated while recording"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記録時に本文が途中で切り捨てられました"
+          }
+        }
+      }
+    },
+    "BODY_PREVIEW_LIMITED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview limited to 4 MB"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューは4 MBまでです"
+          }
+        }
+      }
+    },
+    "AUTO_CONNECT_REVOCATION_PENDING": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto Connect is paused until a plugin revocation finishes."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの承認取り消しが完了するまで、自動接続を停止しています。"
+          }
+        }
+      }
+    },
+    "Start Capture": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Capture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャプチャを開始"
+          }
+        }
+      }
+    },
+    "Stop Capture": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Capture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャプチャを停止"
+          }
+        }
+      }
+    },
+    "Recording Problem": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording Problem"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記録の問題"
+          }
+        }
+      }
+    },
+    "Retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再試行"
+          }
+        }
+      }
+    },
+    "Dismiss": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閉じる"
+          }
+        }
+      }
+    },
+    "STORAGE_UNAVAILABLE_TITLE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "History Unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴を開けません"
+          }
+        }
+      }
+    },
+    "Reset History": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴をリセット"
+          }
+        }
+      }
+    },
+    "Reset History?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset History?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴をリセットしますか？"
+          }
+        }
+      }
+    },
+    "RESET_HISTORY_CONFIRMATION": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All captured history is permanently erased. Saved tokens are kept."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取得した通信履歴はすべて完全に削除されます。保存済みのトークンは残ります。"
+          }
+        }
+      }
+    },
+    "PLUGIN_LAST_RESULT": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last Result"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直近の結果"
+          }
+        }
+      }
+    },
+    "PLUGIN_NO_RESULT": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Results Yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだ結果はありません"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_executed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ran"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失敗"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_timedOut": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timed Out"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タイムアウト"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_skippedCompressed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped (Compressed)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップ（圧縮）"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_skippedBodyTooLarge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped (Too Large)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップ（サイズ超過）"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_skippedNonJSON": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped (Not JSON)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップ（JSON以外）"
+          }
+        }
+      }
+    },
+    "PLUGIN_OUTCOME_rejectedBusy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rejected (Busy)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒否（処理中）"
+          }
+        }
+      }
+    },
+    "RECORDING_ERROR_STORE_UNAVAILABLE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The history store could not be opened."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴の保存領域を開けませんでした。"
+          }
+        }
+      }
+    },
+    "RECORDING_ERROR_FETCH_FAILED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The history could not be read."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴を読み込めませんでした。"
+          }
+        }
+      }
+    },
+    "RECORDING_ERROR_SAVE_FAILED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A request could not be saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通信を保存できませんでした。"
+          }
+        }
+      }
+    },
+    "STORAGE_RESET_CAPTURE_ACTIVE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off capture in iOS Settings, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOSの設定でキャプチャをオフにしてから、もう一度お試しください。"
           }
         }
       }

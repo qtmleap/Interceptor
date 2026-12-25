@@ -10,6 +10,7 @@ import AutomationCore
 import Mudmouth
 import MudmouthHTTPHooks
 import NetworkExtension
+import SwiftData
 import SwiftyLogger
 
 class PacketTunnelProvider: NEPacketTunnelProvider {
@@ -44,6 +45,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             try CaptureAuthorization.requireConsent()
             // Fail closed before routing anything if the target list is missing or invalid.
             let hosts = try CaptureHostList.decodeTargets(from: options).map(\.host)
+            // An unreadable history store only costs the recording; it is left for the app to recover.
+            do {
+                _ = try ModelContainer.openShared()
+            } catch {
+                SwiftyLogger.error("History store unavailable, proxying without recording: \(error)")
+            }
             guard let activationURL = AutomationSharedConfiguration.activationURL() else { throw AutomationError.corruptStore }
             let activationStore = PluginActivationStore(fileURL: activationURL)
             // A corrupt grant file disables plugin processing. It is preserved for user recovery.
@@ -58,11 +65,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             #else
             let observer: HTTPPluginOutboundDispatcher.Observer? = nil
             #endif
+            let pendingRevocations = PendingRevocationStore.shared
             let processor = activation.flatMap {
                 $0.revisions.isEmpty ? nil : HTTPPluginProcessor(
                     store: activationStore, snapshot: $0,
                     hasCaptureConsent: { CaptureAuthorization.isGranted && lifecycle.isCurrent(ticket) },
-                    outboundObserver: observer
+                    outboundObserver: observer,
+                    isRevocationPending: { pendingRevocations.blocks($0) },
+                    diagnostics: { PluginExecutionDiagnosticsStore.shared.record($0, $1) },
                 )
             }
             startingProcessor = processor
@@ -78,7 +88,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
             guard installed else { throw CancellationError() }
-            try await MITM.startTunnel(options: options, pluginProcessor: processor)
+            try await MITM.startTunnel(options: options, pluginProcessor: processor) { diagnostic in
+                PluginExecutionDiagnosticsStore.shared.record(
+                    PluginDiagnosticSubject(host: diagnostic.host, pluginID: nil), PluginExecutionOutcome(diagnostic.kind),
+                )
+            }
             try requireCurrent(ticket)
             try CaptureAuthorization.requireConsent()
             try await setTunnelNetworkSettings(CaptureHostList.tunnelSettings(hosts: hosts))
@@ -182,10 +196,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         await MITM.stopTunnel()
         let drained = await processor?.waitUntilStopped() ?? true
+        PluginExecutionDiagnosticsStore.shared.flush()
         #if DEBUG
         _ = await probe?.finish(drained: drained)
         #else
         _ = drained
         #endif
+    }
+}
+
+private extension PluginExecutionOutcome {
+    init(_ kind: HTTPHookDiagnostic.Kind) {
+        switch kind {
+            case .executed: self = .executed
+            case .failed: self = .failed
+            case .timedOut: self = .timedOut
+            case .skippedCompressed: self = .skippedCompressed
+            case .skippedBodyTooLarge: self = .skippedBodyTooLarge
+            case .skippedNonJSON: self = .skippedNonJSON
+            case .rejectedBusy: self = .rejectedBusy
+        }
     }
 }

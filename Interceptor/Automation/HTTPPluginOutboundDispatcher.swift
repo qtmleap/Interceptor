@@ -8,15 +8,22 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
     private let lock = NSLock()
     private let transport: any HTTPPluginOutboundTransport
     private let observer: Observer?
+    private let diagnostics: PluginDiagnosticsRecorder?
     private var entries: [UUID: Entry] = [:]
     private var invalidated = false
     private var pendingCallbacks = 0
     private var drainWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private static let capacity = 4
 
-    init(transport: any HTTPPluginOutboundTransport = HTTPPluginDirectTransport(), observer: Observer? = nil) {
+    convenience init(transport: any HTTPPluginOutboundTransport = HTTPPluginDirectTransport(), observer: Observer? = nil) {
+        self.init(transport: transport, observer: observer, diagnostics: nil)
+    }
+
+    /// No defaults, so a trailing closure can only ever be the observer of the initializer above.
+    init(transport: any HTTPPluginOutboundTransport, observer: Observer?, diagnostics: PluginDiagnosticsRecorder?) {
         self.transport = transport
         self.observer = observer
+        self.diagnostics = diagnostics
     }
 
     var isActive: Bool { lock.withLock { !invalidated } }
@@ -39,6 +46,7 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
             }
             guard let id = decision.id else {
                 if decision.notify {
+                    diagnostics?(PluginDiagnosticSubject(host: intent.endpoint.host, pluginID: nil), .rejectedBusy)
                     observer?(intent.binding, .rejected)
                     callbackFinished()
                 }
@@ -59,6 +67,7 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
                 } else {
                     outcome = Task.isCancelled || !isLive(id) ? .cancelled : .rejected
                 }
+                record(outcome, host: intent.endpoint.host, id: id)
                 finish(id, binding: intent.binding, outcome: outcome)
             }
             let retained = lock.withLock {
@@ -83,6 +92,19 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
     }
 
     private func isLive(_ id: UUID) -> Bool { lock.withLock { !invalidated && entries[id] != nil } }
+
+    /// Only failures are kept, and never for work a shutdown cancelled.
+    private func record(_ outcome: HTTPPluginOutboundOutcome, host: String, id: UUID) {
+        guard isLive(id) else { return }
+        let failure: PluginExecutionOutcome
+        switch outcome {
+            case .cancelled: return
+            case let .response(status) where status < 400: return
+            case .timedOut: failure = .timedOut
+            case .response, .rejected, .failed, .tooLarge: failure = .failed
+        }
+        diagnostics?(PluginDiagnosticSubject(host: host, pluginID: nil), failure)
+    }
 
     private func finish(_ id: UUID, binding: String, outcome: HTTPPluginOutboundOutcome) {
         let cancelled = lock.withLock {

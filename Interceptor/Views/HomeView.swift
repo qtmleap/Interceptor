@@ -14,11 +14,14 @@ import SwiftyLogger
 
 struct HomeView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var client: Tuberose
     @Query(sort: \RecordGroup.host, order: .forward) private var groups: [RecordGroup]
     @State private var isPresented: Bool = false
     @State private var showCaptureSetup = false
     @State private var deletionError: String?
+    @State private var recordingError: String?
+    @State private var showRecordingError = false
 
     var body: some View {
         List(content: {
@@ -52,7 +55,8 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $showCaptureSetup) {
-            FirstLaunchView(flow: .captureSetup, startCapture: { try await client.startVPNTunnel() })
+            FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
+                            startCapture: { try await client.startVPNTunnel() })
                 .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
@@ -62,6 +66,17 @@ struct HomeView: View {
         } message: {
             Text(verbatim: deletionError ?? "")
         }
+        .alert("Unable to Start Capture", isPresented: Binding(
+            get: { client.lastConnectionError != nil },
+            set: { if !$0 { client.lastConnectionError = nil } },
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: client.lastConnectionError ?? "")
+        }
+        .onAppear(perform: reloadRecordingError)
+        .onChange(of: scenePhase) { reloadRecordingError() }
+        .onChange(of: client.isConnected) { reloadRecordingError() }
         .navigationTitle(Text("TITLE_HOME"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(content: {
@@ -76,9 +91,7 @@ struct HomeView: View {
                 .confirmationDialog(NSLocalizedString("LABEL_CLEAR_REQUESTS", comment: ""), isPresented: $isPresented, titleVisibility: .visible, actions: {
                     Button(role: .destructive, action: {
                         // 全削除
-                        withAnimation(.spring) {
-                            clearHistory()
-                        }
+                        clearHistory()
                     }, label: {
                         Text("LABEL_CLEAR")
                     })
@@ -86,7 +99,71 @@ struct HomeView: View {
                     Text("LABEL_CLEAR_REQUESTS_DESC")
                 })
             })
+            ToolbarItem(placement: .topBarTrailing) {
+                if recordingError != nil {
+                    recordingErrorButton
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                captureButton
+            }
         })
+    }
+
+    private var captureButton: some View {
+        Button {
+            let enabled = !client.isConnected
+            Task { await client.setCapture(enabled: enabled) }
+        } label: {
+            Label(LocalizedStringKey(client.isConnected ? "Stop Capture" : "Start Capture"),
+                  systemImage: client.isConnected ? "stop.circle.fill" : "play.circle")
+                .labelStyle(.titleAndIcon)
+        }
+        .disabled(client.isUpdatingConnection)
+        .accessibilityIdentifier("home.capture")
+    }
+
+    private var recordingErrorButton: some View {
+        Button {
+            showRecordingError = true
+        } label: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color("StatusWarning"))
+        }
+        .accessibilityLabel(Text("Recording Problem"))
+        .accessibilityIdentifier("home.recordingError")
+        .confirmationDialog("Recording Problem", isPresented: $showRecordingError, titleVisibility: .visible) {
+            Button("Retry", action: retryRecording)
+            Button("Dismiss") {
+                ProxyRecorder.clearRecordingError()
+                recordingError = nil
+            }
+        } message: {
+            Text(recordingErrorMessage)
+        }
+    }
+
+    /// Mudmouth reports a fixed category, never captured data.
+    private var recordingErrorMessage: LocalizedStringKey {
+        switch recordingError {
+            case "store_unavailable": "RECORDING_ERROR_STORE_UNAVAILABLE"
+            case "fetch_failed": "RECORDING_ERROR_FETCH_FAILED"
+            default: "RECORDING_ERROR_SAVE_FAILED"
+        }
+    }
+
+    private func reloadRecordingError() {
+        recordingError = ProxyRecorder.lastRecordingError()
+    }
+
+    /// Clears the report once the store opens again; a tunnel that still cannot record reports anew.
+    private func retryRecording() {
+        guard (try? client.historyContainer()) != nil else {
+            recordingError = "store_unavailable"
+            return
+        }
+        ProxyRecorder.clearRecordingError()
+        reloadRecordingError()
     }
 
     private var emptyState: some View {
@@ -102,11 +179,13 @@ struct HomeView: View {
     }
 
     private func clearHistory() {
-        do {
-            try client.clearAllHistory(in: modelContext)
-        } catch {
-            SwiftyLogger.error("Failed to delete records: \(error)")
-            deletionError = error.localizedDescription
+        Task {
+            do {
+                try await client.clearAllHistory(in: modelContext)
+            } catch {
+                SwiftyLogger.error("Failed to delete records: \(error)")
+                deletionError = error.localizedDescription
+            }
         }
     }
 }

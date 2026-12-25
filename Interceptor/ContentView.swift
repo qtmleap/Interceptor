@@ -46,8 +46,15 @@ struct ContentView: View {
             if scenePhase == .active {
                 consentVersion = CaptureAuthorization.defaults.integer(forKey: CaptureAuthorization.key)
                 stopCaptureIfUnauthorized()
+                retryPendingRevocations()
             }
         }
+    }
+
+    /// Auto Connect stays off until these succeed, so each return to the app tries again.
+    private func retryPendingRevocations() {
+        guard CaptureAuthorization.isGranted, let automation, !automation.pendingRevocations.isEmpty else { return }
+        Task { await automation.refreshActivation() }
     }
 
     private func stopCaptureIfUnauthorized() {

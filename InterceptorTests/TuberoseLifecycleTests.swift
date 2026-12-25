@@ -41,7 +41,7 @@ final class TuberoseLifecycleTests: XCTestCase {
 
     // MARK: - [UT-P0-2] Consent lifecycle
 
-    func testUnconsentedInitNeverTouchesStorage() throws {
+    func testUnconsentedInitNeverTouchesStorage() async throws {
         let fixture = try TuberoseFixture(testCase: self, consented: false)
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
         fixture.storage.legacy[splatoon3] = try TokenFixture.token(host: splatoon3)
@@ -49,7 +49,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         let tuberose = fixture.makeTuberose()
 
         XCTAssertTrue(tuberose.tokens.isEmpty)
-        XCTAssertThrowsError(try tuberose.refreshTokensFromRecords(in: fixture.context)) {
+        await assertThrowsErrorAsync { try await tuberose.refreshTokensFromRecords(in: fixture.context) } verify: {
             XCTAssertTrue($0 is CaptureAuthorization.Failure)
         }
         XCTAssertEqual(fixture.storage.readCount, 0)
@@ -103,7 +103,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(tuberose.tokens, [stored])
     }
 
-    func testWithdrawRevokesInjectedConsentAndClearsState() throws {
+    func testWithdrawRevokesInjectedConsentAndClearsState() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
         let tuberose = fixture.makeTuberose()
@@ -118,7 +118,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertFalse(tuberose.activateOnForeground)
         XCTAssertFalse(fixture.preferences.bool(forKey: "ACTIVATE_ON_FOREGROUND"))
         XCTAssertEqual(fixture.storage.deleteCount, 0, "Withdrawal hides tokens; deletion is a separate choice")
-        XCTAssertThrowsError(try tuberose.refreshTokensFromRecords(in: fixture.context))
+        await assertThrowsErrorAsync { try await tuberose.refreshTokensFromRecords(in: fixture.context) }
 
         // Withdrawing twice, with nothing running, is a clean no-op.
         tuberose.withdrawCaptureConsent()
@@ -166,7 +166,7 @@ final class TuberoseLifecycleTests: XCTestCase {
 
     // MARK: - [UT-P0-3] Deletion
 
-    func testDeleteTokenRemovesOnlyTargetAndStaysDeleted() throws {
+    func testDeleteTokenRemovesOnlyTargetAndStaysDeleted() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let kept = try TokenFixture.token(host: splatoon3)
         let deleted = try TokenFixture.token(host: splatoon2)
@@ -181,7 +181,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.local, [splatoon3: kept])
         XCTAssertEqual(fixture.storage.deleteCount, 1)
         // Neither an older record nor the synced copy may bring it back.
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
         XCTAssertEqual(tuberose.tokens, [kept])
         XCTAssertEqual(fixture.makeTuberose().tokens, [kept])
         XCTAssertEqual(fixture.storage.legacy, [splatoon2: deleted])
@@ -206,7 +206,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.deleteCount, defaults.count + 1, "Each host is deleted once")
     }
 
-    func testRemovingHostFromListKeepsItsStoredToken() throws {
+    func testRemovingHostFromListKeepsItsStoredToken() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let stored = try TokenFixture.token(host: splatoon3)
         fixture.storage.local[splatoon3] = stored
@@ -214,13 +214,13 @@ final class TuberoseLifecycleTests: XCTestCase {
         let index = try XCTUnwrap(tuberose.options.firstIndex { $0.host == splatoon3 })
 
         tuberose.store.delete(at: [index])
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
 
         XCTAssertFalse(tuberose.options.contains { $0.host == splatoon3 })
         XCTAssertEqual(tuberose.tokens, [stored])
     }
 
-    func testClearAllCapturedDataDeletesHistoryAndTokens() throws {
+    func testClearAllCapturedDataDeletesHistoryAndTokens() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
         try fixture.insertSplatoon2Record(session: "one")
@@ -229,7 +229,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(try fixture.context.fetchCount(FetchDescriptor<Record>()), 2)
         let tuberose = fixture.makeTuberose()
 
-        try tuberose.clearAllCapturedData(in: fixture.context)
+        try await tuberose.clearAllCapturedData(in: fixture.context)
 
         // A separate context proves the deletion was saved rather than left pending.
         let verification = ModelContext(fixture.container)
@@ -241,15 +241,18 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertTrue(fixture.storage.local.isEmpty)
     }
 
-    func testClearAllHistoryDeletesHistoryAndKeepsTokens() throws {
+    func testClearAllHistoryDeletesHistoryAndKeepsTokens() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let stored = try TokenFixture.token(host: splatoon2)
         fixture.storage.local[splatoon2] = stored
         try fixture.insertSplatoon2Record(session: "one")
         let tuberose = fixture.makeTuberose()
 
-        try tuberose.clearAllHistory(in: fixture.context)
+        try await tuberose.clearAllHistory(in: fixture.context)
 
+        // The context behind the views must see a deletion made on another one.
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<RecordGroup>()), 0)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<Record>()), 0)
         let verification = ModelContext(fixture.container)
         XCTAssertEqual(try verification.fetchCount(FetchDescriptor<RecordGroup>()), 0)
         XCTAssertEqual(try verification.fetchCount(FetchDescriptor<Record>()), 0)
@@ -259,7 +262,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.deleteCount, 0)
     }
 
-    func testDeletionFailuresPropagateAfterTryingEveryHost() throws {
+    func testDeletionFailuresPropagateAfterTryingEveryHost() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let stuck = try TokenFixture.token(host: splatoon3)
         fixture.storage.local = try [
@@ -281,7 +284,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(tuberose.tokens, [stuck], "Later hosts are still deleted")
         XCTAssertEqual(fixture.storage.local, [splatoon3: stuck])
 
-        XCTAssertThrowsError(try tuberose.clearAllCapturedData(in: fixture.context)) {
+        await assertThrowsErrorAsync { try await tuberose.clearAllCapturedData(in: fixture.context) } verify: {
             XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
         }
         XCTAssertEqual(tuberose.tokens, [stuck])

@@ -20,7 +20,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         nonisolated(unsafe) let completionHandler = completionHandler
         Task { @MainActor in
             // A cold-launch tap can arrive before any view appears, so never depend on the injected reference.
-            try? (tuberose ?? .default).setToken(recordID: recordID)
+            try? await (tuberose ?? .default).setToken(recordID: recordID)
             completionHandler()
         }
     }
@@ -35,6 +35,7 @@ struct Interceptor: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     private let tuberose = Tuberose.default
     @State private var automation = AutomationController.live()
+    @State private var storage = HistoryStorage()
 
     init() {
         appDelegate.tuberose = tuberose
@@ -42,12 +43,18 @@ struct Interceptor: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environmentObject(tuberose)
-                .environment(tuberose.mudmouth)
-                .environment(automation)
-                .environmentIsFirstLaunch()
-                .modelContainer(ModelContainer.default)
+            if let container = storage.container {
+                ContentView()
+                    .environmentObject(tuberose)
+                    .environment(tuberose.mudmouth)
+                    .environment(automation)
+                    .environmentIsFirstLaunch()
+                    .modelContainer(container)
+            } else {
+                StorageRecoveryView(storage: storage)
+                    .environmentObject(tuberose)
+                    .modelContainer(storage.fallback)
+            }
         }
     }
 }

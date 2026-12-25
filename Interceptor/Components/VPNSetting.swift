@@ -15,7 +15,6 @@ struct VPNSetting: View {
     @EnvironmentObject private var client: Tuberose
     @Environment(\.scenePhase) private var scenePhase
     @State private var isConnected: Bool = false
-    @State private var isUpdatingConnection = false
     @AppStorage(CaptureAuthorization.key, store: CaptureAuthorization.defaults) private var consentVersion = 0
     @State private var connectionError: String?
 
@@ -23,20 +22,16 @@ struct VPNSetting: View {
         Section(content: {
             Label(systemName: "wifi", color: .blue, title: {
                 Toggle(isOn: Binding(get: { isConnected }, set: { enabled in
-                    guard !isUpdatingConnection else { return }
-                    isUpdatingConnection = true
                     Task {
-                        defer { isUpdatingConnection = false }
                         do {
-                            if enabled { try await client.startVPNTunnel() }
-                            else { client.stopVPNTunnel() }
+                            try await client.updateCapture(enabled: enabled)
                             isConnected = client.isConnected
                         } catch { connectionError = error.localizedDescription; isConnected = false }
                     }
                 }), label: {
                     Text("LABEL_VPN_IS_CONNECTED")
                 })
-                .disabled(isUpdatingConnection)
+                .disabled(client.isUpdatingConnection)
             })
             Label(systemName: "autostartstop", color: .blue, title: {
                 Toggle(isOn: client.$activateOnForeground, label: {

@@ -184,6 +184,7 @@ struct PluginPackageDetailView: View {
                 ))
                 .disabled(busy || model.controller.installationState == nil)
                 .accessibilityIdentifier("plugins.package.enabled")
+                PluginLastOutcomeRow(revision: selected)
             }
         }
         if let record {

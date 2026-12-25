@@ -44,6 +44,8 @@ final class AutomationController {
     private(set) var activationSnapshot: PluginActivationSnapshot?
     private(set) var activationError: Error?
     private(set) var pendingRevocations = Set<String>()
+    @ObservationIgnored private let pendingRevocationStore: PendingRevocationStore?
+    @ObservationIgnored private var hasUnreadableRevocations = false
     private var activationErrorPreservesStore = false
     private let hasCaptureConsent: @Sendable () -> Bool
     private let stopCapture: @MainActor () -> Void
@@ -64,6 +66,7 @@ final class AutomationController {
          automaticPackageBackfill: Bool = true,
          activationStore: PluginActivationStore? = nil,
          installationCoordinator: (any InstallationCoordinating)? = nil, installationAvailable: Bool = true,
+         pendingRevocationStore: PendingRevocationStore? = nil,
          hasCaptureConsent: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
          stopCapture: @escaping @MainActor () -> Void = { Mudmouth.default.stopVPNTunnel() })
     {
@@ -79,6 +82,12 @@ final class AutomationController {
         self.installationAvailable = installationAvailable
         self.hasCaptureConsent = hasCaptureConsent
         self.stopCapture = stopCapture
+        self.pendingRevocationStore = pendingRevocationStore
+        do {
+            pendingRevocations = try pendingRevocationStore?.load() ?? []
+        } catch {
+            hasUnreadableRevocations = true
+        }
     }
 
     var now: Date {
@@ -144,6 +153,7 @@ final class AutomationController {
             guard await refreshCatalog() else { return }
             await reconcileActivation(approvals, catalog: catalog)
         }
+        await reconcilePersistedRevocations()
         do {
             try await bootstrapDefaultRepository()
         } catch is CancellationError {
@@ -244,6 +254,26 @@ final class AutomationController {
     private func clearPendingRevocation(_ id: String) {
         pendingRevocations.remove(id)
         pendingRevocationReceipts.removeValue(forKey: id)
+        // A failed removal keeps the revision blocked, which is the safe direction.
+        try? pendingRevocationStore?.remove(id)
+    }
+
+    /// Returns whether the revision was not already pending.
+    private func markRevocationPending(_ id: String) -> Bool {
+        try? pendingRevocationStore?.insert(id)
+        return pendingRevocations.insert(id).inserted
+    }
+
+    private func reconcilePersistedRevocations() async {
+        if hasUnreadableRevocations, let granted = activationSnapshot?.revisions.map(\.revisionID) {
+            // Which revisions were pending is unknown, so every grant is revoked and needs approval again.
+            do { try pendingRevocationStore?.replace(Set(granted)) } catch { return }
+            pendingRevocations.formUnion(granted)
+            hasUnreadableRevocations = false
+        }
+        if !pendingRevocations.isEmpty {
+            await refreshActivation()
+        }
     }
 
     private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, receipt: UInt64) {
@@ -564,7 +594,7 @@ final class AutomationController {
                 return true
             } catch {
                 guard revocationAttempts[id] == attempt else { return false }
-                let newlyPending = pendingRevocations.insert(id).inserted
+                let newlyPending = markRevocationPending(id)
                 pendingRevocationReceipts[id] = attempt
                 recordActivationFailure(error, preservesStore: true)
                 if newlyPending { stopCapture() }
@@ -581,7 +611,7 @@ final class AutomationController {
             }
             return true
         } catch {
-            let newlyPending = pendingRevocations.insert(id).inserted
+            let newlyPending = markRevocationPending(id)
             recordActivationFailure(error, preservesStore: true)
             // One shutdown request for this pending operation. Passive retries must not repeatedly
             // stop a manually reconnected tunnel. Persisted revocation has not succeeded.
@@ -852,6 +882,7 @@ final class AutomationController {
                              packageCatalog: database, packageCatalogError: databaseError,
                              activationStore: activationURL.map { PluginActivationStore(fileURL: $0, catalogURL: catalogURL) },
                              installationCoordinator: InstallationCoordinator(catalogURL: catalogURL, activationURL: activationURL),
-                             installationAvailable: activationURL != nil)
+                             installationAvailable: activationURL != nil,
+                             pendingRevocationStore: .shared)
     }
 }

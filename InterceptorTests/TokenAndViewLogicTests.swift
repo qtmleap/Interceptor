@@ -78,26 +78,44 @@ final class TokenAndViewLogicTests: XCTestCase {
         XCTAssertNotEqual(first.id, second.id)
     }
 
-    func testRefreshExpiryStartsAtCaptureAndRepeatedRefreshDoesNotWrite() throws {
+    func testRefreshExpiryStartsAtCaptureAndRepeatedRefreshDoesNotWrite() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let capturedAt = Date(timeIntervalSince1970: 1_750_000_000)
         try fixture.insertSplatoon2Record(session: "fixture", capturedAt: capturedAt)
         let tuberose = fixture.makeTuberose()
 
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
         let first = try XCTUnwrap(tuberose.tokens.first)
         XCTAssertEqual(first.expiresIn, capturedAt.addingTimeInterval(60 * 60 * 2))
         XCTAssertEqual(fixture.storage.writeCount, 1)
 
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
         XCTAssertEqual(fixture.storage.writeCount, 1, "An unchanged token must not be rewritten")
         XCTAssertEqual(tuberose.tokens.map(\.expiresIn), [first.expiresIn])
         XCTAssertEqual(fixture.storage.local[splatoon2], first)
     }
 
+    func testRefreshSkipsProcessedRecordsAndPicksUpNewerOnes() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let first = Date(timeIntervalSince1970: 1_750_000_000)
+        try fixture.insertSplatoon2Record(session: "first", capturedAt: first)
+        let tuberose = fixture.makeTuberose()
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
+        XCTAssertEqual(tuberose.lastProcessedRecordDate[splatoon2], first)
+
+        // Changing the stored token shows whether the processed record is parsed again.
+        fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2, accessToken: "kept")
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
+        XCTAssertEqual(fixture.storage.local[splatoon2]?.accessToken, "kept")
+
+        try fixture.insertSplatoon2Record(session: "second", capturedAt: first.addingTimeInterval(60))
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
+        XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["second"])
+    }
+
     // MARK: - [UT-P1-2] Record selection
 
-    func testRefreshPicksNewestValidRecordPerTokenHost() throws {
+    func testRefreshPicksNewestValidRecordPerTokenHost() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let now = Date.now
         func add(_ host: String, cookie: String, age: TimeInterval, gtoken: String? = nil) throws {
@@ -119,7 +137,7 @@ final class TokenAndViewLogicTests: XCTestCase {
         try add(nookLink, cookie: "iksm_session=unrelated", age: 50)
         let tuberose = fixture.makeTuberose()
 
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
 
         let tokens = Dictionary(uniqueKeysWithValues: tuberose.tokens.map { ($0.host, $0.accessToken) })
         XCTAssertEqual(tokens, [splatoon2: "newest", smash: "valid"])
@@ -127,7 +145,7 @@ final class TokenAndViewLogicTests: XCTestCase {
         XCTAssertEqual(fixture.storage.writeCount, 2)
     }
 
-    func testMalformedRecordsDoNotEraseStoredToken() throws {
+    func testMalformedRecordsDoNotEraseStoredToken() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let stored = try TokenFixture.token(host: splatoon2)
         fixture.storage.local[splatoon2] = stored
@@ -139,7 +157,7 @@ final class TokenAndViewLogicTests: XCTestCase {
         )
         let tuberose = fixture.makeTuberose()
 
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
 
         XCTAssertEqual(tuberose.tokens, [stored])
         XCTAssertEqual(fixture.storage.writeCount, 0)
@@ -147,7 +165,7 @@ final class TokenAndViewLogicTests: XCTestCase {
     }
 
     /// 120 newer API calls push the token response out of the 50-record window.
-    func testRefreshFindsTokenBehind120NewerRecords() throws {
+    func testRefreshFindsTokenBehind120NewerRecords() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let now = Date.now
         let capturedAt = now.addingTimeInterval(-3_600)
@@ -177,7 +195,7 @@ final class TokenAndViewLogicTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(try fixture.context.fetchCount(FetchDescriptor<Record>()), 121)
         let tuberose = fixture.makeTuberose()
 
-        try tuberose.refreshTokensFromRecords(in: fixture.context)
+        try await tuberose.refreshTokensFromRecords(in: fixture.context)
 
         XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["buried"])
         XCTAssertEqual(tuberose.tokens.first?.expiresIn, capturedAt.addingTimeInterval(60 * 60 * 2))

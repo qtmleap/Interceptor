@@ -104,6 +104,8 @@
 				Structs/CaptureHostList.swift,
 				Automation/AutomationSharedConfiguration.swift,
 				Automation/HTTPPluginProcessor.swift,
+				Automation/PendingRevocationStore.swift,
+				Automation/PluginExecutionDiagnosticsStore.swift,
 				Automation/HTTPPluginOutboundDispatcher.swift,
 				Automation/HTTPPluginFetchDispatcher.swift,
 				Automation/HTTPPluginOutboundTransport.swift,

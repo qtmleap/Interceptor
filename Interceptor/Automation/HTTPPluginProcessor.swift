@@ -13,6 +13,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     // The single executor rejects overlapping runs, so whole phases are admitted one at a time.
     private let admission = HTTPPluginPhaseAdmission()
     private let hasCaptureConsent: @Sendable () -> Bool
+    private let isRevocationPending: @Sendable (String) -> Bool
     private let outbound: HTTPPluginOutboundDispatcher
     private let outboundTransport: any HTTPPluginOutboundTransport
     private let fetchExecutor = JavaScriptFetchExecutor()
@@ -27,6 +28,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     private struct DeferredRun: Sendable {
+        let revisionID: String
         let manifest: PluginManifest
         let packageBytes: Data
         let hook: JavaScriptHook
@@ -38,14 +40,17 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
          hasCaptureConsent: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
          outboundTransport: any HTTPPluginOutboundTransport = HTTPPluginDirectTransport(),
          outboundObserver: HTTPPluginOutboundDispatcher.Observer? = nil,
-         fetchObserver: HTTPPluginFetchDispatcher.Observer? = nil)
+         fetchObserver: HTTPPluginFetchDispatcher.Observer? = nil,
+         isRevocationPending: @escaping @Sendable (String) -> Bool = { _ in false },
+         diagnostics: PluginDiagnosticsRecorder? = nil)
     {
         self.store = store
         self.snapshot = snapshot
         self.hasCaptureConsent = hasCaptureConsent
         self.outboundTransport = outboundTransport
-        outbound = HTTPPluginOutboundDispatcher(transport: outboundTransport, observer: outboundObserver)
-        fetchDispatcher = HTTPPluginFetchDispatcher(observer: fetchObserver)
+        self.isRevocationPending = isRevocationPending
+        outbound = HTTPPluginOutboundDispatcher(transport: outboundTransport, observer: outboundObserver, diagnostics: diagnostics)
+        fetchDispatcher = HTTPPluginFetchDispatcher(observer: fetchObserver, diagnostics: diagnostics)
     }
 
     func matches(_ request: HTTPPluginRequest) -> Bool {
@@ -84,11 +89,12 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.
-    private func submitDeferred(_ runs: [DeferredRun], initialIntents: [PluginOutboundIntent]) {
+    private func submitDeferred(_ runs: [DeferredRun], host: String, initialIntents: [PluginOutboundIntent]) {
         let executor = fetchExecutor, transport = outboundTransport
-        fetchDispatcher.submit { [self] in
+        let subjects = runs.map { PluginDiagnosticSubject(host: host, pluginID: $0.revisionID) }
+        fetchDispatcher.submit(subjects: subjects) { [self] in
             var intents = initialIntents
-            for run in runs {
+            for run in runs where !isRevocationPending(run.revisionID) {
                 try Task.checkCancellation()
                 guard await isAuthorized() else { throw Failure.revoked }
                 let authorization: @Sendable () async -> Bool = { [self] in
@@ -164,7 +170,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         if result.deferred.isEmpty {
             outbound.submit(result.intents) { [self] in await isAuthorized() }
         } else {
-            submitDeferred(result.deferred, initialIntents: result.intents)
+            submitDeferred(result.deferred, host: request.host, initialIntents: result.intents)
         }
         return result.body
     }
@@ -186,6 +192,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         var deferred: [DeferredRun] = []
         for approved in snapshot.revisions {
             guard await isAuthorized() else { throw Failure.revoked }
+            // A revocation the app could not write still takes effect.
+            guard !isRevocationPending(approved.revisionID) else { continue }
             let package = approved.package, manifest = package.manifest
             guard manifest.matches.contains(where: {
                 $0.matches(method: request.method, host: request.host, path: request.path, status: isResponse ? response?.status : nil)
@@ -198,7 +206,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                 output = try await executor.runV2(packageJSON: package.bytes, hook: hook, eventJSON: eventBytes,
                                                   configJSON: config, detectAsync: phase == .responseLeave)
             } catch is JavaScriptAsyncRequired {
-                deferred.append(DeferredRun(manifest: manifest, packageBytes: package.bytes, hook: hook,
+                deferred.append(DeferredRun(revisionID: approved.revisionID, manifest: manifest, packageBytes: package.bytes, hook: hook,
                                             event: eventBytes, config: config))
                 continue
             }

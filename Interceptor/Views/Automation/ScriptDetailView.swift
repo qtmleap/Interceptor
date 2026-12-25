@@ -144,6 +144,7 @@ struct ScriptDetailView: View {
                 .disabled(session.isDirty || !session.activationAvailable)
                 .accessibilityIdentifier("script.activate")
             }
+            PluginLastOutcomeRow(revision: session.revision)
         } header: { Text("AUTO_LIVE") } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("AUTO_ACTIVATION_CONNECTION")
