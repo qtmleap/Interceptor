@@ -18,8 +18,9 @@ enum HistoryEraser {
     }
 
     /// Deletes the records that exist when called; what a running tunnel captures meanwhile is kept.
-    /// `shouldStop` is asked before every batch, and again once its lock is held. Throws `SharedStoreLockError.lockTimeout`
-    /// when another holder keeps the lock for `lockTimeout` seconds. `lockURL`, `save` and `afterBatch` exist for tests.
+    /// `shouldStop` is asked before every batch, while waiting for its lock and again once it is held; `Interrupted` is
+    /// thrown when it says so. Throws `SharedStoreLockError.lockTimeout` when another holder keeps the lock for
+    /// `lockTimeout` seconds. `lockURL`, `save` and `afterBatch` exist for tests.
     static func deleteAll(
         in container: ModelContainer, batchSize: Int = batchSize, lockURL: URL? = nil,
         lockTimeout: TimeInterval = lockTimeout,
@@ -86,21 +87,25 @@ enum HistoryEraser {
         /// Runs `body` in a fresh context and saves it while holding the shared store lock.
         func transaction<T>(_ body: (ModelContext) throws -> T) throws -> T {
             guard !shouldStop() else { throw Interrupted() }
-            return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
-                // The wait for the lock may have outlasted the time there was.
-                guard !shouldStop() else { throw Interrupted() }
-                return try autoreleasepool {
-                    let context = ModelContext(container)
-                    context.autosaveEnabled = false
-                    do {
-                        let result = try body(context)
-                        try save(context)
-                        return result
-                    } catch {
-                        context.rollback()
-                        throw error
+            do {
+                return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldStop) {
+                    // The wait for the lock may have outlasted the time there was.
+                    guard !shouldStop() else { throw Interrupted() }
+                    return try autoreleasepool {
+                        let context = ModelContext(container)
+                        context.autosaveEnabled = false
+                        do {
+                            let result = try body(context)
+                            try save(context)
+                            return result
+                        } catch {
+                            context.rollback()
+                            throw error
+                        }
                     }
                 }
+            } catch SharedStoreLockError.cancelled {
+                throw Interrupted()
             }
         }
     }

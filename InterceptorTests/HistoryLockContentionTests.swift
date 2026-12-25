@@ -8,6 +8,7 @@
 @testable import Interceptor
 @testable import Mudmouth
 import SwiftData
+import UIKit
 import XCTest
 
 @MainActor
@@ -84,6 +85,38 @@ final class HistoryLockContentionTests: XCTestCase {
         XCTAssertFalse(isHeld(lockURL))
     }
 
+    /// UIKit requires the task to be ended inside its expiration handler, while the deletion may still be waiting.
+    func testABackgroundExpirationEndsTheTaskAtOnceAndAbandonsTheWaitForTheLock() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        try fixture.insertSplatoon2Record(session: "one")
+        let recorded = try count(Record.self, in: fixture)
+        // The lock timeout stays at its default, so that only the expiration can end the wait early.
+        let tuberose = fixture.makeTuberose()
+        let backgroundTask = FakeBackgroundTask()
+        tuberose.backgroundTasks = backgroundTask.source
+        try holdLock(at: fixture.lockURL)
+        let deletion = Task { try await tuberose.clearAllHistory(in: fixture.context) }
+        let began = ContinuousClock.now
+        while backgroundTask.expire == nil, ContinuousClock.now - began < .seconds(2) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let expire = try XCTUnwrap(backgroundTask.expire)
+        // Long enough for the deletion to be waiting for the lock.
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(backgroundTask.ended, [])
+        let expired = ContinuousClock.now
+
+        expire()
+
+        XCTAssertEqual(backgroundTask.ended, [backgroundTask.identifier], "Ended inside the expiration handler")
+        await assertThrowsErrorAsync { try await deletion.value } verify: {
+            XCTAssertTrue($0 is HistoryEraser.Interrupted, "\($0)")
+        }
+        XCTAssertLessThan(ContinuousClock.now - expired, .seconds(1))
+        XCTAssertEqual(backgroundTask.ended, [backgroundTask.identifier], "Not ended again")
+        XCTAssertEqual(try count(Record.self, in: fixture), recorded)
+    }
+
     func testAStatusBackfillWaitsForAStuckLockOnlyOnceAndStillLists() throws {
         let fixture = try TuberoseFixture(testCase: self)
         let group = try fixture.insertGroup { records in
@@ -102,5 +135,23 @@ final class HistoryLockContentionTests: XCTestCase {
         XCTAssertEqual(summaries.count, group.records.count)
         let stored = try ModelContext(fixture.container).fetch(FetchDescriptor<Record>())
         XCTAssertTrue(stored.allSatisfy { $0.cachedStatusCode == nil }, "Nothing is written without the lock")
+    }
+}
+
+/// Background time that the test runs out.
+@MainActor
+private final class FakeBackgroundTask {
+    let identifier = UIBackgroundTaskIdentifier(rawValue: 42)
+    private(set) var expire: (@MainActor @Sendable () -> Void)?
+    private(set) var ended: [UIBackgroundTaskIdentifier] = []
+
+    var source: BackgroundTaskSource {
+        BackgroundTaskSource(
+            begin: { _, expiration in
+                self.expire = expiration
+                return self.identifier
+            },
+            end: { self.ended.append($0) },
+        )
     }
 }

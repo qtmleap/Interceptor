@@ -110,6 +110,8 @@ public final class Tuberose: ObservableObject {
     var historyLockURL: URL?
     /// Tests shorten how long a deletion of the history waits for that lock.
     var historyLockTimeout = HistoryEraser.lockTimeout
+    /// Tests expire the background time of a deletion.
+    var backgroundTasks = BackgroundTaskSource.live
     var historyObservation: AnyCancellable?
     let pendingRevocations: PendingRevocationStore
     private let storage: any TokenStorage

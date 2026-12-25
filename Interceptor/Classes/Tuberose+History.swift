@@ -103,11 +103,11 @@ extension Tuberose {
         let (lockURL, lockTimeout) = (historyLockURL, historyLockTimeout)
         // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
         let isExpired = OSAllocatedUnfairLock(initialState: false)
-        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "HistoryDeletion") {
+        let backgroundTask = BackgroundTaskHandle(backgroundTasks, name: "HistoryDeletion") {
             isExpired.withLock { $0 = true }
         }
         defer {
-            if backgroundTask != .invalid { UIApplication.shared.endBackgroundTask(backgroundTask) }
+            backgroundTask.endOnce()
             // Also after a failure, which may have deleted a part.
             historyDidChange()
         }
@@ -117,6 +117,43 @@ extension Tuberose {
             )
         }.value
         forgetProcessedRecords()
+    }
+}
+
+/// UIKit's background time; tests replace it.
+struct BackgroundTaskSource {
+    var begin: @MainActor (_ name: String, _ expiration: @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
+    var end: @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    static let live = BackgroundTaskSource(
+        begin: { UIApplication.shared.beginBackgroundTask(withName: $0, expirationHandler: $1) },
+        end: { UIApplication.shared.endBackgroundTask($0) },
+    )
+}
+
+/// A background task that is ended exactly once: inside its expiration handler, as UIKit requires, or when the work
+/// is done, whichever comes first.
+@MainActor
+final class BackgroundTaskHandle {
+    private let source: BackgroundTaskSource
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+    private var isEndRequested = false
+
+    init(_ source: BackgroundTaskSource, name: String, onExpiration: @escaping @MainActor @Sendable () -> Void) {
+        self.source = source
+        identifier = source.begin(name) { [weak self] in
+            onExpiration()
+            self?.endOnce()
+        }
+        // It may have expired before the identifier was known.
+        if isEndRequested { endOnce() }
+    }
+
+    func endOnce() {
+        isEndRequested = true
+        guard identifier != .invalid else { return }
+        source.end(identifier)
+        identifier = .invalid
     }
 }
 
