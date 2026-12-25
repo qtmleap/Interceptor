@@ -1,76 +1,75 @@
 # Interceptor 1.1.0 TestFlight review notes
 
-This is the synthetic-script preview, not the future live-traffic automation release. No App Store 1.1.0 submission or Apple approval is claimed.
+These notes describe the plugin and hook behaviour that ships in the 1.1.0 build. No App Store 1.1.0 submission or Apple approval is claimed.
 
 ## English build notes
 
 Interceptor 1.1.0 (TestFlight beta) - What to Test
 
-NEW: Plugins (Settings > Plugins)
-Plugins are small JavaScript scripts you can add from a repository, read, edit and test. In this build they are for inspection and synthetic testing only. Nothing runs on import, no plugin sees your captured traffic, and there is no live capture, no host network access and no files API.
+Plugins (Settings > Plugins)
+Plugins are JavaScript files from a repository or an imported file. You can browse them, read their source, run them against synthetic data, and approve them to run on live captured traffic. Installing or importing runs nothing on your traffic.
+
+What an approved plugin can do
+- Runs inside the app's packet tunnel, only on captured HTTPS traffic that matches its declared hosts, methods, paths and status codes, and only while capture consent is in effect.
+- Reads only the metadata, headers, query keys and JSON bodies listed on its approval screen.
+- Can change JSON request or response bodies when the approval screen says so.
+- Can send data, including sign-in information it is allowed to read, to external hosts. Every destination must be declared in the plugin's `outbound` list and is shown with a warning before approval.
+  - `Interceptor.send` sends a GET to the exact declared URL with declared headers only.
+  - `fetch` (response.onLeave only) reaches only a declared scheme, host, port and method (GET, POST or PUT); the path, headers and JSON body are chosen by the script. Anything else is rejected and nothing is sent.
+- Outbound traffic uses HTTPS on port 443 to public addresses, with no redirects, cookie jar or stored credentials.
+- Webhook actions are displayed only and never delivered. There is no files API.
 
 Trust model
-- Repository: you enter the HTTPS address of a static JSON file. It is fetched without cookies, cache, credentials or redirects; invalid, expired or oversized data is rejected.
-- Hash check: each plugin lists a SHA-256 hash, and the downloaded bytes are checked against it. This detects a mismatch with the listing. It does not prove who published the plugin.
-- Optional Ed25519 signature: a new signing key is never trusted automatically. You can pin it only by entering its full fingerprint, obtained from the publisher by another route. A pinned repository that changes key or drops its signature is refused.
-- Unsigned or unpinned repositories are shown as unverified. Tap Add Repository, then you must acknowledge a warning and choose Add Unverified.
-- Imports are immutable and disabled. Saving an edit makes a separate local copy, marked as locally edited, with no inherited publisher trust.
+- Repository: a static JSON file over HTTPS, fetched without cookies, cache, credentials or redirects; invalid, expired or oversized data is rejected. The official repository (https://qtmleap.github.io/Interceptor-Plugins/repository.json) is added after you agree to the data-use notice. No remote catalog request is made before that.
+- Hash check: downloaded bytes are checked against the listed SHA-256. This does not prove who published the plugin.
+- Optional Ed25519 signature: a new signing key is never trusted automatically. You pin it only by entering its full fingerprint.
+- Unsigned or unpinned repositories are shown as unverified and need an extra acknowledgement.
+- Approval applies to one exact content revision. Changed content needs a new approval. Approving or revoking stops capture; reconnect manually.
 
 Test runs
-- Run Synthetic Test runs the script once in an embedded QuickJS engine against an editable synthetic request or response.
-- Any action the script returns is only displayed, labelled "Not sent", and never delivered. If the script returns zero actions, that row need not appear.
-- Each run uses a fresh engine with an 8 MiB VM allocator limit (not a process memory limit) and a cooperative 50 ms time budget the engine checks (not a hard wall-clock limit). No timers; Promise jobs are not run.
+- Run Test executes the script once in an embedded QuickJS engine against synthetic data. Returned actions are displayed and never sent.
 
-Quick test (built-in example; no account, certificate or VPN needed beyond the app's initial consent)
-1. Open Settings > Plugins.
-2. Tap +, choose Create Example Script, then select the new script.
-3. Edit the source and tap Save.
-4. Choose Request or Response, optionally edit the synthetic event and config, then tap Run Synthetic Test.
-5. Check the validated result and, if any action is returned, the "Not sent" label. Try Cancel during a run.
+Quick test
+1. Agree to the data-use notice, then open Settings > Plugins.
+2. Open a package from the official repository and install it.
+3. Read its source, then run a test with synthetic data.
+4. Turn on Enabled and check the approval screen: targets, readable data, body changes, and external destinations with the warning. Cancel or confirm.
 
-Feedback we would like
-- Clarity of the unverified warning, hash wording and fingerprint display.
-- Persistence: save an edit, fully quit and reopen the app, and confirm the script and edit remain. Start Add Repository, cancel, and confirm nothing was added.
-- Errors: invalid JSON in the event or config, a script that loops forever, and a script that returns an invalid result.
-- Layout on iPhone and iPad, Light and Dark, English and Japanese.
-
-Not in this build: running plugins on real traffic, automatic rewriting, and webhook delivery.
+Not in this build: editing plugin source in the app and webhook delivery.
 
 ## Japanese build notes
 
-Interceptor 1.1.0(TestFlightベータ)- テスト内容
+Interceptor 1.1.0（TestFlightベータ）- テスト内容
 
-新機能: プラグイン(設定 > プラグイン)
-小さなJavaScriptを確認・編集・合成データでテストできます。インポート時の実行、ホストのネットワークやファイルAPI、ライブキャプチャはありません。キャプチャしたトラフィックも渡されません。
+プラグイン（設定 > プラグイン）
+プラグインは、リポジトリや読み込んだファイルから追加するJavaScriptです。一覧の確認、ソースの閲覧、合成データでのテスト、実際に取得する通信への使用の承認ができます。インストールや読み込みだけでは通信に対して何も実行しません。
+
+承認したプラグインにできること
+- アプリのパケットトンネル内で、宣言したホスト・メソッド・パス・ステータスに一致する取得中のHTTPS通信にだけ、同意が有効な間のみ実行します。
+- 読み取れるのは、承認画面に表示されたメタデータ、ヘッダー、クエリ、JSON本文だけです。
+- 承認画面に表示されている場合は、リクエストやレスポンスのJSON本文を変更できます。
+- 読み取りを許可した認証情報を含むデータを、外部ホストへ送信できます。送信先はすべてプラグインの`outbound`で宣言する必要があり、承認前に警告とともに表示します。
+  - `Interceptor.send`は、宣言されたURLそのものへ、宣言されたヘッダーだけを付けてGETします。
+  - `fetch`（response.onLeaveのみ）は、宣言されたスキーム・ホスト・ポート・方式（GET/POST/PUT）にだけ接続できます。パス、ヘッダー、JSON本文はスクリプトが決めます。それ以外は拒否し、何も送信しません。
+- 外部通信はHTTPS（443番）で公開アドレスにだけ接続し、リダイレクト、Cookieの保存、保存済み認証情報は使いません。
+- Webhookのアクションは表示するだけで送信しません。ファイルAPIはありません。
 
 信頼
+- 公式リポジトリはデータ利用の説明に同意した後に追加します。同意前にはリモートのカタログ取得を行いません。
 - SHA-256ハッシュで一覧との不一致を検出しますが、公開者は証明されません。
-- Ed25519署名の鍵は自動では信頼されません。別経路で入手したフィンガープリント全体の入力でのみ固定できます。
-- 署名なし・鍵未固定は「リポジトリを追加」後に警告を確認し「未確認のまま追加」を選びます。
-- インポートは変更不可・無効です。保存するとローカル編集済みの別コピーになり、公開者の信頼は引き継がれません。
+- Ed25519署名の鍵は自動では信頼せず、フィンガープリント全体の入力でのみ固定します。署名なし・鍵未固定は追加の確認が必要です。
+- 承認は特定の内容（リビジョン）にのみ適用します。内容が変わると再承認が必要です。承認や取り消しでキャプチャは停止します。
 
-テスト実行
-- 「合成データでテスト」は組み込みQuickJSで1回実行します。
-- 返されたアクションは必ず「未送信」と表示され、送信されません。0件ならその行は不要です。
-- VMアロケータ上限は8 MiB(プロセスのメモリ上限ではない)。50ミリ秒は協調的で、厳密な制限ではありません。
+手順
+1. データ利用の説明に同意し、設定 > プラグインを開く。
+2. 公式リポジトリのパッケージを開いてインストールする。
+3. ソースを確認し、合成データでテストする。
+4. 「有効」をオンにし、承認画面の対象、読み取れるデータ、本文の変更、外部の送信先と警告を確認して、キャンセルまたは承認する。
 
-手順(組み込みサンプル。初回の同意以外にアカウント・証明書・VPNは不要)
-1. 設定 > プラグインを開く。
-2. +を押して「サンプルスクリプトを作成」を選び、できたスクリプトを開く。
-3. ソースを編集して「保存」をタップ。
-4. リクエストかレスポンスを選び、「合成データでテスト」をタップ。
-5. 結果と、アクションがあれば「未送信」を確認。実行中のキャンセルも試す。
-
-確認したい点
-- 警告・ハッシュ説明・フィンガープリントのわかりやすさ。
-- アプリを完全終了して再起動後も編集が残ること。リポジトリ追加をキャンセルして何も追加されないこと。
-- 不正なJSON、無限ループ、不正な結果。
-- iPhone/iPad、ライト/ダーク、英語/日本語の表示。
-
-未対応: 実トラフィックでの実行、自動書き換え、Webhook配信。
+未対応: アプリ内でのソース編集、Webhook配信。
 
 ## Publication evidence
 
 The app declares C617.1 for the catalog file metadata checks inside its own container. The build test requires the bundled QuickJS notice to match the pinned upstream MIT license. Native release and distribution evidence is recorded in `docs/automation/foundation-ledger.md` and the external release artifacts.
 
-Current Apple review considerations: source is visible and locally editable; the VM has no host API bridge and receives synthetic data only. This preview does not add a hosted software catalog, universal links to individual scripts, publisher accounts/content-reporting services, or per-script age gating. Do not claim that those future publication requirements are implemented or that Apple has preapproved this interpretation of Guidelines 2.5.2/4.7. External beta distribution is subject to Apple review.
+Current Apple review considerations: plugin source is visible in the app; scripts are downloaded from repositories the user adds, including the official one, and after per-revision approval they can read and change captured traffic and send it to declared hosts. This build does not add universal links to individual scripts, publisher accounts, content-reporting services or per-script age gating. Do not claim that those are implemented or that Apple has preapproved this interpretation of Guidelines 2.5.2, 4.7 or 5.4. External beta distribution is subject to Apple review.

@@ -14,6 +14,8 @@ import SwiftyLogger
 struct ContentView: View {
     @Environment(\.isFirstLaunch) private var isFirstLaunch: Binding<Bool>
     @EnvironmentObject private var client: Tuberose
+    /// Optional so previews without the plugin controller still render.
+    @Environment(AutomationController.self) private var automation: AutomationController?
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
     @StateObject private var tabNavigationAlignment = TabNavigationAlignment()
@@ -34,6 +36,11 @@ struct ContentView: View {
             }
         }
         .onAppear { stopCaptureIfUnauthorized() }
+        // Plugin startup syncs remote catalogs, so it waits for consent: now, or when consent is granted.
+        .task(id: consentVersion) {
+            guard CaptureAuthorization.isGranted else { return }
+            await automation?.start()
+        }
         .onChange(of: consentVersion) { stopCaptureIfUnauthorized() }
         .onChange(of: scenePhase) {
             if scenePhase == .active {
@@ -46,6 +53,7 @@ struct ContentView: View {
     private func stopCaptureIfUnauthorized() {
         if !CaptureAuthorization.isGranted {
             client.stopVPNTunnel()
+            automation?.cancelStartup()
         }
     }
 

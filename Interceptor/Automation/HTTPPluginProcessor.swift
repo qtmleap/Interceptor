@@ -95,11 +95,12 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                     guard !Task.isCancelled else { return false }
                     return await isAuthorized()
                 }
+                let manifest = run.manifest
                 let output = try await withTaskCancellationHandler {
                     try await executor.runV2(packageJSON: run.packageBytes, hook: run.hook, eventJSON: run.event,
                                              configJSON: run.config)
                     { request in
-                        try await Self.fetch(request, via: transport, isAuthorized: authorization)
+                        try await Self.fetch(request, manifest: manifest, via: transport, isAuthorized: authorization)
                     }
                 } onCancel: { executor.cancel() }
                 guard await isAuthorized() else { throw Failure.revoked }
@@ -114,14 +115,19 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         }
     }
 
-    /// Maps a validated JS fetch onto the direct transport. Policy (public host, 443, headers, JSON body) is
-    /// enforced by `HTTPPluginOutboundRequest.isValid` and the transport itself.
-    private static func fetch(_ request: JavaScriptFetchRequest, via transport: any HTTPPluginOutboundTransport,
+    /// Maps a validated JS fetch onto the direct transport. Only origins and methods the approved manifest declares in
+    /// `outbound` are reachable. Policy (public host, 443, headers, JSON body) is enforced by
+    /// `HTTPPluginOutboundRequest.isValid` and the transport itself.
+    private static func fetch(_ request: JavaScriptFetchRequest, manifest: PluginManifest,
+                              via transport: any HTTPPluginOutboundTransport,
                               isAuthorized: @escaping @Sendable () async -> Bool) async throws -> JavaScriptFetchResponse
     {
         guard PluginOutboundPolicy.isAllowedURL(request.url),
               let components = URLComponents(string: request.url), let host = components.host
         else { throw JavaScriptExecutionError.invalidInput }
+        guard manifest.permitsFetch(method: request.method, url: request.url) else {
+            throw JavaScriptFetchUndeclaredDestination()
+        }
         let path = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
         let outbound = HTTPPluginOutboundRequest(host: host, path: path, headers: request.headers,
                                                  method: request.method, jsonBody: request.body)

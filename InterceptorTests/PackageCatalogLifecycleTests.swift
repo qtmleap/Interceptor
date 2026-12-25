@@ -25,7 +25,9 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let client = try FakeRepositoryClient(snapshot: AutomationFixtures.snapshot(packages: packages), packages: packages)
         let database = try database ?? PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
-                                              clock: { AutomationFixtures.now }, packageCatalog: database, automaticPackageBackfill: automaticPackageBackfill)
+                                              clock: { AutomationFixtures.now }, packageCatalog: database,
+                                              automaticPackageBackfill: automaticPackageBackfill,
+                                              hasCaptureConsent: { true })
         return (controller, store, client, database)
     }
 
@@ -86,7 +88,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let descriptor = DefaultRepository(url: snapshot.url, repositoryID: snapshot.index.id, fingerprint: fingerprint)
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
                                               clock: { AutomationFixtures.now }, defaultRepository: descriptor,
-                                              packageCatalog: database)
+                                              packageCatalog: database, hasCaptureConsent: { true })
         await controller.load()
         let record = try XCTUnwrap(controller.repositories.first)
         guard case .pinned(let pinned) = record.trust else { return XCTFail("default source must retain the bundled pin") }
@@ -353,7 +355,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let database = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
         let store = AutomationStore(fileURL: directory.appendingPathComponent("catalog.json"))
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now },
-                                              defaultRepository: descriptor, packageCatalog: database)
+                                              defaultRepository: descriptor, packageCatalog: database, hasCaptureConsent: { true })
         await controller.start()
         XCTAssertTrue(controller.repositories.isEmpty)
         XCTAssertEqual(client.previewCount, 1)
@@ -382,7 +384,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let database = FailingLifecycleCatalog(base: base)
         database.synchronizeGate = syncGate
         database.gatedSynchronizeCall = 2
-        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database)
+        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database, hasCaptureConsent: { true })
         await controller.load()
         let started = await waitUntil { client.started.contains(old.manifest.id) }
         XCTAssertTrue(started)
@@ -424,7 +426,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         _ = try await store.accept(first, acknowledgeUnverified: true, now: AutomationFixtures.now)
         _ = try await store.accept(second, acknowledgeUnverified: true, now: AutomationFixtures.now)
         let database = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
-        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database)
+        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database, hasCaptureConsent: { true })
         await controller.load()
         let started = await waitUntil { client.started.contains(a.manifest.id) }
         XCTAssertTrue(started)
@@ -440,6 +442,25 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         XCTAssertTrue(secondFinished)
         XCTAssertEqual(client.started.filter { $0 == b.manifest.id }.count, 1)
         XCTAssertTrue(try database.isComplete(second))
+    }
+
+    func testBackfillDoesNotStartWhenConsentIsWithdrawn() async throws {
+        let package = try AutomationFixtures.package(name: "Incomplete Repo")
+        let snapshot = try AutomationFixtures.snapshot(packages: [package])
+        let store = AutomationStore(fileURL: directory.appendingPathComponent("catalog.json"))
+        _ = try await store.accept(snapshot, acknowledgeUnverified: true, now: AutomationFixtures.now)
+        let client = FakeRepositoryClient(snapshot: snapshot, packages: [package])
+        let database = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
+        XCTAssertFalse(try database.isComplete(snapshot))
+
+        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
+                                              clock: { AutomationFixtures.now }, packageCatalog: database,
+                                              hasCaptureConsent: { false })
+        await controller.load()
+        await controller.refreshCatalog()
+        XCTAssertFalse(controller.isBackfillingPackages)
+        XCTAssertEqual(client.packageCount, 0)
+        XCTAssertFalse(try database.isComplete(snapshot))
     }
 
     private func snapshot(packages: [PluginPackage], url: RepositoryURL) throws -> VerifiedSnapshot {

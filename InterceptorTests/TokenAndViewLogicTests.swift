@@ -249,6 +249,17 @@ final class TokenAndViewLogicTests: XCTestCase {
 
     // MARK: - [UT-P1-4] View logic
 
+    func testSensitiveParameterKeysAreMatchedCaseInsensitively() {
+        for key in ["Authorization", "COOKIE", "Set-Cookie", "X-GameWebToken", "_gtoken", "iksm_session",
+                    "super_smash_session", "x-api-key", "Proxy-Authorization"]
+        {
+            XCTAssertTrue(ParameterRow.isSensitive(key: key), key)
+        }
+        for key in ["Content-Type", "User-Agent", "cookie2", "x-authorization-hint", ""] {
+            XCTAssertFalse(ParameterRow.isSensitive(key: key), key)
+        }
+    }
+
     func testRecordsViewSortsNewestFirstWithIDTieBreaker() throws {
         let fixture = try TuberoseFixture(testCase: self)
         let now = Date.now

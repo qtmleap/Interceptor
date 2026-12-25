@@ -94,3 +94,37 @@ struct ScriptTargetsSection: View {
         }
     }
 }
+
+/// Declared external destinations, shown by every approval screen. Approval lets readable data reach these hosts.
+struct ScriptOutboundSection: View {
+    let manifest: PluginManifest
+    let identifierPrefix: String
+
+    var body: some View {
+        if !manifest.outbound.isEmpty {
+            Section {
+                ForEach(manifest.outbound.keys.sorted(), id: \.self) { binding in
+                    if let endpoint = manifest.outbound[binding] {
+                        row(binding, endpoint)
+                    }
+                }
+            } header: { Text("AUTO_APPROVAL_OUTBOUND") } footer: { Text("AUTO_APPROVAL_OUTBOUND_FOOTER") }
+        }
+    }
+
+    private func row(_ binding: String, _ endpoint: PluginOutboundEndpoint) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: binding).font(.headline)
+            Text(verbatim: endpoint.method + " " + endpoint.url).font(.footnote).textSelection(.enabled)
+            LabeledContent("AUTO_APPROVAL_OUTBOUND_HEADERS") {
+                if endpoint.headers.isEmpty {
+                    Text("AUTO_APPROVAL_OUTBOUND_HEADERS_NONE")
+                } else {
+                    Text(verbatim: endpoint.headers.joined(separator: ", "))
+                }
+            }
+            .font(.footnote)
+        }
+        .accessibilityIdentifier("\(identifierPrefix).\(binding)")
+    }
+}

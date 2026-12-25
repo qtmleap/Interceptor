@@ -122,8 +122,17 @@ final class AutomationController {
 
     /// Startup work belongs to the app lifetime, independently of Plugins presentation.
     func start() async {
+        guard hasCaptureConsent() else { return }
         if startupTask == nil { startupTask = Task { await self.load() } }
         await startupTask?.value
+    }
+
+    /// Cancels any in-flight catalog startup or package backfill when consent is withdrawn.
+    func cancelStartup() {
+        startupTask?.cancel()
+        startupTask = nil
+        packageBackfillTask?.cancel()
+        packageBackfillTask = nil
     }
 
     func load() async {
@@ -159,8 +168,12 @@ final class AutomationController {
     }
 
     private func bootstrapDefaultRepository() async throws {
+        try Task.checkCancellation()
+        guard hasCaptureConsent() else { return }
         guard let source = defaultRepository, catalog.record(for: source.url) == nil else { return }
         let snapshot = try await client.preview(url: source.url, now: now)
+        try Task.checkCancellation()
+        guard hasCaptureConsent() else { return }
         _ = try await seedRepository(snapshot, descriptor: source)
         actionError = nil
     }
@@ -744,6 +757,7 @@ final class AutomationController {
     }
 
     private func schedulePackageBackfill() {
+        guard hasCaptureConsent(), !Task.isCancelled else { return }
         guard automaticPackageBackfill, let packageCatalog, let packageSynchronization, packageBackfillTask == nil else { return }
         let pending: [VerifiedSnapshot]
         do {
@@ -759,13 +773,16 @@ final class AutomationController {
         packageBackfillTask = Task { [weak self] in
             guard let self else { return }
             for snapshot in pending {
+                guard !Task.isCancelled, hasCaptureConsent() else { break }
                 let leaseID = UUID()
                 var failure: Error?
                 var didStart = false
                 do {
                     try await packageSynchronization.stage(snapshot, installed: scripts, leaseID: leaseID) {
                         let identity = self.packageBackfillIdentity(snapshot)
-                        guard self.isCurrentPackageSnapshot(snapshot), !self.attemptedPackageBackfills.contains(identity) else { return false }
+                        guard !Task.isCancelled, self.hasCaptureConsent(),
+                              self.isCurrentPackageSnapshot(snapshot),
+                              !self.attemptedPackageBackfills.contains(identity) else { return false }
                         do { if try packageCatalog.isComplete(snapshot) { return false } }
                         catch { throw PackageCatalogStorageFailure(underlying: error) }
                         self.attemptedPackageBackfills.insert(identity)
@@ -789,7 +806,7 @@ final class AutomationController {
             }
             packageBackfillTask = nil
             isBackfillingPackages = false
-            if !Task.isCancelled { schedulePackageBackfill() }
+            if !Task.isCancelled, hasCaptureConsent() { schedulePackageBackfill() }
         }
     }
 

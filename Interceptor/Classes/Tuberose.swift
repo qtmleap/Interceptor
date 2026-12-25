@@ -249,6 +249,12 @@ extension Tuberose {
 
     /// Deletes the capture history and all stored tokens.
     func clearAllCapturedData(in context: ModelContext? = nil) throws {
+        try clearAllHistory(in: context)
+        try clearAllStoredTokens()
+    }
+
+    /// Deletes the capture history only; stored tokens are kept. Nothing is removed if any part fails.
+    func clearAllHistory(in context: ModelContext? = nil) throws {
         let context = context ?? ModelContainer.default.mainContext
         do {
             // Delete the leaves explicitly too: they hold the secrets and may have lost their parent.
@@ -261,7 +267,6 @@ extension Tuberose {
             context.rollback()
             throw error
         }
-        try clearAllStoredTokens()
     }
 
     private static func deleteAll<Model: PersistentModel>(_: Model.Type, in context: ModelContext) throws {

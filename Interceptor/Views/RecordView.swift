@@ -16,24 +16,23 @@ private struct DisclosureIndicator<Label: View>: View {
     @State private var isExpanded: Bool = true
     let label: () -> Label
     let items: [HTTP.Parameter]
+    let isCookieList: Bool
+    @Binding var toast: FeedbackToast?
 
-    init(label: @escaping () -> Label, items: HTTP.Parameters) {
+    init(label: @escaping () -> Label, items: HTTP.Parameters, toast: Binding<FeedbackToast?>, isCookieList: Bool = false) {
         self.label = label
         self.items = items.values
+        self.isCookieList = isCookieList
+        _toast = toast
     }
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded, content: {
             // Identify rows by position: headers such as `Set-Cookie` can repeat verbatim.
             ForEach(Array(items.enumerated()), id: \.offset, content: { _, item in
-                VStack(alignment: .leading, content: {
-                    Text(item.key)
-                    Text(item.value)
-                        .textSelection(.enabled)
-                        .foregroundStyle(.secondary)
-                        .font(.footnote)
-                })
-                .padding(0)
+                ParameterRow(key: item.key, value: item.value, alwaysSensitive: isCookieList) {
+                    toast = FeedbackToast("Copied")
+                }
             })
             .listRowSeparator(.visible)
         }, label: {
@@ -247,6 +246,7 @@ struct RecordView: View {
     let record: Record
     @State private var isExpanded: Bool = true
     @State private var selection: Int = 0
+    @State private var toast: FeedbackToast?
 
     var RequestView: some View {
         List(content: {
@@ -254,18 +254,18 @@ struct RecordView: View {
                 .listRowSeparator(.hidden)
             DisclosureIndicator(label: {
                 SectionTitle("LABEL_RECORD_HEADER")
-            }, items: record.request.headers)
+            }, items: record.request.headers, toast: $toast)
                 .listRowSeparator(.hidden)
             if !record.queries.isEmpty {
                 DisclosureIndicator(label: {
                     SectionTitle("LABEL_RECORD_QUERY")
-                }, items: record.queries)
+                }, items: record.queries, toast: $toast)
                     .listRowSeparator(.hidden)
             }
             if !record.cookies.isEmpty {
                 DisclosureIndicator(label: {
                     SectionTitle("LABEL_RECORD_COOKIE")
-                }, items: record.cookies)
+                }, items: record.cookies, toast: $toast, isCookieList: true)
                     .listRowSeparator(.hidden)
             }
             if let data = record.request.data, !data.isEmpty {
@@ -281,12 +281,12 @@ struct RecordView: View {
                 .listRowSeparator(.hidden)
             DisclosureIndicator(label: {
                 SectionTitle("LABEL_RECORD_HEADER")
-            }, items: record.response.headers)
+            }, items: record.response.headers, toast: $toast)
                 .listRowSeparator(.hidden)
             if !record.response.cookies.isEmpty {
                 DisclosureIndicator(label: {
                     SectionTitle("LABEL_RECORD_SET_COOKIE")
-                }, items: record.response.cookies)
+                }, items: record.response.cookies, toast: $toast, isCookieList: true)
                     .listRowSeparator(.hidden)
             }
             if let data = record.response.data, !data.isEmpty {
@@ -323,6 +323,7 @@ struct RecordView: View {
             })
         })
         .tabViewStyle(.page(indexDisplayMode: .never))
+        .feedbackToast($toast)
         .listStyle(.plain)
         //        .navigationTitle(record.path)
         .navigationBarTitleDisplayMode(.inline)

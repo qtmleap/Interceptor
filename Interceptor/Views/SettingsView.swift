@@ -10,12 +10,14 @@ import LicenseList
 import Mudmouth
 import QuantumLeap
 import SafariServices
-import StoreKit
 import SwiftUI
 import SwiftUIIntrospect
 
 struct SettingsView: View {
-    @Environment(\.requestReview) private var requestReview
+    /// `requestReview()` may silently show nothing, so the explicit button opens the App Store review page.
+    private static let writeReviewURL = URL(string: "https://apps.apple.com/app/id6749347474?action=write-review")
+    @Environment(\.openURL) private var openURL
+    @EnvironmentObject private var client: Tuberose
     @State private var showCaptureSetup = false
     @State private var showDataUse = false
     @State private var showPlugins = false
@@ -49,7 +51,7 @@ struct SettingsView: View {
             QuantumLeap.Version()
         })
         .sheet(isPresented: $showCaptureSetup) {
-            FirstLaunchView(flow: .captureSetup)
+            FirstLaunchView(flow: .captureSetup, startCapture: { try await client.startVPNTunnel() })
                 .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
@@ -74,7 +76,9 @@ struct SettingsView: View {
     private var supportSection: some View {
         Section {
             Button {
-                requestReview()
+                if let url = Self.writeReviewURL {
+                    openURL(url)
+                }
             } label: {
                 Label(systemName: "pencil", color: .green, title: { Text("Rate This App") })
             }
@@ -191,7 +195,8 @@ private struct CaptureSetupPresentationSizing: PresentationSizing {
     }
 }
 
-private struct CaptureSetupSheetSizing: ViewModifier {
+/// Also used by the empty Home screen, which presents the same setup flow.
+struct CaptureSetupSheetSizing: ViewModifier {
     @State private var presentation = SetupPresentationReference()
     @State private var requestedSize: CGSize?
 

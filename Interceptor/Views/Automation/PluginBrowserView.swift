@@ -479,7 +479,7 @@ struct PluginInstalledPackagesView: View {
                             }
                         }
                 }
-                if catalog.isEmpty && model.controller.isLoaded {
+                if catalogRows.isEmpty && model.controller.isLoaded {
                     PluginPackagesEmpty(query: query, installed: true)
                 }
             }

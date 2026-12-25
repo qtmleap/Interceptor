@@ -241,6 +241,24 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertTrue(fixture.storage.local.isEmpty)
     }
 
+    func testClearAllHistoryDeletesHistoryAndKeepsTokens() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let stored = try TokenFixture.token(host: splatoon2)
+        fixture.storage.local[splatoon2] = stored
+        try fixture.insertSplatoon2Record(session: "one")
+        let tuberose = fixture.makeTuberose()
+
+        try tuberose.clearAllHistory(in: fixture.context)
+
+        let verification = ModelContext(fixture.container)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<RecordGroup>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<Record>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<HTTP.Request>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<HTTP.Response>()), 0)
+        XCTAssertEqual(tuberose.tokens, [stored])
+        XCTAssertEqual(fixture.storage.deleteCount, 0)
+    }
+
     func testDeletionFailuresPropagateAfterTryingEveryHost() throws {
         let fixture = try TuberoseFixture(testCase: self)
         let stuck = try TokenFixture.token(host: splatoon3)

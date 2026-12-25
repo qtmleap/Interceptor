@@ -14,8 +14,11 @@ import SwiftyLogger
 
 struct HomeView: View {
     @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var client: Tuberose
     @Query(sort: \RecordGroup.host, order: .forward) private var groups: [RecordGroup]
     @State private var isPresented: Bool = false
+    @State private var showCaptureSetup = false
+    @State private var deletionError: String?
 
     var body: some View {
         List(content: {
@@ -45,9 +48,19 @@ struct HomeView: View {
         .listStyle(.plain)
         .overlay {
             if groups.isEmpty {
-                ContentUnavailableView("EMPTY_REQUESTS_TITLE", systemImage: "tray",
-                                       description: Text("EMPTY_REQUESTS_DESCRIPTION"))
+                emptyState
             }
+        }
+        .sheet(isPresented: $showCaptureSetup) {
+            FirstLaunchView(flow: .captureSetup, startCapture: { try await client.startVPNTunnel() })
+                .tint(Color(uiColor: .systemBlue))
+                .presentationDetents([.large])
+                .modifier(CaptureSetupSheetSizing())
+        }
+        .alert("Unable to Delete", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: deletionError ?? "")
         }
         .navigationTitle(Text("TITLE_HOME"))
         .navigationBarTitleDisplayMode(.inline)
@@ -64,13 +77,7 @@ struct HomeView: View {
                     Button(role: .destructive, action: {
                         // 全削除
                         withAnimation(.spring) {
-                            do {
-                                try modelContext.delete(model: RecordGroup.self)
-                                try modelContext.save()
-                            } catch {
-                                modelContext.rollback()
-                                SwiftyLogger.error("Failed to delete records: \(error)")
-                            }
+                            clearHistory()
                         }
                     }, label: {
                         Text("LABEL_CLEAR")
@@ -81,8 +88,30 @@ struct HomeView: View {
             })
         })
     }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("EMPTY_REQUESTS_TITLE", systemImage: "tray")
+        } description: {
+            Text("EMPTY_REQUESTS_DESCRIPTION")
+        } actions: {
+            Button("Set Up Capture") { showCaptureSetup = true }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("home.captureSetup")
+        }
+    }
+
+    private func clearHistory() {
+        do {
+            try client.clearAllHistory(in: modelContext)
+        } catch {
+            SwiftyLogger.error("Failed to delete records: \(error)")
+            deletionError = error.localizedDescription
+        }
+    }
 }
 
 #Preview {
     HomeView()
+        .environmentObject(Tuberose.default)
 }

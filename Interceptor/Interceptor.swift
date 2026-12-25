@@ -48,7 +48,6 @@ struct Interceptor: App {
                 .environment(automation)
                 .environmentIsFirstLaunch()
                 .modelContainer(ModelContainer.default)
-                .task { await automation.start() }
         }
     }
 }

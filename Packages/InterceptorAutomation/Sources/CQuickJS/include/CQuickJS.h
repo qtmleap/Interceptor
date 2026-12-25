@@ -83,7 +83,8 @@ typedef struct QJSFetchReply QJSFetchReply;
 /// Copies a bounded response (status 100...599, body <= 1 MiB UTF-8). Returns 0 on success.
 int32_t qjs_fetch_reply_set(QJSFetchReply *reply, int32_t status, const uint8_t *body, size_t len);
 
-/// Callback result: 0 success (reply set), 1 network error, 2 abort/cancel/revoked.
+/// Callback result: 0 success (reply set), 1 network error, 2 abort/cancel/revoked,
+/// 3 destination not declared in `manifest.outbound` (nothing was sent).
 typedef int32_t (*QJSFetchCallback)(void *opaque, const uint8_t *request_json, size_t len,
                                     uint32_t timeout_ms, QJSFetchReply *reply);
 
