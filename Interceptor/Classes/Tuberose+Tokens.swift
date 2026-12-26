@@ -136,15 +136,18 @@ extension Tuberose {
                     try (host: host, ids: TokenRecordScanner.recordIDs(of: host, among: ids, in: container, lockURL: historyLockURL))
                 }
             }
-            await tokenKeychain.perform { _ in
+            let failure: (any Error)? = await tokenKeychain.perform { _ in
+                var failure: (any Error)?
                 for (host, ids) in found {
-                    let generation = ledger.generation(forHost: host)
                     // A later deletion has its own list to make, and a list made meanwhile stays.
-                    guard generation == generations[host], ledger.deletionDates[host] == dates[host],
+                    guard ledger.generation(forHost: host) == generations[host], ledger.deletionDates[host] == dates[host],
                           listed[host] != nil || ledger.excludedRecordIDs(forHost: host) == nil else { continue }
-                    ledger.setExcludedRecordIDs(ids.map(\.uuidString), forHost: host, generation: generation)
+                    do { try ledger.setExcludedRecordIDs(ids.map(\.uuidString), forHost: host) } catch { failure = failure ?? error }
                 }
+                return failure
             }
+            // Without its list, a scan could restore the deleted token.
+            if let failure { throw failure }
         }
         return TokenRecordScanner.Exclusions(
             records: ledger.excludedRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
@@ -159,7 +162,10 @@ extension Tuberose {
         let ledger = tokenLedger
         await tokenKeychain.perform { _ in
             for (host, date) in dates where ledger.deletionDates[host] == date {
-                ledger.setExcludedRecordIDs([], forHost: host, generation: ledger.generation(forHost: host))
+                // Should this not be written, the next refresh lists what is recorded by then.
+                do { try ledger.setExcludedRecordIDs([], forHost: host) } catch {
+                    SwiftyLogger.error("Failed to note that no record of \(host) is left: \(error)")
+                }
             }
         }
     }

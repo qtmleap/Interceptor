@@ -140,7 +140,7 @@ final class TokenKeychainWorker {
             var deleted: Set<String> = []
             var firstFailure: (any Error)?
             for host in hosts {
-                let remembered = ledger.journal.entries.digests[host]
+                let remembered = ledger.journal.entries.provisionalDigests[host]
                 // Before the token goes. One that cannot be read is deleted all the same.
                 let stored = try? storage.token(forHost: host)
                 let wasPending = ledger.pendingDeletions.contains(host)

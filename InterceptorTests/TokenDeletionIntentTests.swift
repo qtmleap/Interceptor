@@ -343,7 +343,7 @@ extension TokenDeletionIntentTests {
         let (ledger, host) = (ledger(fixture), splatoon2)
         let wasJournaled = OSAllocatedUnfairLock(initialState: false)
         fixture.storage.onDelete = { _ in
-            let isJournaled = ledger.journal.entries.digests[host] == [TokenRecordScanner.digest(of: stored)]
+            let isJournaled = ledger.journal.entries.provisionalDigests[host] == [TokenRecordScanner.digest(of: stored)]
             wasJournaled.withLock { $0 = isJournaled }
         }
 
@@ -351,6 +351,8 @@ extension TokenDeletionIntentTests {
 
         XCTAssertTrue(wasJournaled.withLock { $0 })
         XCTAssertEqual(ledger.generation(forHost: splatoon2), 1)
+        XCTAssertEqual(ledger.journal.entries.digests[splatoon2], [TokenRecordScanner.digest(of: stored)])
+        XCTAssertEqual(ledger.journal.entries.provisionalDigests, [:])
     }
 
     func testAJournalWithoutGenerationsAndDigestsIsStillRead() throws {
@@ -370,8 +372,9 @@ extension TokenDeletionIntentTests {
         XCTAssertEqual(entries.deleted, [splatoon2: date])
         XCTAssertEqual(entries.generation, [:])
         XCTAssertEqual(entries.digests, [:])
-        // The list an earlier version cached for it still counts.
+        XCTAssertEqual(entries.provisionalDigests, [:])
+        // No list an earlier version cached for it can be told to be made for that deletion.
         fixture.consentStore.set([splatoon2: [String]()], forKey: "ExcludedTokenRecordIDs")
-        XCTAssertEqual(ledger(fixture).excludedRecordIDs(forHost: splatoon2), [])
+        XCTAssertNil(ledger(fixture).excludedRecordIDs(forHost: splatoon2))
     }
 }
