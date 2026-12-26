@@ -103,6 +103,43 @@ final class HistorySnapshotLockTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(outcome.withLock { $0 }).get())
     }
 
+    /// The tunnel waits for the lock by looking for it every 10 ms, and gives up after a while. With batches that are
+    /// slow to save, it only gets in when the deletion leaves the lock free for longer than that.
+    func testAWriterGetsTheLockBetweenTheBatchesOfADeletion() throws {
+        try insert(groups: 20, into: container)
+        let lockURL: URL = lockURL
+        let epochURL = lockURL.appendingPathExtension("epoch")
+        let other = try ModelContainer.open(at: storeURL)
+        let started = DispatchSemaphore(value: 0)
+        let deletion = DispatchGroup()
+        let failure = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+        DispatchQueue.global(qos: .userInitiated).async(group: deletion) {
+            do {
+                // The production pause. The saves are slow while the lock is held, as large ones are.
+                try HistoryEraser.deleteAll(in: other, batchSize: 2, lockURL: lockURL, epochURL: epochURL, save: {
+                    started.signal()
+                    usleep(20_000)
+                    try $0.save()
+                })
+            } catch {
+                failure.withLock { $0 = error }
+            }
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+
+        var acquisitions = 0
+        while deletion.wait(timeout: .now()) == .timedOut {
+            // Far shorter than the deletion, which takes 40 batches of at least 20 ms.
+            try SharedStoreLock.withLock(lockURL: lockURL, timeout: 0.5) {}
+            acquisitions += 1
+            usleep(30_000)
+        }
+
+        XCTAssertNil(failure.withLock { $0.map { "\($0)" } })
+        XCTAssertGreaterThanOrEqual(acquisitions, 5)
+        XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<Record>()), 0)
+    }
+
     /// Another open of the store stands in for the tunnel or for Clear History, which delete while a screen reads.
     func testLoadsDuringADeletionReturnWholeCopiesOrNothing() throws {
         let other = try ModelContainer.open(at: storeURL)

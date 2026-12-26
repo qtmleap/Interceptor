@@ -359,47 +359,7 @@ final class PluginBrowserModel {
         } catch { catalogReadError = error; return [] }
     }
 
-    func catalogEntries(in record: RepositoryRecord, category: PluginBrowserCategory? = nil, query: String = "") -> [IndexEntry] {
-        guard let current = currentRecord(record) else { return [] }
-        let filter: PackageCatalogCategoryFilter = category.map { .category($0.name) } ?? .all
-        return databaseRows(query: query, source: current.url.canonical, category: filter).compactMap { row in
-            current.snapshot?.index.plugins.first { $0.id == row.manifestID }
-        }
-    }
-
-    /// Membership and search are database predicates over the current source projection.
-    func catalogPackages(in record: RepositoryRecord, category: PluginBrowserCategory, query: String = "") -> [PluginBrowserCatalogPackage] {
-        guard let current = currentRecord(record) else { return [] }
-        return projectedPackages(databaseRows(query: query, source: current.url.canonical, category: .category(category.name)))
-    }
-
-    func catalogPackages(query: String = "") -> [PluginBrowserCatalogPackage] {
-        let listed = projectedPackages(databaseRows(query: query, source: nil, category: .all))
-        // A display-store failure must not hide management of an authoritative selection.
-        // Search and source/category membership always remain database operations.
-        guard query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return listed }
-        let returned = Set(listed.map(\.id))
-        let recovery: [PluginBrowserCatalogPackage] = controller.scripts.compactMap { selected in
-            guard case .repository(let url, _) = selected.provenance.origin else { return nil }
-            let family = PluginBrowserFamilyID(selected)
-            guard !returned.contains(family) else { return nil }
-            let record = controller.repositories.first { $0.url == url }
-            let manifest = selected.package.manifest
-            return PluginBrowserCatalogPackage(id: family,
-                entry: record?.snapshot?.index.plugins.first { $0.id == family.manifestID },
-                record: record, installed: selected, name: manifest.name, version: manifest.version,
-                author: manifest.author, summary: manifest.summary)
-        }
-        guard !recovery.isEmpty else { return listed }
-        return (listed + recovery).sorted {
-            let order = $0.name.localizedStandardCompare($1.name)
-            if order != .orderedSame { return order == .orderedAscending }
-            if $0.id.source != $1.id.source { return $0.id.source < $1.id.source }
-            return $0.id.manifestID.uuidString < $1.id.manifestID.uuidString
-        }
-    }
-
-    private func databaseRows(query: String, source: String?, category: PackageCatalogCategoryFilter) -> [PackageCatalogRow] {
+    func databaseRows(query: String, source: String?, category: PackageCatalogCategoryFilter) -> [PackageCatalogRow] {
         _ = controller.packageCatalogRevision
         do {
             guard let database = controller.packageCatalog else { throw PluginBrowserError.catalogUnavailable }
@@ -410,20 +370,7 @@ final class PluginBrowserModel {
         } catch { catalogReadError = error; return [] }
     }
 
-    private func projectedPackages(_ rows: [PackageCatalogRow]) -> [PluginBrowserCatalogPackage] {
-        let records = Dictionary(controller.repositories.map { ($0.url.canonical, $0) }, uniquingKeysWith: { first, _ in first })
-        let selected = Dictionary(controller.scripts.map { (PluginBrowserFamilyID($0), $0) }, uniquingKeysWith: { first, _ in first })
-        return rows.map { row in
-            let record = records[row.source]
-            let family = PluginBrowserFamilyID(source: row.source, manifestID: row.manifestID)
-            return PluginBrowserCatalogPackage(id: family,
-                entry: record?.snapshot?.index.plugins.first { $0.id == row.manifestID },
-                record: record, installed: selected[family],
-                name: row.name, version: row.version, author: row.author, summary: row.summary)
-        }
-    }
-
-    private func currentRecord(_ record: RepositoryRecord) -> RepositoryRecord? {
+    func currentRecord(_ record: RepositoryRecord) -> RepositoryRecord? {
         controller.catalog.record(for: record.url).flatMap { $0.visible ? $0 : nil }
     }
 
@@ -446,17 +393,5 @@ final class PluginBrowserModel {
     private static func matches(_ query: String, name: String, author: String?, summary: String?) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty || [name, author ?? "", summary ?? ""].contains { $0.localizedStandardContains(trimmed) }
-    }
-
-    nonisolated static func targetHosts(_ manifest: PluginManifest) -> [String] {
-        Array(Set(manifest.matches.flatMap(\.hosts) + manifest.subscriptions.flatMap(\.hosts))).sorted()
-    }
-
-    nonisolated static func sourceFiles(in package: PluginPackage) -> [String] {
-        package.manifest.schemaVersion == 2 ? package.sourceFiles.keys.sorted() : ["script.js"]
-    }
-
-    nonisolated static func matchingRules(in manifest: PluginManifest, file: String) -> [PluginBrowserRule] {
-        PluginPackagePresentation.matchingRules(in: manifest, file: file)
     }
 }

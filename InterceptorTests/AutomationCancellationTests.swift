@@ -125,6 +125,53 @@ final class AutomationCancellationTests: XCTestCase {
         XCTAssertFalse(try database.isComplete(sources[1]))
     }
 
+    func testABackfillCancelledByWithdrawalIsRetriedOnceConsentReturns() async throws {
+        try await assertWithdrawnBackfillIsRetried(consentReturnsFirst: false)
+    }
+
+    /// Consent can return while the cancelled download is still ending, when its snapshot still counts as attempted.
+    func testAWithdrawnBackfillStillEndingDoesNotStrandItsSnapshot() async throws {
+        try await assertWithdrawnBackfillIsRetried(consentReturnsFirst: true)
+    }
+
+    private func assertWithdrawnBackfillIsRetried(consentReturnsFirst: Bool) async throws {
+        let package = try AutomationFixtures.package(name: "Interrupted")
+        let sources = try [source("a", packages: [package])]
+        let client = HeldRepositoryClient(snapshots: sources, packages: [package])
+        let consent = SwitchableConsent()
+        let database = try PackageCatalogDatabase(url: directory.appending(path: "PackageCatalog"))
+        client.holdPackages = true
+        let controller = try await makeController(client, sources: sources, consent: consent, packageCatalog: database)
+        let started = await waitUntil { client.fetched == [package.manifest.id] }
+        XCTAssertTrue(started)
+        let first = try XCTUnwrap(controller.packageBackfillTask)
+
+        consent.isGranted = false
+        controller.cancelStartup()
+        if consentReturnsFirst {
+            consent.isGranted = true
+            await controller.start()
+            client.releaseAll()
+            await first.value
+        } else {
+            client.releaseAll()
+            await first.value
+            XCTAssertNil(controller.packageBackfillTask)
+            XCTAssertTrue(controller.packageCatalogBackfillErrors.isEmpty)
+            XCTAssertNil(controller.packageCatalogError)
+            XCTAssertNil(controller.actionError)
+            consent.isGranted = true
+            await controller.start()
+        }
+
+        let retried = await waitUntil { (try? database.isComplete(sources[0])) == true && !controller.isBackfillingPackages }
+        XCTAssertTrue(retried)
+        XCTAssertEqual(client.fetched, [package.manifest.id, package.manifest.id])
+        XCTAssertTrue(controller.packageCatalogBackfillErrors.isEmpty)
+        XCTAssertNil(controller.packageCatalogError)
+        XCTAssertNil(controller.actionError)
+    }
+
     private func makeController(
         _ client: HeldRepositoryClient, sources: [VerifiedSnapshot], consent: SwitchableConsent = SwitchableConsent(),
         packageCatalog: (any PackageCatalogStoring)? = nil,
