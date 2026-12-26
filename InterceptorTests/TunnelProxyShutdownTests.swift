@@ -155,7 +155,11 @@ final class TunnelProxyShutdownTests: XCTestCase, @unchecked Sendable {
 
     /// Suspended between the successful return of the proxy start and the submission of the network settings.
     func testARunOvertakenOnceItsProxyIsUpSubmitsNoSettings() async {
-        enum Interruption: CaseIterable { case none, stop, newerStart, runCancelled, consentWithdrawn }
+        enum Interruption: CaseIterable {
+            case none, stop, newerStart, runCancelled, consentWithdrawn
+            /// While consent is read, which stays granted, and while the admitted settings are being submitted.
+            case stopReadingConsent, newerStartReadingConsent, stopSubmitting
+        }
         for interruption in Interruption.allCases {
             let lifecycle = TunnelLifecycle()
             let proxy = Proxy()
@@ -166,14 +170,21 @@ final class TunnelProxyShutdownTests: XCTestCase, @unchecked Sendable {
                 XCTAssertTrue(lifecycle.attachProxy(ticket, run: run))
                 try await lifecycle.startProxyThenSubmitSettings(
                     ticket, run: run,
-                    requireConsent: { if !consent.withLock({ $0 }) { throw CaptureAuthorization.Failure.consentRequired } },
+                    requireConsent: {
+                        if interruption == .stopReadingConsent { _ = lifecycle.stop {} }
+                        if interruption == .newerStartReadingConsent { _ = lifecycle.start { _ in } }
+                        if !consent.withLock({ $0 }) { throw CaptureAuthorization.Failure.consentRequired }
+                    },
                     startProxy: { proxy.start("A"); await gate.wait() },
-                    submitSettings: { proxy.note("settings A") },
+                    submitSettings: {
+                        proxy.note("settings A")
+                        if interruption == .stopSubmitting { _ = lifecycle.stop {} }
+                    },
                 )
             }
             await proxy.waitFor("start A")
             switch interruption {
-                case .none: break
+                case .none, .stopReadingConsent, .newerStartReadingConsent, .stopSubmitting: break
                 case .stop: _ = lifecycle.stop {}
                 case .newerStart: _ = lifecycle.start { _ in }
                 case .runCancelled: run.cancel()
@@ -182,7 +193,8 @@ final class TunnelProxyShutdownTests: XCTestCase, @unchecked Sendable {
             await gate.open()
             let result = await start.task.result
 
-            XCTAssertEqual(proxy.events.contains("settings A"), interruption == .none, "\(interruption)")
+            let isSubmitted = interruption == .none || interruption == .stopSubmitting
+            XCTAssertEqual(proxy.events.contains("settings A"), isSubmitted, "\(interruption)")
             XCTAssertEqual((try? result.get()) != nil, interruption == .none, "\(interruption)")
             await lifecycle.stop {}?.value
         }

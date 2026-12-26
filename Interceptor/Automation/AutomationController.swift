@@ -398,8 +398,8 @@ final class AutomationController {
             let receipt = try await withInstallation { coordinator in
                 // In the worker, so no suspension separates either call from the publication. Also after a failure,
                 // which can follow a publication that took effect.
-                permits?.noteGrantPublication()
-                defer { permits?.noteGrantPublication() }
+                let publication = permits?.beginGrantPublication()
+                defer { permits?.endGrantPublication(publication) }
                 return try body(coordinator)
             }
             await refreshCatalog()
@@ -645,8 +645,8 @@ final class AutomationController {
             }
             await reconcileActivation(approvals, catalog: current)
             guard storeError == nil, activationError == nil, pendingRevocations.isEmpty else { return }
-            pendingRevocationStore?.noteGrantPublication()
-            defer { pendingRevocationStore?.noteGrantPublication() }
+            let publication = pendingRevocationStore?.beginGrantPublication()
+            defer { pendingRevocationStore?.endGrantPublication(publication) }
             do {
                 activationSnapshot = try await activationStore.activate(revision.package, revisionID: revision.id,
                                                                         expectedGeneration: expectedGeneration)
@@ -683,8 +683,8 @@ final class AutomationController {
             }
         }
         guard let activationStore else { return true }
-        pendingRevocationStore?.noteGrantPublication()
-        defer { pendingRevocationStore?.noteGrantPublication() }
+        let publication = pendingRevocationStore?.beginGrantPublication()
+        defer { pendingRevocationStore?.endGrantPublication(publication) }
         do {
             activationSnapshot = try await activationStore.revoke(revisionID: id)
             clearPendingRevocation(id)

@@ -120,6 +120,51 @@ final class HTTPPluginMixedExecutionTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(sent(transport), ["Bearer ok"])
     }
 
+    /// Runs the phase to the end of its fetch run, and returns what was sent.
+    private func settled(_ callbacks: [String], transport: FetchStubTransport) async throws -> [String] {
+        let harness = try await harness(callbacks, transport: transport)
+        defer { harness.processor.shutdown() }
+        try await leave(harness)
+        await waitUntil { !harness.completions.values.isEmpty && transport.performed.count >= 2 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(harness.completions.values, [.failed], "a run exceeded the budget")
+        return sent(transport)
+    }
+
+    func testTheSynchronousSendsAndTheRunsShareTheActionBudgetOfAPhase() async throws {
+        let transport = FetchStubTransport()
+        let sends = try await settled([
+            Self.send("sync"), Self.fetch("first", then: Self.send("first")), Self.fetch("second", then: Self.send("second")),
+        ], transport: transport)
+
+        XCTAssertEqual(sends.count, 2)
+        XCTAssertTrue(sends.contains("Bearer sync"))
+        XCTAssertEqual(transport.fetched.map(\.path).sorted(), ["/first", "/second"])
+    }
+
+    func testSeveralRunsShareTheActionBudgetOfAPhase() async throws {
+        let transport = FetchStubTransport { $0.path == "/fail" ? .failed : .response(status: 200, body: Data()) }
+        let sends = try await settled([
+            Self.fetch("fail", then: Self.send("failed")), Self.fetch("first", then: Self.send("first")),
+            Self.fetch("second", then: Self.send("second")), Self.fetch("third", then: Self.send("third")),
+        ], transport: transport)
+
+        XCTAssertEqual(sends.count, 2)
+        XCTAssertFalse(sends.contains("Bearer failed"))
+        XCTAssertEqual(transport.fetched.count, 4, "a run over the budget does not stop the others")
+    }
+
+    /// Whichever runs first: a run that does not fit sends none of its own, and leaves the room to one that does.
+    func testARunThatDoesNotFitTheRestOfTheBudgetSpendsNoneOfIt() async throws {
+        let transport = FetchStubTransport()
+        let sends = try await settled([
+            Self.send("sync"), Self.fetch("two", then: Self.send("two") + Self.send("two")),
+            Self.fetch("one", then: Self.send("one")),
+        ], transport: transport)
+
+        XCTAssertEqual(sends, ["Bearer one", "Bearer sync"])
+    }
+
     func testAWithdrawnConsentOrAChangedGenerationStopsTheRemainingRuns() async throws {
         for isConsentWithdrawn in [true, false] {
             let consent = OSAllocatedUnfairLock(initialState: true)

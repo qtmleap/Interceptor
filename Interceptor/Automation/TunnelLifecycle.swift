@@ -69,15 +69,26 @@ final class TunnelLifecycle: @unchecked Sendable {
     }
 
     /// Starts the proxy of the run of `ticket`, then submits its network settings, unless the run was stopped, replaced
-    /// or cancelled, or consent was withdrawn, while the proxy started. Throws instead of submitting then.
+    /// or cancelled, or consent was withdrawn, before the submission was admitted. Throws instead of submitting then.
+    /// One overtaken after that throws too, for the caller to clear what it submitted; being part of the start, it is
+    /// over before the cleanup of a stop, or a newer start, begins.
     func startProxyThenSubmitSettings(
         _ ticket: UUID, run: MITMRunHandle, isolation _: isolated (any Actor)? = #isolation,
         requireConsent: () throws -> Void, startProxy: () async throws -> Void, submitSettings: () async throws -> Void,
     ) async throws {
         try await startProxy()
-        guard isCurrent(ticket), !run.isCancelled else { throw CancellationError() }
-        try requireConsent()
+        try admitSettingsSubmission(ticket, run: run, requireConsent: requireConsent)
         try await submitSettings()
+        guard isCurrent(ticket), !run.isCancelled else { throw CancellationError() }
+    }
+
+    /// The last gate before the settings are submitted. Consent is read first, and then the ticket under the lock that a
+    /// stop or a newer start invalidates it with, so that one arriving while consent is read is seen. Not read under the
+    /// lock, which is not recursive and runs no foreign code.
+    private func admitSettingsSubmission(_ ticket: UUID, run: MITMRunHandle, requireConsent: () throws -> Void) throws {
+        try requireConsent()
+        lock.lock(); defer { lock.unlock() }
+        guard current == ticket, !run.isCancelled else { throw CancellationError() }
     }
 
     struct Start: Sendable {

@@ -10,7 +10,7 @@ extension HTTPPluginProcessor {
         var intents: [AttributedIntent] = []
         /// response.leave evaluations: built under the permit, run only after it is released.
         var deferred: [DeferredRun] = []
-        /// Revisions whose mutation is part of `body`.
+        /// Revisions whose mutation is part of `body`, or was read by the work left to do.
         var contributors: Set<String> = []
     }
 
@@ -18,6 +18,12 @@ extension HTTPPluginProcessor {
     struct AttributedIntent: Sendable {
         let revisionID: String
         let intent: PluginOutboundIntent
+        /// Revisions whose mutations were in what its plugin read, so it stands only while they do.
+        var inputs: Set<String> = []
+
+        var revisions: Set<String> {
+            inputs.union([revisionID])
+        }
     }
 
     struct DeferredRun: Sendable {

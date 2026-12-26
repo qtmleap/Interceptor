@@ -12,6 +12,12 @@ struct PendingRevocationStore: Sendable {
     static let writeFailedKey = "pendingRevocationWriteFailed"
     private static let recordStampKey = "pendingRevocationRecordStamp"
     private static let grantStampKey = "pendingRevocationGrantStamp"
+    /// The publications of grants under way: token to the end of its lease, in seconds since 1970.
+    private static let publicationsKey = "pendingRevocationGrantPublications"
+    /// How long a publication that never ended, as after a crash, keeps the permits closed.
+    static let publicationLease: TimeInterval = 15
+    /// Writers in this process change the publications one at a time. Only the app publishes grants.
+    private static let publicationLock = NSLock()
 
     /// `nil` without an App Group container, where nothing can be read or written. Asked on every use, because the
     /// container can become reachable after launch.
@@ -22,17 +28,23 @@ struct PendingRevocationStore: Sendable {
     private let resolveFileURL: @Sendable () -> URL?
     /// App Group defaults, so the tunnel sees the flag. `UserDefaults` is thread-safe but not annotated `Sendable`.
     private nonisolated(unsafe) let defaults: UserDefaults
+    /// Wall clock, as the leases are read by another process.
+    private let now: @Sendable () -> Date
 
-    init(fileURL: URL, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard) {
-        self.init(resolvingFileURL: { fileURL }, defaults: defaults)
+    init(fileURL: URL, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
+         now: @escaping @Sendable () -> Date = { Date() })
+    {
+        self.init(resolvingFileURL: { fileURL }, defaults: defaults, now: now)
     }
 
     init(
         resolvingFileURL: @escaping @Sendable () -> URL?,
         defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
+        now: @escaping @Sendable () -> Date = { Date() },
     ) {
         resolveFileURL = resolvingFileURL
         self.defaults = defaults
+        self.now = now
     }
 
     var hasWriteFailure: Bool {
@@ -42,6 +54,7 @@ struct PendingRevocationStore: Sendable {
     /// Only for a caller that has settled every revocation and persisted the result.
     func clearWriteFailure() {
         defaults.removeObject(forKey: Self.writeFailedKey)
+        defaults.synchronize()
     }
 
     /// Changes whenever a revocation is recorded or carried out, or a write fails, and stays changed once that is
@@ -53,18 +66,58 @@ struct PendingRevocationStore: Sendable {
 
     private func noteRecord() {
         defaults.set(UUID().uuidString, forKey: Self.recordStampKey)
+        defaults.synchronize()
     }
 
     /// What a send permit compares across its suspensions: changes with `recordStamp`, and with every publication of
-    /// grants. Reads no file.
-    var permitStamp: String {
-        "\(recordStamp ?? "")/\(defaults.string(forKey: Self.grantStampKey) ?? "")"
+    /// grants. `nil` while one is under way, when no permit may be issued or honored. Reads no file.
+    var permitStamp: String? {
+        // Read first, so that a publication beginning in between is still seen.
+        let stamp = "\(recordStamp ?? "")/\(defaults.string(forKey: Self.grantStampKey) ?? "")"
+        return isGrantPublicationInProgress ? nil : stamp
     }
 
-    /// Called right before and right after grants are published, which closes the permits taken until then. Separate from
-    /// `recordStamp`, as nothing is revoked: Auto Connect is not called off and no revision is listed.
-    func noteGrantPublication() {
+    var isGrantPublicationInProgress: Bool {
+        let time = now().timeIntervalSince1970
+        return publications.values.contains { $0 > time }
+    }
+
+    private var publications: [String: Double] {
+        defaults.dictionary(forKey: Self.publicationsKey) as? [String: Double] ?? [:]
+    }
+
+    /// Called right before grants are published: until `endGrantPublication`, or the lease runs out, every permit is
+    /// closed, as is every one taken before. Separate from `recordStamp`, as nothing is revoked: Auto Connect is not
+    /// called off and no revision is listed.
+    func beginGrantPublication() -> UUID {
+        let token = UUID()
+        // The token before the stamp, so that whoever reads the new stamp also sees the publication.
+        updatePublications { $0[token.uuidString] = now().timeIntervalSince1970 + Self.publicationLease }
+        noteGrantStamp()
+        return token
+    }
+
+    /// Called right after, also when the publication failed. Ends that publication only, not an overlapping one.
+    func endGrantPublication(_ token: UUID?) {
+        guard let token else { return }
+        // The stamp before the token, so that no permit is issued in between with the stamp of the publication.
+        noteGrantStamp()
+        updatePublications { $0[token.uuidString] = nil }
+    }
+
+    private func noteGrantStamp() {
         defaults.set(UUID().uuidString, forKey: Self.grantStampKey)
+        defaults.synchronize()
+    }
+
+    private func updatePublications(_ change: (inout [String: Double]) -> Void) {
+        Self.publicationLock.withLock {
+            let time = now().timeIntervalSince1970
+            var active = publications.filter { $0.value > time }
+            change(&active)
+            defaults.set(active, forKey: Self.publicationsKey)
+            defaults.synchronize()
+        }
     }
 
     static var shared: PendingRevocationStore {

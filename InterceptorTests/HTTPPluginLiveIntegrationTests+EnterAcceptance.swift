@@ -164,6 +164,103 @@ extension HTTPPluginLiveIntegrationTests {
         }
     }
 
+    /// Recorded once every asynchronous check has succeeded, so only the synchronous one on the event loop can see it.
+    func testARevocationRecordedAfterTheLastAsynchronousCheckDiscardsTheReplacementAndTheSends() async throws {
+        let suite = "InterceptorTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        for phase in Self.enterPhases {
+            for sends in [true, false] {
+                for isRecorded in [false, true] {
+                    let label = "\(phase) sends: \(sends) recorded: \(isRecorded)"
+                    let url = directory.appendingPathComponent("\(UUID().uuidString).pending.json")
+                    let pending = PendingRevocationStore(fileURL: url, defaults: defaults)
+                    let revisionID = LiveLocked<String?>(nil)
+                    let checked = FetchFlag()
+                    let transport = FetchStubTransport()
+                    let package = try effectsPackage(phase, growsBody: false, sends: sends)
+                    try await withNetwork(package: package, outboundTransport: transport,
+                                          isRevocationPending: { revisionID.value = $0; return pending.blocks($0) },
+                                          revocationStamp: { pending.permitStamp })
+                    { network in
+                        network.processor.afterResultAuthorized.value = { checkedPhase in
+                            // A response case passes through its request phase first.
+                            guard checkedPhase == phase else { return }
+                            checked.set()
+                            if isRecorded, let id = revisionID.value {
+                                try? pending.insert(id)
+                            }
+                        }
+                        let result = await Task { try await network.roundTrip(path: "/effects") }.result
+                        XCTAssertTrue(checked.value, label)
+                        for _ in 0 ..< 200 where !isRecorded && sends && transport.performed.isEmpty {
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        try await Task.sleep(for: .milliseconds(300))
+                        XCTAssertEqual(transport.performed.count, !isRecorded && sends ? 1 : 0, label)
+                        if isRecorded {
+                            XCTAssertThrowsError(try result.get(), label)
+                            XCTAssertEqual(network.originRequests.value.count, phase == .requestEnter ? 0 : 1, label)
+                        } else {
+                            try assertForwarded(phase, network: network, response: result.get(), isMutated: true, label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The second plugin reads what the first wrote, sends because of it and restores the original, so no replacement is
+    /// left to carry the first one's part in that send.
+    func testASendDerivedFromARestoredMutationStandsOnlyWhileItsContributorDoes() async throws {
+        enum Revocation: CaseIterable { case none, beforeTheFinalCheck, beforeTheAcceptance }
+        // The same for both, as it does not matter which of them runs first.
+        let callback = "if(r.body.accessToken==='changed'){r.body.accessToken='token';"
+            + "Interceptor.send('profile',{headers:{authorization:'Bearer derived'}});}else{r.body.accessToken='changed';}"
+        let suite = "InterceptorTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        for revocation in Revocation.allCases {
+            let packages = try (0 ..< 2).map { _ in try OutboundAppFixtures.package(callback: callback, phase: "onEnter") }
+            let url = directory.appendingPathComponent("\(UUID().uuidString).json")
+            let (store, revisions) = try await AutomationFixtures.activationContext(packages: packages, activationURL: url)
+            var snapshot = try await store.snapshot()
+            for revision in revisions {
+                snapshot = try await store.activate(revision.package, revisionID: revision.id, expectedGeneration: snapshot.generation)
+            }
+            let contributor = try XCTUnwrap(snapshot.revisions.first).revisionID
+            let pending = PendingRevocationStore(fileURL: url.appendingPathExtension("pending"), defaults: defaults)
+            let transport = FetchStubTransport()
+            let processor = HTTPPluginProcessor(store: store, snapshot: snapshot, hasCaptureConsent: { true },
+                                                outboundTransport: transport, isRevocationPending: { pending.blocks($0) },
+                                                revocationStamp: { pending.permitStamp })
+            defer { processor.shutdown() }
+            let request = HTTPPluginRequest(id: UUID(), method: "GET", host: "api.example.com", path: "/credentials",
+                                            headers: [:], body: Data())
+            let response = HTTPPluginResponse(status: 200, headers: [:], body: Data(#"{"accessToken":"token"}"#.utf8))
+            let result = try await processor.processEnter(.responseEnter, request: request, response: response)
+            XCTAssertNil(result.body, "\(revocation): the original stays on the wire")
+
+            if revocation != .none {
+                try pending.insert(contributor)
+            }
+            if revocation != .beforeTheAcceptance {
+                let isAuthorized = await result.isAuthorized?()
+                XCTAssertEqual(isAuthorized, revocation == .none, "\(revocation)")
+                XCTAssertEqual(result.isStillValid?(), revocation == .none, "\(revocation)")
+            }
+            // Also for a result that was taken before the revocation was seen.
+            if revocation != .beforeTheFinalCheck {
+                try XCTUnwrap(result.onAccept)()
+                for _ in 0 ..< 200 where revocation == .none && transport.performed.isEmpty {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try await Task.sleep(for: .milliseconds(200))
+                XCTAssertEqual(transport.performed.count, revocation == .none ? 1 : 0, "\(revocation)")
+            }
+        }
+    }
+
     /// `onAccept` runs off the event loop, so it can come after a shutdown, a withdrawn consent or a revocation.
     func testAnAcceptanceThatComesTooLateSendsNothing() async throws {
         enum Change: CaseIterable { case none, shutdown, consentWithdrawn, revocationListed }

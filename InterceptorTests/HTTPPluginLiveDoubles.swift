@@ -89,6 +89,8 @@ final class WitnessingProcessor: HTTPPluginProcessing, @unchecked Sendable {
 
     let records = LiveLocked<[PhaseWitness]>([])
     let hold = LiveLocked<FinalCheckHold?>(nil)
+    /// Runs once a result's own check has succeeded: the last asynchronous one before the event loop applies it.
+    let afterResultAuthorized = LiveLocked<(@Sendable (HTTPPluginPhase) -> Void)?>(nil)
     private let delegate: HTTPPluginProcessor
     private let afterSuccess: @Sendable (HTTPPluginPhase) async throws -> Void
     func matches(_ request: HTTPPluginRequest) -> Bool {
@@ -114,13 +116,22 @@ final class WitnessingProcessor: HTTPPluginProcessing, @unchecked Sendable {
     {
         // The transport cancels a phase it abandons. A held one finishes nevertheless, so that there is a result to discard.
         let isShielded = hold.value?.phase == phase
-        let result = try await witness(phase, request: request, response: response) {
+        var result = try await witness(phase, request: request, response: response) {
             guard isShielded else { return try await delegate.processEnter(phase, request: request, response: response) }
             return try await Task { [delegate] in
                 try await delegate.processEnter(phase, request: request, response: response)
             }.value
         }
         hold.value?.phaseReturned(phase)
+        if let then = afterResultAuthorized.value, let isAuthorized = result.isAuthorized {
+            result.isAuthorized = {
+                let answer = await isAuthorized()
+                if answer {
+                    then(phase)
+                }
+                return answer
+            }
+        }
         return result
     }
 

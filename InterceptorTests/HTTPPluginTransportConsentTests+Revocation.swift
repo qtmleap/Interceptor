@@ -148,9 +148,20 @@ extension HTTPPluginTransportConsentTests {
         }
     }
 
+    /// The permit is taken after the app began to publish and while the grants on disk are still the old ones.
+    func testAPermitTakenBetweenTheFirstStampAndThePublicationKeepsASendAndAFetchFromBeingWritten() async throws {
+        for operation in Hook.allCases {
+            for change in GrantChange.allCases {
+                try await published(change, during: operation, isPermitTakenDuringPublication: true)
+            }
+        }
+    }
+
     private enum GrantChange: CaseIterable { case deactivation, deletion, replacement }
 
-    private func published(_ change: GrantChange, during operation: Hook) async throws {
+    private func published(_ change: GrantChange, during operation: Hook,
+                           isPermitTakenDuringPublication: Bool = false) async throws
+    {
         let label = "\(operation) \(change)"
         let directory = URL.temporaryDirectory.appending(path: "TransportPublication-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -174,7 +185,7 @@ extension HTTPPluginTransportConsentTests {
         let update = InstallationRequest(package: next, snapshot: second, expectedSourceGeneration: record.generation,
                                          operation: .add)
         let pending = PendingRevocationStore(fileURL: directory.appending(path: "pending.json"), defaults: defaults)
-        let holding = PublicationHold(base: coordinator)
+        let holding = PublicationHold(base: coordinator, isHeldBeforePublishing: isPermitTakenDuringPublication)
         let controller = await AutomationController(
             store: catalog, client: FakeRepositoryClient(snapshot: second, packages: [next]), executor: FakeScriptRunner(),
             clock: { now }, installationCoordinator: holding, pendingRevocationStore: pending,
@@ -215,23 +226,27 @@ extension HTTPPluginTransportConsentTests {
             let request = HTTPPluginRequest(id: UUID(), method: "GET", host: "api.example.com", path: "/credentials",
                                             headers: [:], body: Data())
             let response = HTTPPluginResponse(status: 200, headers: [:], body: Data(#"{"accessToken":"token"}"#.utf8))
-            _ = try await processor.process(.responseLeave, request: request, response: response)
-            await fulfillment(of: [pause.reached], timeout: 5)
+            if !isPermitTakenDuringPublication {
+                _ = try await processor.process(.responseLeave, request: request, response: response)
+                await fulfillment(of: [pause.reached], timeout: 5)
+            }
             let recorded = pending.recordStamp
             let approval = InstallationApproval(packageBytes: next.bytes, expectedGrantGeneration: snapshot.generation)
             let selectionGeneration = state.selectionGeneration
             let mutation = Task { @MainActor in
-                switch change {
-                    case .deactivation: await controller.revokeActivation(id: revisionID)
-                    case .deletion: await controller.deleteScript(id: revisionID)
-                    case .replacement:
-                        _ = try? await controller.commitInstallationUpdate(
-                            update, baseRevisionID: revisionID,
-                            expectedSelectionGeneration: selectionGeneration, approval: approval,
-                        )
-                }
+                await apply(change, to: revisionID, of: controller, offering: update,
+                            selectionGeneration: selectionGeneration, approval: approval)
+            }
+            if isPermitTakenDuringPublication {
+                await fulfillment(of: [holding.publishing], timeout: 5)
+                let unpublished = try await store.snapshot()
+                XCTAssertTrue(unpublished.contains(revisionID: revisionID), label)
+                _ = try await processor.process(.responseLeave, request: request, response: response)
+                await fulfillment(of: [pause.reached], timeout: 5)
+                holding.publish()
             }
             await fulfillment(of: [holding.published], timeout: 5)
+            XCTAssertTrue(pending.isGrantPublicationInProgress, label)
             let published = try await store.snapshot()
             XCTAssertFalse(published.contains(revisionID: revisionID), label)
             XCTAssertEqual(pending.recordStamp, recorded, "\(label): Auto Connect is not called off")
@@ -241,9 +256,25 @@ extension HTTPPluginTransportConsentTests {
             holding.release()
             await mutation.value
         }
+        XCTAssertFalse(pending.isGrantPublicationInProgress, label)
         XCTAssertEqual(bytes, 0, label)
         XCTAssertEqual(sends.withLock { $0 }, operation == .send ? [.rejected] : [], label)
         XCTAssertEqual(fetches.values, operation == .fetch ? [.failed] : [], label)
+    }
+
+    @MainActor
+    private func apply(_ change: GrantChange, to revisionID: String, of controller: AutomationController,
+                       offering update: InstallationRequest, selectionGeneration: UUID, approval: InstallationApproval) async
+    {
+        switch change {
+            case .deactivation: await controller.revokeActivation(id: revisionID)
+            case .deletion: await controller.deleteScript(id: revisionID)
+            case .replacement:
+                _ = try? await controller.commitInstallationUpdate(
+                    update, baseRevisionID: revisionID,
+                    expectedSelectionGeneration: selectionGeneration, approval: approval,
+                )
+        }
     }
 }
 
@@ -268,14 +299,29 @@ extension HTTPPluginTransportConsentTests {
     }
 }
 
-/// Holds a grant change after its durable publication and before the app has the receipt.
+/// Holds a grant change after its durable publication and before the app has the receipt, and if asked, before the
+/// publication as well.
 private final class PublicationHold: InstallationCoordinating {
+    let publishing = XCTestExpectation(description: "about to publish")
     let published = XCTestExpectation(description: "published")
     private let base: InstallationCoordinator
+    private let isHeldBeforePublishing: Bool
+    private let proceeding = DispatchSemaphore(value: 0)
     private let resumed = DispatchSemaphore(value: 0)
 
-    init(base: InstallationCoordinator) {
+    init(base: InstallationCoordinator, isHeldBeforePublishing: Bool) {
         self.base = base
+        self.isHeldBeforePublishing = isHeldBeforePublishing
+    }
+
+    func publish() {
+        proceeding.signal()
+    }
+
+    private func holdBeforePublishing() {
+        guard isHeldBeforePublishing else { return }
+        publishing.fulfill()
+        _ = proceeding.wait(timeout: .now() + 10)
     }
 
     func release() {
@@ -309,17 +355,20 @@ private final class PublicationHold: InstallationCoordinating {
     }
 
     func deactivate(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
-        try hold(base.deactivate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration))
+        holdBeforePublishing()
+        return try hold(base.deactivate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration))
     }
 
     func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
-        try hold(base.delete(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration))
+        holdBeforePublishing()
+        return try hold(base.delete(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration))
     }
 
     func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID,
                 approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState
     {
-        try hold(base.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration,
-                             approval: approval, now: now, captureConsent: captureConsent))
+        holdBeforePublishing()
+        return try hold(base.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration,
+                                    approval: approval, now: now, captureConsent: captureConsent))
     }
 }

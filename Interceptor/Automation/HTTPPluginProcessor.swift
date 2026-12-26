@@ -17,6 +17,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     /// Cleared by `shutdown`, or once the grants are seen to differ from `snapshot`, for the checks that cannot suspend.
     private let isOpen: OSAllocatedUnfairLock<Bool>
     private let isRevocationPending: @Sendable (String) -> Bool
+    /// Changes with every revocation and grant publication; `nil` while a publication is under way.
     private let revocationStamp: @Sendable () -> String?
     /// Revisions seen listed as revoked, for the check on the transport's event loop, which must not read the list.
     private let revoked = OSAllocatedUnfairLock(initialState: Set<String>())
@@ -32,7 +33,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
          outboundObserver: HTTPPluginOutboundDispatcher.Observer? = nil,
          fetchObserver: HTTPPluginFetchDispatcher.Observer? = nil,
          isRevocationPending: @escaping @Sendable (String) -> Bool = { _ in false },
-         revocationStamp: @escaping @Sendable () -> String? = { nil },
+         revocationStamp: @escaping @Sendable () -> String? = { "" },
          diagnostics: PluginDiagnosticsRecorder? = nil)
     {
         self.store = store
@@ -94,19 +95,21 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     /// The synchronous part of `isAuthorized(_:)`, asked where the bytes leave. Take it before the asynchronous checks
-    /// that precede a send: a revocation published after them then changes the stamp.
+    /// that precede a send: a revocation published after them then changes the stamp. Without a stamp, while grants are
+    /// being published, the permit never allows: the grants read for it may still be the old ones.
     private func permit(for revisionIDs: Set<String>) -> @Sendable () -> Bool {
-        let stamp = revocationStamp()
+        guard let stamp = revocationStamp() else { return { false } }
         return { [revoked, revocationStamp] in
             revocationStamp() == stamp && revoked.withLock { $0.isDisjoint(with: revisionIDs) }
         }
     }
 
-    /// Each intent rechecks its own revision until its bytes leave.
+    /// Each intent rechecks its own revision, and those it derives from, until its bytes leave.
     private func submit(_ intents: [AttributedIntent]) {
         for item in intents {
-            let isPermitted = permit(for: [item.revisionID])
-            outbound.submit([item.intent], isPermitted: isPermitted) { [self] in await isAuthorized([item.revisionID]) }
+            let revisions = item.revisions
+            let isPermitted = permit(for: revisions)
+            outbound.submit([item.intent], isPermitted: isPermitted) { [self] in await isAuthorized(revisions) }
         }
     }
 
@@ -131,10 +134,12 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
 
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.
     /// Each revision's sends leave as soon as its own run succeeds, and its failure does not stop the others.
-    private func submitDeferred(_ runs: [DeferredRun], host: String) {
+    /// `budget` is what the synchronous sends of the phase left of its actions, which the runs share.
+    private func submitDeferred(_ runs: [DeferredRun], host: String, budget: Int) {
         let subjects = runs.map { PluginDiagnosticSubject(host: host, pluginID: $0.revisionID) }
         fetchDispatcher.submit(subjects: subjects) { [self] report in
             var failure: (any Error)?
+            var remaining = budget
             for run in runs where !isRevoked(run.revisionID) {
                 let subject = PluginDiagnosticSubject(host: host, pluginID: run.revisionID)
                 do {
@@ -142,6 +147,9 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                     // The complete result is validated before any send; `evaluate` rechecks authorization last.
                     try await evaluate(run, intents: &intents)
                     try Task.checkCancellation()
+                    // All of a run's sends or none of them; a run that does not fit spends nothing.
+                    guard intents.count <= remaining else { throw Failure.invalidResult }
+                    remaining -= intents.count
                     submit(intents)
                     report(subject, nil)
                 } catch {
@@ -214,18 +222,23 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         // The complete phase, including every result and mutation, is validated before any send.
         // No networking is awaited while a phase or VM permit is held.
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
+        let involved = result.contributors.union(result.intents.flatMap(\.revisions)).union(result.deferred.map(\.revisionID))
+        // Taken before the asynchronous checks, so that whatever is recorded or published after them changes the stamp.
+        let isPermitted = permit(for: involved)
         let authorized = await isAuthorized(result.contributors)
         // Cancelled during that wait: the phase is discarded, so none of its work may start.
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
         guard authorized else { throw Failure.revoked }
         // Asked again by the transport right before it applies the result, as a pending revocation changes no grant.
-        let involved = result.contributors.union(result.intents.map(\.revisionID)).union(result.deferred.map(\.revisionID))
         let isStillAuthorized: @Sendable () async -> Bool = { [self] in await isAuthorized(involved) }
+        // And then on its event loop, where nothing may wait or read a file.
+        let isStillValid: @Sendable () -> Bool = { [self] in mayContinue && isPermitted() }
         guard !result.intents.isEmpty || !result.deferred.isEmpty else {
-            return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized, onAccept: nil)
+            return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized, isStillValid: isStillValid,
+                                         onAccept: nil)
         }
         let host = request.host
-        return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized,
+        return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized, isStillValid: isStillValid,
                                      onAccept: { [self] in commit(result, host: host) })
     }
 
@@ -234,9 +247,10 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     private func commit(_ result: PhaseResult, host: String) {
         guard mayContinue else { return }
         // Already validated, so they do not wait on, or depend on, the deferred runs of other revisions.
-        submit(result.intents.filter { !isRevoked($0.revisionID) })
+        submit(result.intents.filter { !$0.revisions.contains(where: isRevoked) })
         if !result.deferred.isEmpty {
-            submitDeferred(result.deferred, host: host)
+            let budget = max(0, JavaScriptLimits.maxActions - result.intents.count)
+            submitDeferred(result.deferred, host: host, budget: budget)
         }
     }
 
@@ -283,7 +297,12 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
             guard await isAuthorized() else { throw Failure.revoked }
             // Revoked while it ran: nothing it produced is used.
             guard !isRevoked(approved.revisionID) else { continue }
+            let earlier = intents.count
             let fields = try Self.validate(output: output, manifest: manifest, revisionID: approved.revisionID, intents: &intents)
+            // Its plugin read what the revisions before it wrote.
+            for index in earlier ..< intents.count {
+                intents[index].inputs = contributors
+            }
             if let mutation = fields["mutation"] {
                 guard isEnter, manifest.read.body == .json,
                       isResponse ? manifest.writeResponseBody : manifest.writeRequestBody,
@@ -300,7 +319,11 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         // An earlier mutation cannot be taken back out of the body, so its revocation fails the phase.
         guard await isAuthorized(contributors) else { throw Failure.revoked }
         guard isEnter, !contributors.isEmpty else { return PhaseResult(intents: intents, deferred: deferred) }
-        guard try JSONValue(parsing: body) != JSONValue(parsing: original) else { return PhaseResult(intents: intents) }
+        guard try JSONValue(parsing: body) != JSONValue(parsing: original) else {
+            // Nothing to replace, but what is left to do may derive from what the contributors wrote.
+            let hasWork = !intents.isEmpty || !deferred.isEmpty
+            return PhaseResult(intents: intents, deferred: deferred, contributors: hasWork ? contributors : [])
+        }
         return PhaseResult(body: body, intents: intents, contributors: contributors)
     }
 }
