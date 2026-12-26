@@ -233,6 +233,58 @@ final class InstallationFencingTests: AutomationTestCase {
         XCTAssertEqual(try Data(contentsOf: shared(f)), before)
     }
 
+    /// As on expiry of background time: the wait ends at once and the lock is never taken.
+    func testCancellingAWaitForTheCatalogLockEndsItWithoutRunningTheTransaction() async throws {
+        let f = tempFile(), p = try package()
+        let c = coordinator(f, Lapse())
+        var state = try await installed(p, file: f, c)
+        state = try c.activate(revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
+                               approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation),
+                               captureConsent: { true })
+        let (id, selection) = (state.installed[0].id, state.selectionGeneration)
+        let before = try Data(contentsOf: shared(f))
+        let held = open(f.appendingPathExtension("lock").path, O_RDWR | O_CREAT, 0o600)
+        XCTAssertGreaterThanOrEqual(held, 0)
+        defer { close(held) }
+        XCTAssertEqual(flock(held, LOCK_EX | LOCK_NB), 0)
+
+        let worker = Task.detached { try c.deactivate(revisionID: id, expectedSelectionGeneration: selection) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        worker.cancel()
+        // Still held here, so a worker that kept waiting would end with `saveFailed`.
+        do {
+            _ = try await worker.value
+            XCTFail("a cancelled writer must not commit")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(try Data(contentsOf: shared(f)), before)
+
+        XCTAssertEqual(flock(held, LOCK_UN), 0)
+        let cancelled = Task.detached {
+            while !Task.isCancelled { await Task.yield() }
+            _ = try c.deactivate(revisionID: id, expectedSelectionGeneration: selection)
+        }
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            XCTFail("a free lock is not taken either")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(try Data(contentsOf: shared(f)), before)
+    }
+
+    /// A cancelled caller can still read what is there.
+    func testACancelledTaskStillLoadsTheCatalog() async throws {
+        let f = tempFile()
+        let bytes = try package().bytes
+        _ = try await AutomationStore(fileURL: f).importLocal(bytes)
+        let reading = Task.detached {
+            while !Task.isCancelled { await Task.yield() }
+            return try await AutomationStore(fileURL: f).load().revisions.count
+        }
+        reading.cancel()
+        let count = try await reading.value
+        XCTAssertEqual(count, 1)
+    }
+
     /// The barrier that initializes a legacy document is a write of it too.
     func testALapsedWriterDoesNotWriteTheBarrierOverALegacyDocument() async throws {
         let f = tempFile(), lapse = Lapse(), p = try package()

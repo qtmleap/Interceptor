@@ -67,6 +67,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             let observer: HTTPPluginOutboundDispatcher.Observer? = nil
             #endif
             let pendingRevocations = PendingRevocationStore.shared
+            // Created now, so that it has read the latest clear before the first outcome arrives on an event loop.
+            _ = PluginExecutionDiagnosticsStore.shared
             let processor = activation.flatMap {
                 $0.revisions.isEmpty ? nil : HTTPPluginProcessor(
                     store: activationStore, snapshot: $0,

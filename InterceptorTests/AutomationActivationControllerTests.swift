@@ -306,7 +306,7 @@ final class AutomationActivationControllerTests: XCTestCase {
         XCTAssertEqual(f.stops.count, 1)
     }
 
-    func testFailedCoordinatorDeletePreservesSelectionApprovalAndReportsError() async throws {
+    func testFailedCoordinatorDeletePreservesSelectionAndKeepsTheRevocationPending() async throws {
         let writer = FailingWriter(failAt: 1, stage: .uninstallation)
         let f = try await fixture(active: true, writer: { try writer.write($0, $1) }, coordinated: true)
         let before = try f.coordinator.state(), bytes = try Data(contentsOf: f.activationURL)
@@ -316,8 +316,8 @@ final class AutomationActivationControllerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: f.activationURL), bytes)
         XCTAssertTrue(f.controller.isActive(f.revision.id))
         XCTAssertTrue(f.controller.scripts.contains { $0.id == f.revision.id })
-        XCTAssertTrue(f.controller.pendingRevocations.isEmpty)
-        XCTAssertEqual(f.stops.count, 0, "a failed atomic uninstall preserves the admitted grant")
+        XCTAssertEqual(f.controller.pendingRevocations, [f.revision.id], "a grant that was to be removed stays revoked")
+        XCTAssertEqual(f.stops.count, 1)
         writer.enabled = false
         await f.controller.deleteScript(id: f.revision.id)
         let after = try f.coordinator.state()
@@ -325,6 +325,8 @@ final class AutomationActivationControllerTests: XCTestCase {
         XCTAssertTrue(after.activation.revisions.isEmpty)
         XCTAssertNotNil(after.catalog.revision(id: f.revision.id))
         XCTAssertNil(f.controller.actionError)
+        XCTAssertTrue(f.controller.pendingRevocations.isEmpty)
+        XCTAssertEqual(f.stops.count, 1)
     }
 
     func testPendingReconcileDoesNotTreatCorruptCatalogAsEmpty() async throws {

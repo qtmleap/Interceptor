@@ -8,7 +8,12 @@ struct CatalogFile: Sendable {
     var beforeRename: (@Sendable () throws -> Void)?
     private var lockURL: URL { url.appendingPathExtension("lock") }
 
-    func locked<T>(_ body: () throws -> T) throws -> T {
+    /// Cancelling the calling task ends the wait with `CancellationError`, and `body` does not run. Plain reads pass
+    /// `honoringCancellation: false`, as a cancelled caller is no evidence that the file is unreadable.
+    func locked<T>(honoringCancellation: Bool = true, _ body: () throws -> T) throws -> T {
+        func checkCancellation() throws {
+            if honoringCancellation { try Task.checkCancellation() }
+        }
         do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) }
         catch { throw AutomationError.saveFailed }
         let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -17,11 +22,15 @@ struct CatalogFile: Sendable {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw AutomationError.saveFailed }
         var tries = 0
-        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        while true {
+            try checkCancellation()
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
             tries += 1
             guard errno == EWOULDBLOCK, tries < 200 else { throw AutomationError.saveFailed }
             usleep(10_000)
         }
+        // Cancelled while it was taken; the `defer` above releases it.
+        try checkCancellation()
         return try body()
     }
 

@@ -89,6 +89,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     func testTheFirstRecordEstablishesAnEpochAndNeverReplacesIt() throws {
         let first = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
         first.record(subject("a.example.com"), .executed)
+        first.waitForBufferedRecords()
 
         let established = try XCTUnwrap(epoch(in: markerURL))
         let attributes = try FileManager.default.attributesOfItem(atPath: markerURL.path)

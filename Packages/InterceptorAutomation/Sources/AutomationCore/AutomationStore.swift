@@ -25,13 +25,13 @@ public actor AutomationStore {
 
     /// Loads and strictly validates the persisted catalog (empty when no file exists yet).
     public func load() throws -> Catalog {
-        try file.locked { try reload() }
+        try file.locked(honoringCancellation: false) { try reload() }
     }
 
     /// Compatibility accessor. Reload durable bytes so another controller's transaction is visible.
     /// Use load() when the caller must distinguish corruption from an empty catalog.
     public func catalog() -> Catalog {
-        (try? file.locked { try reload() }) ?? Catalog()
+        (try? file.locked(honoringCancellation: false) { try reload() }) ?? Catalog()
     }
 
     private func reload() throws -> Catalog {
@@ -90,7 +90,7 @@ public actor AutomationStore {
 
     /// What Add/Refresh would do for this snapshot (reloads; mutates nothing).
     public func preview(_ snapshot: VerifiedSnapshot, now: Date) throws -> AcceptancePreview {
-        let cat = try file.locked { try reload() }
+        let cat = try file.locked(honoringCancellation: false) { try reload() }
         let existing = cat.record(for: snapshot.url)
         let plan = try TrustPlanner.plan(existing: existing, snapshot: snapshot, now: now)
         return AcceptancePreview(resultingTrust: plan.trust, requiresAcknowledgment: plan.requiresAck, isNewRepository: existing == nil)

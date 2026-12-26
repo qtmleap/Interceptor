@@ -360,7 +360,8 @@ struct ActiveGrant {
 
     func controller(store pending: PendingRevocationStore, failing: SaveFailureSwitch,
                     packageCatalog: (any PackageCatalogStoring)? = nil,
-                    backgroundTasks: BackgroundTaskSource = .live) throws -> AutomationController
+                    backgroundTasks: BackgroundTaskSource = .live,
+                    stopCapture: @escaping @MainActor () -> Void = {}) throws -> AutomationController
     {
         let writing = InstallationCoordinator(
             catalogURL: catalogURL, activationURL: activationURL,
@@ -375,7 +376,7 @@ struct ActiveGrant {
             store: AutomationStore(fileURL: catalogURL), client: client, executor: FakeScriptRunner(),
             packageCatalog: packageCatalog, automaticPackageBackfill: false,
             installationCoordinator: writing, pendingRevocationStore: pending,
-            hasCaptureConsent: { true }, stopCapture: {}, backgroundTasks: backgroundTasks,
+            hasCaptureConsent: { true }, stopCapture: stopCapture, backgroundTasks: backgroundTasks,
         )
     }
 }

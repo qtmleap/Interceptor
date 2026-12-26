@@ -4,62 +4,6 @@ import Mudmouth
 import os
 import SwiftyLogger
 
-/// The only thing remembered about a run. It never carries a body, a header, a URL or an error message.
-enum PluginExecutionOutcome: String, Codable, Sendable, CaseIterable {
-    case executed, failed, timedOut, skippedCompressed, skippedBodyTooLarge, skippedNonJSON, rejectedBusy
-
-    var localizationKey: String {
-        "PLUGIN_OUTCOME_\(rawValue)"
-    }
-}
-
-/// What an outcome belongs to. `pluginID` is nil when only the host is known. A recorder takes the full revision ID;
-/// stored entries carry `PluginExecutionDiagnosticsStore.key(forRevision:)` instead.
-struct PluginDiagnosticSubject: Hashable, Sendable {
-    let host: String
-    let pluginID: String?
-}
-
-typealias PluginDiagnosticsRecorder = @Sendable (PluginDiagnosticSubject, PluginExecutionOutcome) -> Void
-
-struct PluginDiagnosticEntry: Codable, Equatable, Sendable {
-    let host: String
-    let pluginID: String?
-    /// Keyed by `PluginExecutionOutcome.rawValue`.
-    var counts: [String: Int]
-    var lastAt: Date
-    var lastOutcome: PluginExecutionOutcome
-
-    var subject: PluginDiagnosticSubject {
-        PluginDiagnosticSubject(host: host, pluginID: pluginID)
-    }
-
-    var lastOutcomeCount: Int {
-        counts[lastOutcome.rawValue] ?? 0
-    }
-
-    mutating func merge(_ other: PluginDiagnosticEntry) {
-        counts.merge(other.counts) { min($0, Int.max - $1) + $1 }
-        if other.lastAt >= lastAt {
-            lastAt = other.lastAt
-            lastOutcome = other.lastOutcome
-        }
-    }
-}
-
-enum PluginExecutionDiagnosticsError: LocalizedError, Equatable {
-    case storageUnavailable
-    /// The published file is there, but holds nothing that can be read.
-    case damagedFile
-
-    var errorDescription: String? {
-        switch self {
-            case .storageUnavailable: String(localized: "PLUGIN_DIAGNOSTICS_STORAGE_UNAVAILABLE")
-            case .damagedFile: String(localized: "PLUGIN_DIAGNOSTICS_DAMAGED")
-        }
-    }
-}
-
 /// Aggregated outcomes shared by the tunnel (writer) and the app (reader). Writes are coalesced off the caller's
 /// thread, merged into the file on disk and atomic. A lock file beside it keeps a clear, a publication and a read of the
 /// two processes apart. Losing diagnostics is acceptable, so failures to record are ignored; failures to erase are thrown.
@@ -114,6 +58,10 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private let flushDeadline = OSAllocatedUnfairLock<(id: UUID, instant: ContinuousClock.Instant)?>(initialState: nil)
     /// Tests replace it to stand in for a slow filesystem. Run under the lock, ahead of a publication.
     let willPublish = OSAllocatedUnfairLock<@Sendable () -> Void>(initialState: {})
+    /// The latest clear read on `queue`, for `record` to take without reading a file.
+    let knownClear = OSAllocatedUnfairLock<ClearMarker?>(initialState: nil)
+    /// Tests replace it to stand in for a stalled filesystem. Run ahead of each read of the clear for an outcome.
+    let willReadClear = OSAllocatedUnfairLock<@Sendable () -> Void>(initialState: {})
 
     /// Why the latest publication failed, whose outcomes are still buffered. `nil` once they are published or discarded.
     var publicationError: (any Error)? {
@@ -130,6 +78,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         self.resolveStorage = resolveStorage
         self.flushDelay = flushDelay
         self.isRecordingAllowed = isRecordingAllowed
+        // Read ahead, so that the first outcomes already know the latest clear.
+        queue.async { [self] in _ = readRecordingClear() }
     }
 
     convenience init(
@@ -212,6 +162,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             let clear = ClearMarker.after(max(marked, (try? Self.envelope(at: fileURL))?.clearGeneration ?? 0))
             // Written before the removal, so what survives a failed removal is no longer read.
             try writeMarker(clear, of: fileURL)
+            knownClear.withLock { $0 = clear }
             do {
                 try FileManager.default.removeItem(at: fileURL)
             } catch CocoaError.fileNoSuchFile {
@@ -222,18 +173,20 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         }
     }
 
-    /// Publishes nothing; safe to call on an event loop. Only the small clear marker is read here, once it has an epoch:
-    /// an event submitted before a `clear` must keep the clear from before it, however late the queue gets to it.
-    /// Nothing is recorded while the marker is damaged, or while recording is not allowed: asked here as well as at
-    /// publication, which cannot tell an outcome from before consent was granted again.
+    /// Publishes nothing and never touches a file on the calling thread, so it is safe to call on an event loop. An event
+    /// submitted before a `clear` stays erased however late the queue gets to it: it is taken only under the clear known
+    /// here, or under one that started before it arrived. Nothing is recorded while the marker is damaged, or while
+    /// recording is not allowed: asked here as well as at publication, which cannot tell an outcome from before consent
+    /// was granted again.
     func record(_ subject: PluginDiagnosticSubject, _ outcome: PluginExecutionOutcome, at date: Date = .now) {
         guard isRecordingAllowed() else { return }
-        let subject = PluginDiagnosticSubject(
-            host: String(subject.host.prefix(253)),
-            pluginID: subject.pluginID.map(Self.key(forRevision:)),
-        )
-        guard let fileURL, let clear = try? recordingClear(of: fileURL) else { return }
+        let arrival = Arrival(clear: knownClear.withLock { $0 }, instant: Arrival.now())
         queue.async { [self] in
+            guard let clear = readRecordingClear(), arrival.belongs(to: clear) else { return }
+            let subject = PluginDiagnosticSubject(
+                host: String(subject.host.prefix(253)),
+                pluginID: subject.pluginID.map(Self.key(forRevision:)),
+            )
             let entry = PluginDiagnosticEntry(
                 host: subject.host, pluginID: subject.pluginID,
                 counts: [outcome.rawValue: 1], lastAt: date, lastOutcome: outcome,
@@ -251,6 +204,14 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             }
             scheduleFlush(after: flushDelay)
         }
+    }
+
+    /// Confined to `queue`.
+    private func readRecordingClear() -> ClearMarker? {
+        willReadClear.withLock { $0 }()
+        guard let fileURL, let clear = try? recordingClear(of: fileURL) else { return nil }
+        knownClear.withLock { $0 = clear }
+        return clear
     }
 
     /// Returns once earlier `record` calls are buffered, without writing them. Tests only.
@@ -298,9 +259,11 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
                 guard case let .file(fileURL) = storage else { return [] }
                 do {
                     return try locked(fileURL, timeout: lockTimeout, shouldCancel: isCancelled) {
+                        // Ahead of the check, so that files naming no clear any more are noticed also when it throws.
+                        let found = Result { try published(at: fileURL) }
                         // Only a reader minds a damaged file: a publication replaces it.
                         _ = try Self.intactEnvelope(at: fileURL)
-                        return try published(at: fileURL).entries
+                        return try found.get().entries
                     }
                 } catch SharedStoreLockError.cancelled {
                     throw CancellationError()
@@ -360,6 +323,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private func publish(to fileURL: URL) throws {
         let published = try establishEpoch(of: fileURL)
         let clear = published.clear
+        knownClear.withLock { $0 = clear }
         // Puts back a missing marker, so that `record` need not read the whole file, and repairs one that is behind.
         if published.marker != clear { try writeMarker(clear, of: fileURL) }
         let current = pending.filter { $0.key.clear == clear }.map(\.value)
