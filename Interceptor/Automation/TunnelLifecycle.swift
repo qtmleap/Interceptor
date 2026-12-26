@@ -1,18 +1,23 @@
 import Foundation
+import Mudmouth
 import os
 
 /// The shutdown of the proxy of one run. It runs at most once; asking again gives the same task to wait for.
 private final class ProxyShutdown: Sendable {
     private let requested = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let cancel: @Sendable () -> Void
     private let action: @Sendable () async -> Void
 
-    init(_ action: @escaping @Sendable () async -> Void) {
+    init(cancel: @escaping @Sendable () -> Void, stop action: @escaping @Sendable () async -> Void) {
+        self.cancel = cancel
         self.action = action
     }
 
+    /// The proxy is invalidated before this returns; the task also closes and drains what it had.
     @discardableResult
     func request() -> Task<Void, Never> {
-        requested.withLock { [action] task in
+        cancel()
+        return requested.withLock { [action] task in
             if let task { return task }
             let new = Task { await action() }
             task = new
@@ -106,14 +111,23 @@ final class TunnelLifecycle: @unchecked Sendable {
         return valid
     }
 
-    /// Registers how to take down the proxy the run of `ticket` has started: a stop or a newer start then asks for that at
-    /// once, whatever the run is still suspended in. `false`: the ticket is stale, and the caller has to stop its proxy.
+    /// Registers how to take down the proxy of the run of `ticket`: a stop or a newer start then asks for that at once,
+    /// whatever the run is still suspended in. `cancel` runs before that stop or start returns, so it must not block.
+    /// `false`: the ticket is stale, and the caller has to stop its proxy.
     @discardableResult
-    func attachProxy(_ ticket: UUID, stop action: @escaping @Sendable () async -> Void) -> Bool {
+    func attachProxy(_ ticket: UUID, cancel: @escaping @Sendable () -> Void = {},
+                     stop action: @escaping @Sendable () async -> Void) -> Bool
+    {
         lock.lock(); defer { lock.unlock() }
         guard current == ticket else { return false }
-        proxy = ProxyShutdown(action)
+        proxy = ProxyShutdown(cancel: cancel, stop: action)
         return true
+    }
+
+    /// The handle of a proxy run, registered before that run is started, so that no part of its start is out of reach.
+    @discardableResult
+    func attachProxy(_ ticket: UUID, run: MITMRunHandle) -> Bool {
+        attachProxy(ticket, cancel: { run.cancel() }, stop: { await run.stop() })
     }
 
     /// Invalidates `ticket` only if it is still current (failed-start cleanup). The failed start stops its proxy itself.

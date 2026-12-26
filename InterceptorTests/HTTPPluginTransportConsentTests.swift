@@ -2,7 +2,8 @@
 //  HTTPPluginTransportConsentTests.swift
 //  InterceptorTests
 //
-//  The consent is read once more on the transport's event loop, where the request bytes leave.
+//  The consent, the permit and the cancellation are read once more on the transport's event loop, where the request
+//  bytes leave.
 //
 
 @testable import Interceptor
@@ -30,11 +31,32 @@ final class HTTPPluginTransportConsentTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Holds the event loop inside the consent check, after the asynchronous authorization and before the first byte.
+    final class LoopPause: Sendable {
+        let reached = XCTestExpectation(description: "about to write")
+        private let resumed = DispatchSemaphore(value: 0)
+        private let isArmed = OSAllocatedUnfairLock(initialState: true)
+
+        func hold() {
+            guard isArmed.withLock({ armed in
+                defer { armed = false }
+                return armed
+            }) else { return }
+            reached.fulfill()
+            // Bounded, so that a failure cannot hang.
+            _ = resumed.wait(timeout: .now() + 10)
+        }
+
+        func release() {
+            resumed.signal()
+        }
+    }
+
     /// Runs `body` with a transport whose DNS and trust roots lead to a loopback origin, then returns what that received.
-    private func received(_ body: (HTTPPluginDirectTransport) async throws -> Void) async throws -> Int {
+    func received(host: String = "api.example.com", _ body: (HTTPPluginDirectTransport) async throws -> Void) async throws -> Int {
         let key = Certificate.PrivateKey.default
         let authority = try CAIdentity(privateKey: key, certificate: Certificate(key))
-        let site = try Mudmouth.siteKeyPair(hosts: ["api.example.com"], issuer: authority)
+        let site = try Mudmouth.siteKeyPair(hosts: [host], issuer: authority)
         let server = try NIOSSLContext(configuration: .makeServerConfiguration(
             certificateChain: [.certificate(NIOSSLCertificate(bytes: site.certificate.derBytes, format: .der))],
             privateKey: .privateKey(NIOSSLPrivateKey(bytes: site.privateKey.derBytes, format: .der)),
@@ -85,6 +107,39 @@ final class HTTPPluginTransportConsentTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(outcome, .rejected)
         }
         XCTAssertEqual(checks.withLock { $0 }, 3)
+        XCTAssertEqual(bytes, 0)
+    }
+
+    /// The cancellation is queued on the loop behind the write that is already running there.
+    func testACancellationQueuedBehindTheWriteOfASendStillStopsIt() async throws {
+        let pause = LoopPause()
+        let bytes = try await received { transport in
+            let gated = transport.gated { pause.hold(); return true }
+            let request = request
+            let send = Task { await gated.perform(request, isAuthorized: { true }) }
+            await fulfillment(of: [pause.reached], timeout: 5)
+            send.cancel()
+            pause.release()
+            let outcome = await send.value
+            XCTAssertEqual(outcome, .cancelled)
+        }
+        XCTAssertEqual(bytes, 0)
+    }
+
+    func testACancellationQueuedBehindTheWriteOfAFetchStillStopsIt() async throws {
+        let pause = LoopPause()
+        let bytes = try await received { transport in
+            let gated = transport.gated { pause.hold(); return true }
+            let request = request
+            let fetch = Task {
+                await gated.fetch(request, timeoutMilliseconds: 5000, maxResponseBytes: 1024, isAuthorized: { true })
+            }
+            await fulfillment(of: [pause.reached], timeout: 5)
+            fetch.cancel()
+            pause.release()
+            let outcome = await fetch.value
+            XCTAssertEqual(outcome, .cancelled)
+        }
         XCTAssertEqual(bytes, 0)
     }
 

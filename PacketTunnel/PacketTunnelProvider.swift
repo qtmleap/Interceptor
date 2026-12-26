@@ -32,6 +32,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func runStart(ticket: UUID, options: [String: NSObject]?) async throws {
         var startingProcessor: HTTPPluginProcessor?
+        // Ends the proxy of this run, and no other, at any point of its start.
+        let runHandle = MITM.makeRunHandle()
         #if DEBUG
         var startingProbe: HTTPPluginOutboundProbe?
         #endif
@@ -72,6 +74,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     outboundObserver: observer,
                     // Also true for every revision while a revocation write has failed, so no plugin runs then.
                     isRevocationPending: { pendingRevocations.blocks($0) },
+                    revocationStamp: { pendingRevocations.recordStamp },
                     diagnostics: { PluginExecutionDiagnosticsStore.shared.record($0, $1) },
                 )
             }
@@ -88,13 +91,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
             guard installed else { throw CancellationError() }
-            try await MITM.startTunnel(options: options, pluginProcessor: processor) { diagnostic in
+            // Before the proxy begins to start: from here on a stop, or a newer start, takes it down at once.
+            guard lifecycle.attachProxy(ticket, run: runHandle) else { throw CancellationError() }
+            try await MITM.startTunnel(options: options, pluginProcessor: processor, runHandle: runHandle) { diagnostic in
                 PluginExecutionDiagnosticsStore.shared.record(
                     PluginDiagnosticSubject(host: diagnostic.host, pluginID: nil), PluginExecutionOutcome(diagnostic.kind),
                 )
             }
-            // Before anything else can stall: from here on a stop, or a newer start, takes the proxy down at once.
-            guard lifecycle.attachProxy(ticket, stop: { await MITM.stopTunnel() }) else { throw CancellationError() }
             try CaptureAuthorization.requireConsent()
             try await setTunnelNetworkSettings(CaptureHostList.tunnelSettings(hosts: hosts))
             try requireCurrent(ticket)
@@ -113,6 +116,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // Own failed startup is cleaned before the next serialized global operation runs.
             lifecycle.invalidate(ticket)
             startingProcessor?.shutdown()
+            // The lifecycle has let go of the handle by now.
+            await runHandle.stop()
             await teardown(monitorID: nil)
             #if DEBUG
             await finishFailedProbe(startingProbe, processor: startingProcessor)

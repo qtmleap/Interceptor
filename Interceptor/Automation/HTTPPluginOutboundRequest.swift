@@ -8,13 +8,19 @@ struct HTTPPluginOutboundRequest: Sendable {
     let method: String
     /// Exact strict-JSON UTF-8 bytes captured at send time; only POST/PUT may carry one.
     let jsonBody: Data?
+    /// Asked on the transport's event loop right before the bytes leave, so it must not block. `false` once what the
+    /// request was made for has been revoked.
+    let isPermitted: @Sendable () -> Bool
 
-    init(host: String, path: String, headers: [String: String], method: String = "GET", jsonBody: Data? = nil) {
+    init(host: String, path: String, headers: [String: String], method: String = "GET", jsonBody: Data? = nil,
+         isPermitted: @escaping @Sendable () -> Bool = { true })
+    {
         self.host = host
         self.path = path
         self.headers = headers
         self.method = method
         self.jsonBody = jsonBody
+        self.isPermitted = isPermitted
     }
 
     /// Defense in depth after manifest/result validation. All HTTP framing is owned here.

@@ -1,0 +1,178 @@
+//
+//  HTTPPluginLiveIntegrationTests+EnterAcceptance.swift
+//  InterceptorTests
+//
+//  The sends of an enter phase leave only once the production proxy has taken its result: never for one it abandoned,
+//  and exactly once for one it applied.
+//
+
+import AutomationCore
+@testable import Interceptor
+import MudmouthHTTPHooks
+import NIOCore
+import XCTest
+
+extension HTTPPluginLiveIntegrationTests {
+    private static let enterPhases: [HTTPPluginPhase] = [.requestEnter, .responseEnter]
+
+    private enum Fallback: CaseIterable {
+        case accepted, deadline, overflow, inapplicableReplacement, refusedFinalCheck
+    }
+
+    /// One route whose `phase` sends to a secondary API and mutates its body.
+    private func effectsPackage(_ phase: HTTPPluginPhase, growsBody: Bool) throws -> PluginPackage {
+        let leg = phase == .requestEnter ? "request" : "response"
+        let mutation = growsBody ? "r.body.pad='x'.repeat(4000);" : phase == .requestEnter ? "r.body.limit=5;" : "r.body.maintenance=true;"
+        let send = "Interceptor.send('profile',{headers:{authorization:'Bearer x'}});"
+        let outbound: JSONValue = .object(["profile": .object([
+            "url": .string("https://secondary.example.com/profile"), "method": .string("GET"),
+            "headers": .array([.string("authorization")]),
+        ])])
+        return try package([Route(path: "/effects", source: "Interceptor.attach({\(leg):{onEnter(r){\(mutation)\(send)}}});")],
+                           outbound: outbound)
+    }
+
+    private func enter(_ phase: HTTPPluginPhase, _ fallback: Fallback) async throws {
+        let label = "\(phase) \(fallback)"
+        let transport = FetchStubTransport()
+        let kinds = LiveLocked<[HTTPHookDiagnostic.Kind]>([])
+        var limits = HTTPHookLimits()
+        switch fallback {
+            case .deadline, .refusedFinalCheck: limits.phaseDeadline = .seconds(2)
+            case .overflow: limits.queuedParts = 2
+            case .inapplicableReplacement: limits.bufferedBytes = 2048
+            case .accepted: break
+        }
+        let hooks = HTTPHookConfiguration(limits: limits) { diagnostic in
+            kinds.update { $0.append(diagnostic.kind) }
+        }
+        let package = try effectsPackage(phase, growsBody: fallback == .inapplicableReplacement)
+
+        try await withNetwork(package: package, outboundTransport: transport, hooks: hooks) { network in
+            let isHeld = fallback == .deadline || fallback == .overflow || fallback == .refusedFinalCheck
+            let hold = FinalCheckHold(phase, answer: fallback != .refusedFinalCheck)
+            if isHeld {
+                network.processor.hold.value = hold
+            }
+            var response: WireResponse?
+            switch fallback {
+                case .overflow:
+                    response = try await network.roundTrip(path: "/effects", pipelining: "/following")
+                    await fulfillment(of: [hold.reached], timeout: 5)
+                case .refusedFinalCheck:
+                    let request = Task { try await network.roundTrip(path: "/effects") }
+                    await fulfillment(of: [hold.reached], timeout: 5)
+                    await hold.release()
+                    let result = await request.result
+                    XCTAssertThrowsError(try result.get(), label)
+                default:
+                    response = try await network.roundTrip(path: "/effects")
+                    if isHeld {
+                        await fulfillment(of: [hold.reached], timeout: 5)
+                    }
+            }
+            // The abandoned check succeeds late, which must not matter any more.
+            await hold.release()
+            for _ in 0 ..< 200 where fallback == .accepted && transport.performed.isEmpty {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(transport.performed.count, fallback == .accepted ? 1 : 0, label)
+
+            if let response {
+                try assertForwarded(phase, network: network, response: response, isMutated: fallback == .accepted, label)
+            }
+            switch fallback {
+                case .accepted: XCTAssertTrue(kinds.value.contains(.executed), label)
+                case .deadline: XCTAssertTrue(kinds.value.contains(.timedOut), label)
+                case .overflow: XCTAssertTrue(kinds.value.contains(.rejectedBusy), label)
+                case .inapplicableReplacement: XCTAssertTrue(kinds.value.contains(.failed), label)
+                case .refusedFinalCheck: XCTAssertTrue(network.originRequests.value.count <= (phase == .requestEnter ? 0 : 1), label)
+            }
+        }
+    }
+
+    private func assertForwarded(_ phase: HTTPPluginPhase, network: LiveNetwork, response: WireResponse, isMutated: Bool,
+                                 _ label: String) throws
+    {
+        XCTAssertEqual(response.status, 200, label)
+        let sent = try XCTUnwrap(network.originRequests.value.first { $0.path == "/effects" }, label)
+        if phase == .requestEnter {
+            XCTAssertEqual(try Self.json(sent.body).objectValue?["limit"], .integer(isMutated ? 5 : 20), label)
+        } else {
+            XCTAssertEqual(try Self.json(response.body).objectValue?["maintenance"], .bool(isMutated), label)
+        }
+        XCTAssertNil(try Self.json(response.body).objectValue?["pad"], label)
+    }
+
+    func testAnAcceptedEnterPhaseSendsOnce() async throws {
+        for phase in Self.enterPhases {
+            try await enter(phase, .accepted)
+        }
+    }
+
+    func testAnEnterPhaseAbandonedAtItsDeadlineSendsNothing() async throws {
+        for phase in Self.enterPhases {
+            try await enter(phase, .deadline)
+        }
+    }
+
+    func testAnEnterPhaseAbandonedOnOverflowSendsNothing() async throws {
+        try await enter(.requestEnter, .overflow)
+    }
+
+    func testAnEnterPhaseWhoseReplacementCannotBeAppliedSendsNothing() async throws {
+        for phase in Self.enterPhases {
+            try await enter(phase, .inapplicableReplacement)
+        }
+    }
+
+    func testAnEnterPhaseRefusedByTheFinalCheckSendsNothing() async throws {
+        for phase in Self.enterPhases {
+            try await enter(phase, .refusedFinalCheck)
+        }
+    }
+
+    /// `onAccept` runs off the event loop, so it can come after a shutdown, a withdrawn consent or a revocation.
+    func testAnAcceptanceThatComesTooLateSendsNothing() async throws {
+        enum Change: CaseIterable { case none, shutdown, consentWithdrawn, revocationListed }
+        for change in Change.allCases {
+            let package = try effectsPackage(.requestEnter, growsBody: false)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Late-\(UUID().uuidString).json")
+            addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+            let (store, revisions) = try await AutomationFixtures.activationContext(packages: [package], activationURL: url)
+            let empty = try await store.snapshot()
+            let snapshot = try await store.activate(package, revisionID: XCTUnwrap(revisions.first).id,
+                                                    expectedGeneration: empty.generation)
+            let consent = LiveLocked(true)
+            let isListed = FetchFlag()
+            let transport = FetchStubTransport()
+            // Also told of a send that was submitted and then refused, which a late acceptance must not even do.
+            let outcomes = LiveLocked<[HTTPPluginOutboundOutcome]>([])
+            let processor = HTTPPluginProcessor(store: store, snapshot: snapshot, hasCaptureConsent: { consent.value },
+                                                outboundTransport: transport,
+                                                outboundObserver: { _, outcome in outcomes.update { $0.append(outcome) } },
+                                                isRevocationPending: { _ in isListed.value })
+            defer { processor.shutdown() }
+            let request = HTTPPluginRequest(id: UUID(), method: "POST", host: "api.example.com", path: "/effects",
+                                            headers: [:], body: Data(#"{"limit":20}"#.utf8))
+            let result = try await processor.processEnter(.requestEnter, request: request, response: nil)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertTrue(transport.performed.isEmpty, "\(change): nothing leaves before the acceptance")
+
+            switch change {
+                case .shutdown: processor.shutdown()
+                case .consentWithdrawn: consent.value = false
+                case .revocationListed: isListed.set()
+                case .none: break
+            }
+            try XCTUnwrap(result.onAccept)()
+            for _ in 0 ..< 200 where change == .none && transport.performed.isEmpty {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(transport.performed.count, change == .none ? 1 : 0, "\(change)")
+            XCTAssertEqual(outcomes.value, change == .none ? [.response(200)] : [], "\(change)")
+        }
+    }
+}

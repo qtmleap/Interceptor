@@ -43,8 +43,9 @@ struct PendingRevocationStore: Sendable {
         defaults.removeObject(forKey: Self.writeFailedKey)
     }
 
-    /// Changes whenever a revocation is recorded or a write fails, and stays changed once that is settled. Compared
-    /// across a suspension to notice one that came and went.
+    /// Changes whenever a revocation is recorded or carried out, or a write fails, and stays changed once that is
+    /// settled. Compared across a suspension to notice one that came and went. Reads no file, so the tunnel can also
+    /// compare it on an event loop.
     var recordStamp: String? {
         defaults.string(forKey: Self.recordStampKey)
     }
@@ -92,10 +93,14 @@ struct PendingRevocationStore: Sendable {
             var ids = try load(from: url)
             guard ids.insert(id).inserted else { return }
             try write(ids, to: url)
+            // Again, for whoever took the stamp before the list could be read.
+            noteRecord()
         }
     }
 
+    /// Also called for a revocation that succeeded at once, which is how the tunnel hears of it before reading the grants.
     func remove(_ id: String) throws {
+        noteRecord()
         try flaggingFailure {
             // Read and written at one location, so a list that just became reachable is never overwritten unread.
             let url = fileURL
@@ -108,14 +113,15 @@ struct PendingRevocationStore: Sendable {
     func replace(_ ids: Set<String>) throws {
         if !ids.isEmpty { noteRecord() }
         try flaggingFailure { try write(ids, to: fileURL) }
+        if !ids.isEmpty { noteRecord() }
     }
 
     private func flaggingFailure(_ operation: () throws -> Void) throws {
         do {
             try operation()
         } catch {
-            noteRecord()
             defaults.set(true, forKey: Self.writeFailedKey)
+            noteRecord()
             throw error
         }
     }

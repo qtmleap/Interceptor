@@ -29,8 +29,11 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
     var isActive: Bool { lock.withLock { !invalidated } }
 
     /// Reserves slots before creating tasks; suspended DNS/TLS work can never create an unbounded mailbox.
+    /// `isPermitted` is the synchronous part of the authorization, asked where the bytes leave.
     @discardableResult
-    func submit(_ intents: [PluginOutboundIntent], isAuthorized: @escaping @Sendable () async -> Bool) -> Int {
+    func submit(_ intents: [PluginOutboundIntent], isPermitted: @escaping @Sendable () -> Bool = { true },
+                isAuthorized: @escaping @Sendable () async -> Bool) -> Int
+    {
         var admitted = 0
         for intent in intents {
             let decision: (id: UUID?, notify: Bool) = lock.withLock {
@@ -61,7 +64,8 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
                 let outcome: HTTPPluginOutboundOutcome
                 if await authorization() {
                     outcome = await transport.perform(
-                        HTTPPluginOutboundRequest(host: intent.endpoint.host, path: intent.endpoint.path, headers: intent.headers),
+                        HTTPPluginOutboundRequest(host: intent.endpoint.host, path: intent.endpoint.path, headers: intent.headers,
+                                                  isPermitted: isPermitted),
                         isAuthorized: authorization,
                     )
                 } else {

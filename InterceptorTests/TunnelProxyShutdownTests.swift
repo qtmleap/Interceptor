@@ -6,7 +6,12 @@
 //
 
 @testable import Interceptor
+@testable import Mudmouth
+import NIOCore
+import NIOPosix
+import NIOSSL
 import os
+import X509
 import XCTest
 
 final class TunnelProxyShutdownTests: XCTestCase, @unchecked Sendable {
@@ -146,6 +151,133 @@ final class TunnelProxyShutdownTests: XCTestCase, @unchecked Sendable {
         await lifecycle.stop {}?.value
 
         XCTAssertEqual(shutdowns.events, [])
+    }
+
+    // MARK: - The handle of a real proxy run
+
+    private enum Point: CaseIterable {
+        /// Registered, but the proxy has not been asked to start.
+        case beforeStart
+        /// The start has taken the handle; its bind waits for the event loop.
+        case duringBind
+        /// The port is bound, but the start has not returned.
+        case afterBind
+    }
+
+    private func serverContext() throws -> NIOSSLContext {
+        let key = Certificate.PrivateKey.default
+        let authority = try CAIdentity(privateKey: key, certificate: Certificate(key))
+        let site = try Mudmouth.siteKeyPair(hosts: ["api.example.com"], issuer: authority)
+        return try NIOSSLContext(configuration: .makeServerConfiguration(
+            certificateChain: [.certificate(NIOSSLCertificate(bytes: site.certificate.derBytes, format: .der))],
+            privateKey: .privateKey(NIOSSLPrivateKey(bytes: site.privateKey.derBytes, format: .der)),
+        ))
+    }
+
+    private func freePort(_ group: any EventLoopGroup) async throws -> Int {
+        let channel = try await ServerBootstrap(group: group).bind(host: "127.0.0.1", port: 0).get()
+        let port = try XCTUnwrap(channel.localAddress?.port)
+        try await channel.close().get()
+        return port
+    }
+
+    /// Stops, or replaces, a start at `point` the way the provider wires it, and then starts the next run.
+    private func interrupt(at point: Point, byReplacing: Bool) async throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let context = try serverContext()
+        let port = try await freePort(group)
+        let lifecycle = TunnelLifecycle()
+        let reached = XCTestExpectation(description: "at \(point)")
+        let gate = FetchGate()
+        let loopHeld = DispatchSemaphore(value: 0)
+        let binds = OSAllocatedUnfairLock(initialState: 0)
+        let proxy = LocalHTTPProxy(group: group, isConsentGranted: { true }, didBind: {
+            let bind = binds.withLock { $0 += 1; return $0 }
+            if point == .afterBind, bind == 1 {
+                reached.fulfill()
+                await gate.wait()
+            }
+        })
+        let handle = MITM.makeRunHandle()
+
+        let first = lifecycle.start { ticket in
+            XCTAssertTrue(lifecycle.attachProxy(ticket, run: handle))
+            if point == .beforeStart {
+                reached.fulfill()
+                await gate.wait()
+            }
+            _ = try await proxy.start(port: port, allowedHosts: [], serverContext: context, runHandle: handle)
+        }
+        if point == .duringBind {
+            // Bounded, so that a failure cannot hang.
+            group.next().execute { _ = loopHeld.wait(timeout: .now() + 10) }
+            for _ in 0 ..< 500 where !handle.isAttached {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(handle.isAttached)
+        } else {
+            await fulfillment(of: [reached], timeout: 5)
+        }
+
+        let next: TunnelLifecycle.Start?
+        let stop: Task<Void, Never>?
+        if byReplacing {
+            let replacement = MITM.makeRunHandle()
+            next = lifecycle.start { ticket in
+                XCTAssertTrue(lifecycle.attachProxy(ticket, run: replacement))
+                _ = try await proxy.start(port: port, allowedHosts: [], serverContext: context, runHandle: replacement)
+            }
+            stop = nil
+        } else {
+            next = nil
+            stop = lifecycle.stop {}
+        }
+        // Before anything is awaited.
+        XCTAssertTrue(handle.isCancelled, "\(point)")
+
+        loopHeld.signal()
+        await gate.open()
+        let result = await first.task.result
+        XCTAssertThrowsError(try result.get(), "\(point)") { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        await stop?.value
+
+        if let next {
+            try await next.task.value
+        } else {
+            let following = MITM.makeRunHandle()
+            let start = lifecycle.start { ticket in
+                XCTAssertTrue(lifecycle.attachProxy(ticket, run: following))
+                _ = try await proxy.start(port: port, allowedHosts: [], serverContext: context, runHandle: following)
+            }
+            try await start.task.value
+        }
+        // The stale handle cannot reach the run that followed, which holds the port of the interrupted one.
+        await handle.stop()
+        let client = try await ClientBootstrap(group: group).connect(host: "127.0.0.1", port: port).get()
+        try await client.close().get()
+        if point == .beforeStart {
+            XCTAssertEqual(binds.withLock { $0 }, 1, "only the following run bound")
+        }
+
+        await lifecycle.stop {}?.value
+        do {
+            let stale = try await ClientBootstrap(group: group).connect(host: "127.0.0.1", port: port).get()
+            try? await stale.close().get()
+            XCTFail("\(point): a listener survived the last stop")
+        } catch {}
+        try await group.shutdownGracefully()
+    }
+
+    func testAStopAtAnyPointOfTheProxyStartLeavesNoRunBehind() async throws {
+        for point in Point.allCases {
+            try await interrupt(at: point, byReplacing: false)
+        }
+    }
+
+    func testANewerStartAtAnyPointOfTheProxyStartReplacesItsRunAlone() async throws {
+        for point in Point.allCases {
+            try await interrupt(at: point, byReplacing: true)
+        }
     }
 
     /// Two stops behind one stalled start: the second one, with more time, arrives while the first still waits.
