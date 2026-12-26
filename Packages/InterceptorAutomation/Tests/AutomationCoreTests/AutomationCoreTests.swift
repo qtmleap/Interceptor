@@ -199,7 +199,7 @@ final class AutomationCoreTests: AutomationTestCase {
         let st = store(), pkg = packageBytes()
         let s = try snap(indexJSON(pkg: pkg))
         _ = try await st.accept(s, acknowledgeUnverified: true, now: now)
-        let catalog = try await st.catalog()
+        let catalog = await st.catalog()
         let gen = try XCTUnwrap(catalog.record(for: url())?.generation)
         let rev = try await st.install(PluginPackage.validate(pkg, against: s.index.plugins[0]), from: s, expectedGeneration: gen, now: now)
         XCTAssertFalse(rev.enabled)

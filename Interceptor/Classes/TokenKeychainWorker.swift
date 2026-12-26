@@ -140,15 +140,13 @@ final class TokenKeychainWorker {
             var deleted: Set<String> = []
             var firstFailure: (any Error)?
             for host in hosts {
-                let remembered = ledger.deletedDigests
+                let remembered = ledger.journal.entries.digests[host]
                 // Before the token goes. One that cannot be read is deleted all the same.
                 let stored = try? storage.token(forHost: host)
-                ledger.rememberDeleted([stored, shown.first { $0.host == host }].compactMap(\.self), forHost: host)
                 let wasPending = ledger.pendingDeletions.contains(host)
                 do {
-                    try ledger.recordIntent(host)
+                    try ledger.recordIntent(host, of: [stored, shown.first { $0.host == host }].compactMap(\.self))
                 } catch {
-                    ledger.deletedDigests = remembered
                     firstFailure = firstFailure ?? error
                     continue
                 }
@@ -156,8 +154,7 @@ final class TokenKeychainWorker {
                     try storage.deleteToken(forHost: host)
                 } catch {
                     // It is still stored, so it is not a deleted one.
-                    ledger.deletedDigests = remembered
-                    if !wasPending { ledger.withdrawIntent(host) }
+                    ledger.abandonIntent(host, restoring: remembered, keepingPending: wasPending)
                     firstFailure = firstFailure ?? error
                     continue
                 }

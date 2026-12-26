@@ -123,6 +123,8 @@ extension Tuberose {
         let ledger = tokenLedger
         // One left by a stopped process has its records listed here too.
         let unsettled = ledger.pendingDeletions.isEmpty ? [] : await tokenKeychain.settleDeletions(ledger: ledger)
+        // Ahead of the lists, so that one made across a deletion is not taken for that deletion's.
+        let generations = Dictionary(uniqueKeysWithValues: Self.tokenHosts.map { ($0, ledger.generation(forHost: $0)) })
         let dates = ledger.deletionDates
         let listed = ledger.excludedRecordIDs
         // `nil` for a host whose records are still to be listed.
@@ -135,13 +137,13 @@ extension Tuberose {
                 }
             }
             await tokenKeychain.perform { _ in
-                var updated = ledger.excludedRecordIDs
                 for (host, ids) in found {
+                    let generation = ledger.generation(forHost: host)
                     // A later deletion has its own list to make, and a list made meanwhile stays.
-                    guard ledger.deletionDates[host] == dates[host], listed[host] != nil || updated[host] == nil else { continue }
-                    updated[host] = ids.map(\.uuidString)
+                    guard generation == generations[host], ledger.deletionDates[host] == dates[host],
+                          listed[host] != nil || ledger.excludedRecordIDs(forHost: host) == nil else { continue }
+                    ledger.setExcludedRecordIDs(ids.map(\.uuidString), forHost: host, generation: generation)
                 }
-                ledger.excludedRecordIDs = updated
             }
         }
         return TokenRecordScanner.Exclusions(
@@ -156,11 +158,9 @@ extension Tuberose {
     func noteNoRecordsLeft(of dates: [String: Date]) async {
         let ledger = tokenLedger
         await tokenKeychain.perform { _ in
-            var listed = ledger.excludedRecordIDs
             for (host, date) in dates where ledger.deletionDates[host] == date {
-                listed[host] = []
+                ledger.setExcludedRecordIDs([], forHost: host, generation: ledger.generation(forHost: host))
             }
-            ledger.excludedRecordIDs = listed
         }
     }
 

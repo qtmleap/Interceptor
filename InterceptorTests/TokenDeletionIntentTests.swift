@@ -109,6 +109,8 @@ final class TokenDeletionIntentTests: XCTestCase {
         XCTAssertEqual(tuberose.tokens, [stored])
         XCTAssertNil(ledger(fixture).deletionDates[splatoon2])
         XCTAssertEqual(ledger(fixture).pendingDeletions, [])
+        XCTAssertEqual(ledger(fixture).deletedDigests, [:])
+        XCTAssertFalse(ledger(fixture).isDeleted(stored, forHost: splatoon2))
     }
 }
 
@@ -290,5 +292,86 @@ extension TokenDeletionIntentTests {
         )
 
         XCTAssertEqual(results.map(\.host), [])
+    }
+}
+
+/// The journal reaches the disk at once, the defaults only later: a process stopped in between leaves older ones.
+extension TokenDeletionIntentTests {
+    private static let ledgerKeys = [
+        "TokenDeletionDates", "ExcludedTokenRecordIDs", "ExcludedTokenRecordGenerations", "DeletedTokenDigests",
+    ]
+
+    func testOlderDefaultsDoNotRestoreATokenDeletedSince() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2, accessToken: "first")
+        let tuberose = await fixture.makeLoadedTuberose()
+        try await tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.refreshTokensFromRecords()
+        XCTAssertEqual(ledger(fixture).excludedRecordIDs(forHost: splatoon2), [])
+        try fixture.insertSplatoon2Record(session: "second")
+        try await tuberose.refreshTokensFromRecords()
+        let second = try XCTUnwrap(fixture.storage.local[splatoon2])
+        XCTAssertEqual(second.accessToken, "second")
+        let older = Self.ledgerKeys.map { (key: $0, value: fixture.consentStore.object(forKey: $0)) }
+
+        // No list is made, which could otherwise be written after the older defaults are back.
+        try await tuberose.clearAllStoredTokens(listingExcludedRecords: false)
+        for (key, value) in older {
+            fixture.consentStore.set(value, forKey: key)
+        }
+        let writes = fixture.storage.writeCount
+
+        XCTAssertEqual(fixture.consentStore.dictionary(forKey: "ExcludedTokenRecordIDs")?[splatoon2] as? [String], [])
+        XCTAssertNil(ledger(fixture).excludedRecordIDs(forHost: splatoon2), "Made before the second deletion")
+        XCTAssertTrue(ledger(fixture).isDeleted(second, forHost: splatoon2))
+
+        let relaunched = await fixture.makeLoadedTuberose()
+        await relaunched.refreshTokens()
+
+        XCTAssertNil(relaunched.tokenRefreshError)
+        XCTAssertEqual(relaunched.tokens, [])
+        XCTAssertNil(fixture.storage.local[splatoon2])
+        XCTAssertEqual(fixture.storage.writeCount, writes)
+        XCTAssertEqual(ledger(fixture).excludedRecordIDs(forHost: splatoon2)?.count, 1)
+    }
+
+    func testTheDigestOutlivesAProcessStoppedRightAfterTheRemoval() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let stored = try TokenFixture.token(host: splatoon2, accessToken: "stored")
+        fixture.storage.local[splatoon2] = stored
+        let tuberose = await fixture.makeLoadedTuberose()
+        let (ledger, host) = (ledger(fixture), splatoon2)
+        let wasJournaled = OSAllocatedUnfairLock(initialState: false)
+        fixture.storage.onDelete = { _ in
+            let isJournaled = ledger.journal.entries.digests[host] == [TokenRecordScanner.digest(of: stored)]
+            wasJournaled.withLock { $0 = isJournaled }
+        }
+
+        try await tuberose.deleteToken(forHost: splatoon2)
+
+        XCTAssertTrue(wasJournaled.withLock { $0 })
+        XCTAssertEqual(ledger.generation(forHost: splatoon2), 1)
+    }
+
+    func testAJournalWithoutGenerationsAndDigestsIsStillRead() throws {
+        struct Earlier: Encodable {
+            let pending: Set<String>
+            let deleted: [String: Date]
+        }
+        let fixture = try TuberoseFixture(testCase: self)
+        let smash = "app.smashbros.nintendo.net"
+        let date = Date(timeIntervalSinceReferenceDate: 1_000)
+        let earlier = Earlier(pending: [smash], deleted: [splatoon2: date])
+        try PropertyListEncoder().encode(earlier).write(to: fixture.tokenDeletionJournal.url)
+
+        let entries = fixture.tokenDeletionJournal.entries
+
+        XCTAssertEqual(entries.pending, [smash])
+        XCTAssertEqual(entries.deleted, [splatoon2: date])
+        XCTAssertEqual(entries.generation, [:])
+        XCTAssertEqual(entries.digests, [:])
+        // The list an earlier version cached for it still counts.
+        fixture.consentStore.set([splatoon2: [String]()], forKey: "ExcludedTokenRecordIDs")
+        XCTAssertEqual(ledger(fixture).excludedRecordIDs(forHost: splatoon2), [])
     }
 }
