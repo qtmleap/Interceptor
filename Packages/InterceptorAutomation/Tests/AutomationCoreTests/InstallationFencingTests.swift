@@ -1,0 +1,149 @@
+@testable import AutomationCore
+import Foundation
+import XCTest
+
+private struct Lapsed: Error, Equatable {}
+
+private final class Lapse: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lapsed = false
+    private var asked = 0
+    var isLapsed: Bool { get { lock.withLock { lapsed } } set { lock.withLock { lapsed = newValue } } }
+    var count: Int { lock.withLock { asked } }
+    func check() throws {
+        try lock.withLock {
+            asked += 1
+            if lapsed { throw Lapsed() }
+        }
+    }
+}
+
+/// A writer that may no longer commit leaves the activation document exactly as it was.
+final class InstallationFencingTests: AutomationTestCase {
+    private func shared(_ catalog: URL) -> URL { catalog.appendingPathExtension("activation") }
+    private func coordinator(_ catalog: URL, _ lapse: Lapse) -> InstallationCoordinator {
+        InstallationCoordinator(catalogURL: catalog, activationURL: shared(catalog)).fenced { try lapse.check() }
+    }
+
+    private func package(_ source: String = "// original") throws -> PluginPackage {
+        try PluginPackage.validate(Data("""
+        {"manifest":{"schemaVersion":2,"id":"\(pluginID.uuidString)","name":"P","version":"1.0.0",
+        "matches":[{"hosts":["example.com"],"methods":["GET"],"path":{"kind":"exact","value":"/"},"hooks":{"request":{"onEnter":"a.js"}}}],
+        "read":{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"none"}},
+        "write":{"requestBody":false,"responseBody":false},"endpointBindings":[],"settings":{}},"sourceFiles":{"a.js":"\(source)"}}
+        """.utf8))
+    }
+
+    private func request(_ p: PluginPackage, file: URL, sequence: Int) async throws -> InstallationRequest {
+        let s = try snap(indexJSON(sequence: sequence, pkg: p.bytes))
+        let r = try await AutomationStore(fileURL: file).accept(s, acknowledgeUnverified: true, now: now)
+        return InstallationRequest(package: p, snapshot: s, expectedSourceGeneration: r.generation, operation: .add)
+    }
+
+    /// `p` installed from the repository, which only then can be updated from it.
+    private func installed(_ p: PluginPackage, file: URL, _ c: InstallationCoordinator) async throws -> InstallationState {
+        let add = try await request(p, file: file, sequence: 1)
+        return try c.batch([add], expectedSelectionGeneration: c.state().selectionGeneration, now: now)
+    }
+
+    private func assertLapsed(_ label: String, at url: URL, file: StaticString = #filePath, line: UInt = #line,
+                              _ body: () throws -> Void) throws
+    {
+        let before = try Data(contentsOf: url)
+        XCTAssertThrowsError(try body(), label, file: file, line: line) {
+            XCTAssertTrue($0 is Lapsed, "\(label): \($0)", file: file, line: line)
+        }
+        XCTAssertEqual(try Data(contentsOf: url), before, label, file: file, line: line)
+    }
+
+    func testEveryGrantChangeOfALapsedWriterLeavesTheDocumentUntouched() async throws {
+        let f = tempFile(), lapse = Lapse(), c = coordinator(f, lapse), p = try package(), next = try package("// next")
+        let imported = try await installed(p, file: f, c)
+        let id = imported.installed[0].id, selection = imported.selectionGeneration
+        let approval = InstallationApproval(packageBytes: p.bytes, expectedGrantGeneration: imported.activation.generation)
+
+        lapse.isLapsed = true
+        try assertLapsed("activate", at: shared(f)) {
+            _ = try c.activate(revisionID: id, expectedSelectionGeneration: selection, approval: approval, captureConsent: { true })
+        }
+        lapse.isLapsed = false
+        let active = try c.activate(revisionID: id, expectedSelectionGeneration: selection, approval: approval,
+                                    captureConsent: { true })
+        let update = try await request(next, file: f, sequence: 2)
+        let updated = InstallationApproval(packageBytes: next.bytes, expectedGrantGeneration: active.activation.generation)
+
+        lapse.isLapsed = true
+        try assertLapsed("deactivate", at: shared(f)) {
+            _ = try c.deactivate(revisionID: id, expectedSelectionGeneration: active.selectionGeneration)
+        }
+        try assertLapsed("deactivateAll", at: shared(f)) { _ = try c.deactivateAll() }
+        try assertLapsed("delete", at: shared(f)) {
+            _ = try c.delete(revisionID: id, expectedSelectionGeneration: active.selectionGeneration)
+        }
+        try assertLapsed("update", at: shared(f)) {
+            _ = try c.update(update, baseRevisionID: id, expectedSelectionGeneration: active.selectionGeneration,
+                             approval: updated, now: now, captureConsent: { true })
+        }
+        XCTAssertEqual(try c.state().activation, active.activation)
+    }
+
+    /// Lapses after the first ask, while the catalog is staged, so only the ask before the publication can see it.
+    func testALapseWhileTheCatalogIsStagedStillKeepsThePublicationOut() async throws {
+        let f = tempFile(), lapse = Lapse(), c = coordinator(f, Lapse()), p = try package(), next = try package("// next")
+        var state = try await installed(p, file: f, c)
+        state = try c.activate(revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
+                               approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation),
+                               captureConsent: { true })
+        let update = try await request(next, file: f, sequence: 2)
+        let stalling = InstallationCoordinator(catalogURL: f, activationURL: shared(f),
+                                               catalogWriter: { try $0.replace(with: $1); lapse.isLapsed = true },
+                                               activationWriter: { try $0.replace(with: $1) }).fenced { try lapse.check() }
+
+        try assertLapsed("update", at: shared(f)) {
+            _ = try stalling.update(update, baseRevisionID: state.installed[0].id,
+                                    expectedSelectionGeneration: state.selectionGeneration,
+                                    approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation),
+                                    now: now, captureConsent: { true })
+        }
+        XCTAssertEqual(lapse.count, 2)
+    }
+
+    /// The barrier that initializes a legacy document is a write of it too.
+    func testALapsedWriterDoesNotWriteTheBarrierOverALegacyDocument() async throws {
+        let f = tempFile(), lapse = Lapse(), p = try package()
+        let revision = try await AutomationStore(fileURL: f).importLocal(p.bytes)
+        let store = PluginActivationStore(fileURL: shared(f), catalogURL: f)
+        let granted = try await store.activate(p, revisionID: revision.id, expectedGeneration: store.snapshot().generation)
+        lapse.isLapsed = true
+
+        try assertLapsed("coordinator", at: shared(f)) { _ = try coordinator(f, lapse).deactivateAll() }
+        let before = try Data(contentsOf: shared(f))
+        do {
+            _ = try await store.revoke(revisionID: revision.id) { try lapse.check() }
+            XCTFail("a lapsed writer must not revoke")
+        } catch { XCTAssertTrue(error is Lapsed, "\(error)") }
+        XCTAssertEqual(try Data(contentsOf: shared(f)), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared(f).appendingPathExtension("initialized").path))
+        let current = try await store.snapshot()
+        XCTAssertEqual(current, granted)
+    }
+
+    func testTheGrantStoreAsksBeforeItWritesAndNotForANoOp() async throws {
+        let f = tempFile(), lapse = Lapse(), p = try package()
+        let revision = try await AutomationStore(fileURL: f).importLocal(p.bytes)
+        let store = PluginActivationStore(fileURL: shared(f))
+        let empty = try await store.snapshot()
+        lapse.isLapsed = true
+        do {
+            _ = try await store.activate(p, revisionID: revision.id, expectedGeneration: empty.generation) { try lapse.check() }
+            XCTFail("a lapsed writer must not grant")
+        } catch { XCTAssertTrue(error is Lapsed, "\(error)") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared(f).path))
+
+        let granted = try await store.activate(p, revisionID: revision.id, expectedGeneration: empty.generation)
+        let asked = lapse.count
+        let again = try await store.activate(p, revisionID: revision.id, expectedGeneration: granted.generation) { try lapse.check() }
+        XCTAssertEqual(again, granted)
+        XCTAssertEqual(lapse.count, asked)
+    }
+}

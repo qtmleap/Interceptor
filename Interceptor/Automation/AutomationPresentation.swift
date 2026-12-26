@@ -104,7 +104,8 @@ enum AutomationErrorText {
             case .internalFailure: return "AUTO_ERR_GENERIC"
             }
         default:
-            return "AUTO_ERR_GENERIC"
+            // A writer refused by its lease published nothing.
+            return error is GrantPublicationError ? "AUTO_ERR_SAVE" : "AUTO_ERR_GENERIC"
         }
     }
 }

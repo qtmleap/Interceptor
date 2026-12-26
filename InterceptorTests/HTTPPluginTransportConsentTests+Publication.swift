@@ -132,3 +132,195 @@ extension HTTPPluginTransportConsentTests {
         }
     }
 }
+
+// MARK: - The fence before a commit
+
+extension HTTPPluginTransportConsentTests {
+    /// A pending store on a clock the test sets, or makes step past a whole lease on every read.
+    private final class Writer: Sendable {
+        let time = OSAllocatedUnfairLock(initialState: (now: Date(), step: TimeInterval(0)))
+        let directory = URL.temporaryDirectory.appending(path: "GrantFence-\(UUID().uuidString)")
+        let suite = "InterceptorTests.\(UUID().uuidString)"
+        let package: PluginPackage
+        var catalogURL: URL { directory.appending(path: "catalog.json") }
+        var activationURL: URL { directory.appending(path: "active.json") }
+        var coordinator: InstallationCoordinator {
+            InstallationCoordinator(catalogURL: catalogURL, activationURL: activationURL)
+        }
+
+        var pending: PendingRevocationStore {
+            PendingRevocationStore(
+                fileURL: directory.appending(path: "pending.json"), defaults: UserDefaults(suiteName: suite) ?? .standard,
+                now: { [time] in time.withLock { $0.now += $0.step; return $0.now } },
+            )
+        }
+
+        init() throws {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            package = try OutboundAppFixtures.package()
+        }
+
+        func advance(_ seconds: TimeInterval) {
+            time.withLock { $0.now += seconds }
+        }
+
+        /// Every writer from here on is suspended past its lease between its begin and its commit.
+        func suspendWriters(_ isSuspending: Bool = true) {
+            time.withLock { $0.step = isSuspending ? PendingRevocationStore.publicationLease + 1 : 0 }
+        }
+
+        func bytes() -> Data? {
+            try? Data(contentsOf: activationURL)
+        }
+
+        func fenced(_ token: UUID) -> InstallationCoordinator {
+            coordinator.fenced { [pending] in try pending.verifyGrantPublicationLease(token) }
+        }
+    }
+
+    private func writer() throws -> Writer {
+        let writer = try Writer()
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: writer.directory)
+            UserDefaults().removePersistentDomain(forName: writer.suite)
+        }
+        return writer
+    }
+
+    private func assertLapsed(_ error: any Error, _ label: String = "") {
+        XCTAssertEqual(error as? GrantPublicationError, .leaseExpired, label)
+    }
+
+    func testTheFenceRenewsAHeldLeaseAndClosesTheEarlierPermits() throws {
+        let writer = try writer()
+        let pending = writer.pending
+        let token = pending.beginGrantPublication()
+        writer.advance(10)
+        try pending.verifyGrantPublicationLease(token)
+        writer.advance(10)
+        XCTAssertTrue(pending.isGrantPublicationInProgress, "renewed for a whole lease")
+        writer.advance(PendingRevocationStore.publicationLease)
+        let lapsed = try XCTUnwrap(pending.permitStamp)
+        XCTAssertThrowsError(try pending.verifyGrantPublicationLease(token)) { assertLapsed($0) }
+        XCTAssertEqual(pending.permitStamp, lapsed, "a refused writer changes nothing")
+
+        let next = pending.beginGrantPublication()
+        let stamp = UserDefaults(suiteName: writer.suite)?.string(forKey: "pendingRevocationGrantStamp")
+        try pending.verifyGrantPublicationLease(next)
+        XCTAssertNotEqual(UserDefaults(suiteName: writer.suite)?.string(forKey: "pendingRevocationGrantStamp"), stamp)
+    }
+
+    func testALeaseWrittenBeforeTheClockWasSetBackIsLapsed() throws {
+        let writer = try writer()
+        let pending = writer.pending
+        let token = pending.beginGrantPublication()
+        writer.advance(-86_400)
+        XCTAssertFalse(pending.isGrantPublicationInProgress, "a crash must not keep the permits closed for a day")
+        XCTAssertNotNil(pending.permitStamp)
+        XCTAssertThrowsError(try pending.verifyGrantPublicationLease(token)) { assertLapsed($0) }
+
+        let next = pending.beginGrantPublication()
+        try pending.verifyGrantPublicationLease(next)
+        pending.endGrantPublication(next)
+        XCTAssertFalse(pending.isGrantPublicationInProgress)
+    }
+
+    func testASuspendedWriterDoesNotCommitAndAnOverlappingOneIsNotDisturbed() throws {
+        let writer = try writer()
+        let pending = writer.pending, coordinator = writer.coordinator
+        let imported = try coordinator.importLocal(writer.package.bytes,
+                                                   expectedSelectionGeneration: coordinator.state().selectionGeneration)
+        let revisionID = try XCTUnwrap(imported.installed.first).id
+        let approval = InstallationApproval(packageBytes: writer.package.bytes,
+                                            expectedGrantGeneration: imported.activation.generation)
+
+        // The second begins while the first still holds its lease, which then lapses first.
+        let first = pending.beginGrantPublication()
+        writer.advance(10)
+        let second = pending.beginGrantPublication()
+        writer.advance(PendingRevocationStore.publicationLease - 9)
+        func leases() -> [String: Double] {
+            UserDefaults(suiteName: writer.suite)?.dictionary(forKey: "pendingRevocationGrantPublications")
+                as? [String: Double] ?? [:]
+        }
+        let held = try XCTUnwrap(leases()[second.uuidString])
+        var before = writer.bytes()
+        XCTAssertThrowsError(try writer.fenced(first).activate(
+            revisionID: revisionID, expectedSelectionGeneration: imported.selectionGeneration,
+            approval: approval, captureConsent: { true },
+        )) { assertLapsed($0) }
+        XCTAssertEqual(writer.bytes(), before)
+        XCTAssertEqual(leases()[second.uuidString], held, "the refusal leaves the other lease as it was")
+
+        let granted = try writer.fenced(second).activate(
+            revisionID: revisionID, expectedSelectionGeneration: imported.selectionGeneration,
+            approval: approval, captureConsent: { true },
+        )
+        XCTAssertTrue(granted.activation.contains(revisionID: revisionID))
+        before = writer.bytes()
+        XCTAssertThrowsError(try writer.fenced(first).deactivate(
+            revisionID: revisionID, expectedSelectionGeneration: granted.selectionGeneration,
+        )) { assertLapsed($0) }
+        XCTAssertEqual(writer.bytes(), before)
+
+        pending.endGrantPublication(first)
+        XCTAssertTrue(pending.isGrantPublicationInProgress, "the other writer still holds its lease")
+        try pending.verifyGrantPublicationLease(second)
+        pending.endGrantPublication(second)
+        XCTAssertFalse(pending.isGrantPublicationInProgress)
+    }
+
+    @MainActor
+    private func controller(of writer: Writer, coordinated: Bool) async throws -> AutomationController {
+        let catalog = AutomationStore(fileURL: writer.catalogURL)
+        let snapshot = try AutomationFixtures.snapshot(packages: [writer.package])
+        let controller = AutomationController(
+            store: catalog, client: FakeRepositoryClient(snapshot: snapshot, packages: [writer.package]),
+            executor: FakeScriptRunner(),
+            activationStore: PluginActivationStore(fileURL: writer.activationURL, catalogURL: writer.catalogURL),
+            installationCoordinator: coordinated ? writer.coordinator : nil, pendingRevocationStore: writer.pending,
+            hasCaptureConsent: { true }, stopCapture: {},
+        )
+        await controller.load()
+        return controller
+    }
+
+    @MainActor
+    func testTheControllerFencesItsGrantsAndRevocations() async throws {
+        for coordinated in [true, false] {
+            let label = coordinated ? "coordinator" : "grant store"
+            let writer = try writer()
+            let revision: InstalledRevision
+            if coordinated {
+                let coordinator = writer.coordinator
+                revision = try XCTUnwrap(coordinator.importLocal(
+                    writer.package.bytes, expectedSelectionGeneration: coordinator.state().selectionGeneration,
+                ).installed.first)
+            } else {
+                revision = try await AutomationStore(fileURL: writer.catalogURL).importLocal(writer.package.bytes)
+            }
+            let controller = try await controller(of: writer, coordinated: coordinated)
+            let store = PluginActivationStore(fileURL: writer.activationURL, catalogURL: writer.catalogURL)
+            let empty = try await store.snapshot()
+
+            writer.suspendWriters()
+            var before = writer.bytes()
+            await controller.activate(revision, expectedGeneration: empty.generation)
+            XCTAssertEqual(controller.activationError as? GrantPublicationError, .leaseExpired, label)
+            XCTAssertEqual(controller.activationErrorKey, "AUTO_ERR_SAVE", label)
+            XCTAssertEqual(writer.bytes(), before, label)
+
+            writer.suspendWriters(false)
+            await controller.activate(revision, expectedGeneration: empty.generation)
+            let granted = try await store.snapshot()
+            XCTAssertTrue(granted.contains(revisionID: revision.id), label)
+
+            writer.suspendWriters()
+            before = writer.bytes()
+            let isRevoked = await controller.revokeActivation(id: revision.id)
+            XCTAssertFalse(isRevoked, label)
+            XCTAssertEqual(writer.bytes(), before, label)
+            XCTAssertEqual(controller.pendingRevocations, [revision.id], "\(label): a refused revocation stays pending")
+        }
+    }
+}

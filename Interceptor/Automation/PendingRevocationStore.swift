@@ -5,6 +5,20 @@ enum PendingRevocationStoreError: Error, Equatable {
     case sharedContainerUnavailable
 }
 
+/// What the pending list says about one revision.
+enum PendingRevocationStatus: Sendable, Equatable {
+    case allowed
+    /// The list was read and names it.
+    case confirmedRevoked
+    /// It cannot be told now. Nothing may run, though the revision may turn out to be granted still.
+    case temporarilyUnavailable
+}
+
+enum GrantPublicationError: Error, Equatable {
+    /// The publication outlived its lease, so permits may have opened again. Nothing may be committed under it.
+    case leaseExpired
+}
+
 /// Plugin revisions whose revocation could not be written. The app records them; the tunnel and Auto Connect treat
 /// every listed revision as revoked until reconciliation removes it.
 struct PendingRevocationStore: Sendable {
@@ -79,7 +93,12 @@ struct PendingRevocationStore: Sendable {
 
     var isGrantPublicationInProgress: Bool {
         let time = now().timeIntervalSince1970
-        return publications.values.contains { $0 > time }
+        return publications.values.contains { Self.isLive($0, at: time) }
+    }
+
+    /// An end further ahead than a whole lease was written before the clock was set back, so it has lapsed too.
+    private static func isLive(_ expiry: Double, at time: Double) -> Bool {
+        expiry > time && expiry <= time + publicationLease
     }
 
     private var publications: [String: Double] {
@@ -95,6 +114,22 @@ struct PendingRevocationStore: Sendable {
         updatePublications { $0[token.uuidString] = now().timeIntervalSince1970 + Self.publicationLease }
         noteGrantStamp()
         return token
+    }
+
+    /// Asked right before what `token` publishes is committed, as its writer may have been suspended past the lease.
+    /// Renews a lease still held, and closes every permit taken before. Throws once it has lapsed.
+    func verifyGrantPublicationLease(_ token: UUID) throws {
+        try Self.publicationLock.withLock {
+            let time = now().timeIntervalSince1970
+            var leases = publications
+            guard let expiry = leases[token.uuidString], Self.isLive(expiry, at: time) else {
+                throw GrantPublicationError.leaseExpired
+            }
+            leases[token.uuidString] = time + Self.publicationLease
+            defaults.set(leases, forKey: Self.publicationsKey)
+            // The token before the stamp, as when the publication began.
+            noteGrantStamp()
+        }
     }
 
     /// Called right after, also when the publication failed. Ends that publication only, not an overlapping one.
@@ -113,7 +148,7 @@ struct PendingRevocationStore: Sendable {
     private func updatePublications(_ change: (inout [String: Double]) -> Void) {
         Self.publicationLock.withLock {
             let time = now().timeIntervalSince1970
-            var active = publications.filter { $0.value > time }
+            var active = publications.filter { Self.isLive($0.value, at: time) }
             change(&active)
             defaults.set(active, forKey: Self.publicationsKey)
             defaults.synchronize()
@@ -133,7 +168,14 @@ struct PendingRevocationStore: Sendable {
 
     /// Fails closed, like `hasPending`.
     func blocks(_ id: String) -> Bool {
-        hasWriteFailure || (try? load())?.contains(id) != false
+        status(for: id) != .allowed
+    }
+
+    func status(for id: String) -> PendingRevocationStatus {
+        // The flag is read after the list, so that a write failing in between is still seen. After one the list is not
+        // trustworthy, what it names included: a removal that failed leaves its entry behind.
+        guard let listed = try? load(), !hasWriteFailure else { return .temporarilyUnavailable }
+        return listed.contains(id) ? .confirmedRevoked : .allowed
     }
 
     /// Empty only when the container is there and holds no list. Throws when the container is unavailable, or the file

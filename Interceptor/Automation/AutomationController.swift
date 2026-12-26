@@ -398,9 +398,10 @@ final class AutomationController {
             let receipt = try await withInstallation { coordinator in
                 // In the worker, so no suspension separates either call from the publication. Also after a failure,
                 // which can follow a publication that took effect.
-                let publication = permits?.beginGrantPublication()
-                defer { permits?.endGrantPublication(publication) }
-                return try body(coordinator)
+                guard let permits else { return try body(coordinator) }
+                let publication = permits.beginGrantPublication()
+                defer { permits.endGrantPublication(publication) }
+                return try body(coordinator.publishing { try permits.verifyGrantPublicationLease(publication) })
             }
             await refreshCatalog()
             return receipt // No cancellation check after confirmed publication.
@@ -645,11 +646,14 @@ final class AutomationController {
             }
             await reconcileActivation(approvals, catalog: current)
             guard storeError == nil, activationError == nil, pendingRevocations.isEmpty else { return }
-            let publication = pendingRevocationStore?.beginGrantPublication()
-            defer { pendingRevocationStore?.endGrantPublication(publication) }
+            let permits = pendingRevocationStore
+            let publication = permits?.beginGrantPublication()
+            defer { permits?.endGrantPublication(publication) }
             do {
-                activationSnapshot = try await activationStore.activate(revision.package, revisionID: revision.id,
-                                                                        expectedGeneration: expectedGeneration)
+                activationSnapshot = try await activationStore.activate(
+                    revision.package, revisionID: revision.id, expectedGeneration: expectedGeneration,
+                    beforePublish: { if let publication { try permits?.verifyGrantPublicationLease(publication) } },
+                )
                 activationError = nil
                 activationErrorPreservesStore = false
             } catch { recordActivationFailure(error, preservesStore: true) }
@@ -683,10 +687,14 @@ final class AutomationController {
             }
         }
         guard let activationStore else { return true }
-        let publication = pendingRevocationStore?.beginGrantPublication()
-        defer { pendingRevocationStore?.endGrantPublication(publication) }
+        let permits = pendingRevocationStore
+        let publication = permits?.beginGrantPublication()
+        defer { permits?.endGrantPublication(publication) }
         do {
-            activationSnapshot = try await activationStore.revoke(revisionID: id)
+            activationSnapshot = try await activationStore.revoke(
+                revisionID: id,
+                beforePublish: { if let publication { try permits?.verifyGrantPublicationLease(publication) } },
+            )
             clearPendingRevocation(id)
             if pendingRevocations.isEmpty {
                 activationError = nil

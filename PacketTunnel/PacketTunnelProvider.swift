@@ -72,8 +72,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     store: activationStore, snapshot: $0,
                     hasCaptureConsent: { CaptureAuthorization.isGranted && lifecycle.isCurrent(ticket) },
                     outboundObserver: observer,
-                    // Also true for every revision while a revocation write has failed, so no plugin runs then.
-                    isRevocationPending: { pendingRevocations.blocks($0) },
+                    // While the list cannot be read or a write of it has failed, no plugin runs; only a listed one for good.
+                    revocationStatus: { pendingRevocations.status(for: $0) },
                     revocationStamp: { pendingRevocations.permitStamp },
                     diagnostics: { PluginExecutionDiagnosticsStore.shared.record($0, $1) },
                 )

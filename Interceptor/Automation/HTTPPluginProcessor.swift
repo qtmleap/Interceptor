@@ -16,11 +16,9 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     private let hasCaptureConsent: @Sendable () -> Bool
     /// Cleared by `shutdown`, or once the grants are seen to differ from `snapshot`, for the checks that cannot suspend.
     private let isOpen: OSAllocatedUnfairLock<Bool>
-    private let isRevocationPending: @Sendable (String) -> Bool
+    private let revocations: HTTPPluginRevocationLedger
     /// Changes with every revocation and grant publication; `nil` while a publication is under way.
     private let revocationStamp: @Sendable () -> String?
-    /// Revisions seen listed as revoked, for the check on the transport's event loop, which must not read the list.
-    private let revoked = OSAllocatedUnfairLock(initialState: Set<String>())
     private let outbound: HTTPPluginOutboundDispatcher
     private let outboundTransport: any HTTPPluginOutboundTransport
     private let fetchExecutor = JavaScriptFetchExecutor()
@@ -33,6 +31,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
          outboundObserver: HTTPPluginOutboundDispatcher.Observer? = nil,
          fetchObserver: HTTPPluginFetchDispatcher.Observer? = nil,
          isRevocationPending: @escaping @Sendable (String) -> Bool = { _ in false },
+         // Takes the place of `isRevocationPending`, which cannot tell a revocation from a list that cannot be read.
+         revocationStatus: (@Sendable (String) -> PendingRevocationStatus)? = nil,
          revocationStamp: @escaping @Sendable () -> String? = { "" },
          diagnostics: PluginDiagnosticsRecorder? = nil)
     {
@@ -43,7 +43,9 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         self.isOpen = isOpen
         let transport = outboundTransport.gated { isOpen.withLock { $0 } && hasCaptureConsent() }
         self.outboundTransport = transport
-        self.isRevocationPending = isRevocationPending
+        revocations = HTTPPluginRevocationLedger(
+            status: revocationStatus ?? { isRevocationPending($0) ? .confirmedRevoked : .allowed },
+        )
         self.revocationStamp = revocationStamp
         outbound = HTTPPluginOutboundDispatcher(transport: transport, observer: outboundObserver, diagnostics: diagnostics)
         fetchDispatcher = HTTPPluginFetchDispatcher(observer: fetchObserver, diagnostics: diagnostics)
@@ -80,36 +82,37 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     /// The recheck for work already admitted for these revisions. A revocation the app could not write to the grants
-    /// leaves the generation unchanged, so the pending list is read as well, on both sides of the suspension.
-    private func isAuthorized(_ revisionIDs: Set<String>) async -> Bool {
-        guard !revisionIDs.contains(where: isRevoked) else { return false }
+    /// leaves the generation unchanged, so the pending list is read as well, on both sides of the suspension. Work also
+    /// ends once that list could not be read at any time since `epoch`.
+    private func isAuthorized(_ revisionIDs: Set<String>, since epoch: UInt64) async -> Bool {
+        guard !revisionIDs.contains(where: revocations.isBlocked), revocations.isCurrent(epoch) else { return false }
         let authorized = await isAuthorized()
-        return authorized && !revisionIDs.contains(where: isRevoked)
+        return authorized && !revisionIDs.contains(where: revocations.isBlocked) && revocations.isCurrent(epoch)
     }
 
-    /// Reads the pending list, so never on an event loop. What it reports is kept for `permit`.
-    private func isRevoked(_ revisionID: String) -> Bool {
-        guard isRevocationPending(revisionID) else { return false }
-        revoked.withLock { _ = $0.insert(revisionID) }
-        return true
+    /// Whether to leave a revision out of a phase as revoked. Throws once that cannot be told, which discards the phase.
+    private func isLeftOut(_ revisionID: String, since epoch: UInt64) throws -> Bool {
+        let isBlocked = revocations.isBlocked(revisionID)
+        guard revocations.isCurrent(epoch) else { throw Failure.revoked }
+        return isBlocked
     }
 
-    /// The synchronous part of `isAuthorized(_:)`, asked where the bytes leave. Take it before the asynchronous checks
-    /// that precede a send: a revocation published after them then changes the stamp. Without a stamp, while grants are
-    /// being published, the permit never allows: the grants read for it may still be the old ones.
-    private func permit(for revisionIDs: Set<String>) -> @Sendable () -> Bool {
+    /// The synchronous part of `isAuthorized(_:since:)`, asked where the bytes leave. Take it before the asynchronous
+    /// checks that precede a send: a revocation published after them then changes the stamp. Without a stamp, while grants
+    /// are being published, the permit never allows: the grants read for it may still be the old ones.
+    private func permit(for revisionIDs: Set<String>, since epoch: UInt64) -> @Sendable () -> Bool {
         guard let stamp = revocationStamp() else { return { false } }
-        return { [revoked, revocationStamp] in
-            revocationStamp() == stamp && revoked.withLock { $0.isDisjoint(with: revisionIDs) }
+        return { [revocations, revocationStamp] in
+            revocationStamp() == stamp && revocations.allows(revisionIDs, since: epoch)
         }
     }
 
     /// Each intent rechecks its own revision, and those it derives from, until its bytes leave.
-    private func submit(_ intents: [AttributedIntent]) {
+    private func submit(_ intents: [AttributedIntent], since epoch: UInt64) {
         for item in intents {
             let revisions = item.revisions
-            let isPermitted = permit(for: revisions)
-            outbound.submit([item.intent], isPermitted: isPermitted) { [self] in await isAuthorized(revisions) }
+            let isPermitted = permit(for: revisions, since: epoch)
+            outbound.submit([item.intent], isPermitted: isPermitted) { [self] in await isAuthorized(revisions, since: epoch) }
         }
     }
 
@@ -135,22 +138,24 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.
     /// Each revision's sends leave as soon as its own run succeeds, and its failure does not stop the others.
     /// `budget` is what the synchronous sends of the phase left of its actions, which the runs share.
-    private func submitDeferred(_ runs: [DeferredRun], host: String, budget: Int) {
+    private func submitDeferred(_ runs: [DeferredRun], host: String, budget: Int, since epoch: UInt64) {
         let subjects = runs.map { PluginDiagnosticSubject(host: host, pluginID: $0.revisionID) }
         fetchDispatcher.submit(subjects: subjects) { [self] report in
             var failure: (any Error)?
             var remaining = budget
-            for run in runs where !isRevoked(run.revisionID) {
+            for run in runs {
+                // A confirmed revocation only leaves its run out. A list that could not be read fails it, in `evaluate`.
+                if revocations.isBlocked(run.revisionID), revocations.isCurrent(epoch) { continue }
                 let subject = PluginDiagnosticSubject(host: host, pluginID: run.revisionID)
                 do {
                     var intents: [AttributedIntent] = []
                     // The complete result is validated before any send; `evaluate` rechecks authorization last.
-                    try await evaluate(run, intents: &intents)
+                    try await evaluate(run, since: epoch, intents: &intents)
                     try Task.checkCancellation()
                     // All of a run's sends or none of them; a run that does not fit spends nothing.
                     guard intents.count <= remaining else { throw Failure.invalidResult }
                     remaining -= intents.count
-                    submit(intents)
+                    submit(intents, since: epoch)
                     report(subject, nil)
                 } catch {
                     report(subject, error)
@@ -167,14 +172,14 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         }
     }
 
-    private func evaluate(_ run: DeferredRun, intents: inout [AttributedIntent]) async throws {
+    private func evaluate(_ run: DeferredRun, since epoch: UInt64, intents: inout [AttributedIntent]) async throws {
         try Task.checkCancellation()
         let executor = fetchExecutor, transport = outboundTransport
         let revisions: Set = [run.revisionID]
-        guard await isAuthorized(revisions) else { throw Failure.revoked }
+        guard await isAuthorized(revisions, since: epoch) else { throw Failure.revoked }
         let authorization: @Sendable () async -> Bool = { [self] in
             guard !Task.isCancelled else { return false }
-            return await isAuthorized(revisions)
+            return await isAuthorized(revisions, since: epoch)
         }
         let manifest = run.manifest
         let output = try await withTaskCancellationHandler {
@@ -182,13 +187,14 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
                                      configJSON: run.config)
             { [self] request in
                 let response = try await Self.fetch(request, manifest: manifest, via: transport,
-                                                    isPermitted: permit(for: revisions), isAuthorized: authorization)
+                                                    isPermitted: permit(for: revisions, since: epoch),
+                                                    isAuthorized: authorization)
                 // Revoked while the request was in flight: the reply never reaches the plugin.
                 guard await authorization() else { throw Failure.revoked }
                 return response
             }
         } onCancel: { executor.cancel() }
-        guard await isAuthorized(revisions) else { throw Failure.revoked }
+        guard await isAuthorized(revisions, since: epoch) else { throw Failure.revoked }
         let fields = try Self.validate(output: output, manifest: run.manifest, revisionID: run.revisionID, intents: &intents)
         // response.leave cannot mutate: any mutation is an invalid result.
         guard fields["mutation"] == nil else { throw Failure.invalidResult }
@@ -205,6 +211,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     func processEnter(_ phase: HTTPPluginPhase, request: HTTPPluginRequest,
                       response: HTTPPluginResponse?) async throws -> HTTPPluginEnterResult
     {
+        // Before anything is read: what follows is discarded if the pending list cannot be read at any time from here.
+        let epoch = revocations.epoch
         try await admission.acquire()
         // No await inside a defer: release explicitly on every path.
         let result: PhaseResult
@@ -213,7 +221,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
             if Task.isCancelled {
                 throw JavaScriptExecutionError.cancelled
             }
-            result = try await processAdmitted(phase, request: request, response: response)
+            result = try await processAdmitted(phase, request: request, response: response, since: epoch)
         } catch {
             await admission.release()
             throw error
@@ -224,13 +232,13 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
         let involved = result.contributors.union(result.intents.flatMap(\.revisions)).union(result.deferred.map(\.revisionID))
         // Taken before the asynchronous checks, so that whatever is recorded or published after them changes the stamp.
-        let isPermitted = permit(for: involved)
-        let authorized = await isAuthorized(result.contributors)
+        let isPermitted = permit(for: involved, since: epoch)
+        let authorized = await isAuthorized(result.contributors, since: epoch)
         // Cancelled during that wait: the phase is discarded, so none of its work may start.
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
         guard authorized else { throw Failure.revoked }
         // Asked again by the transport right before it applies the result, as a pending revocation changes no grant.
-        let isStillAuthorized: @Sendable () async -> Bool = { [self] in await isAuthorized(involved) }
+        let isStillAuthorized: @Sendable () async -> Bool = { [self] in await isAuthorized(involved, since: epoch) }
         // And then on its event loop, where nothing may wait or read a file.
         let isStillValid: @Sendable () -> Bool = { [self] in mayContinue && isPermitted() }
         guard !result.intents.isEmpty || !result.deferred.isEmpty else {
@@ -239,18 +247,18 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         }
         let host = request.host
         return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized, isStillValid: isStillValid,
-                                     onAccept: { [self] in commit(result, host: host) })
+                                     onAccept: { [self] in commit(result, host: host, since: epoch) })
     }
 
     /// Synchronous, and possibly late: an accepted phase is committed off the event loop, so a shutdown, a withdrawn
     /// consent or a revocation since it finished is honored here. The submitted work rechecks the grants itself.
-    private func commit(_ result: PhaseResult, host: String) {
-        guard mayContinue else { return }
+    private func commit(_ result: PhaseResult, host: String, since epoch: UInt64) {
+        guard mayContinue, revocations.isCurrent(epoch) else { return }
         // Already validated, so they do not wait on, or depend on, the deferred runs of other revisions.
-        submit(result.intents.filter { !$0.revisions.contains(where: isRevoked) })
+        submit(result.intents.filter { !$0.revisions.contains(where: revocations.isBlocked) }, since: epoch)
         if !result.deferred.isEmpty {
             let budget = max(0, JavaScriptLimits.maxActions - result.intents.count)
-            submitDeferred(result.deferred, host: host, budget: budget)
+            submitDeferred(result.deferred, host: host, budget: budget, since: epoch)
         }
     }
 
@@ -259,8 +267,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         isOpen.withLock { $0 } && isAdmitting
     }
 
-    private func processAdmitted(_ phase: HTTPPluginPhase, request: HTTPPluginRequest,
-                                 response: HTTPPluginResponse?) async throws -> PhaseResult
+    private func processAdmitted(_ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?,
+                                 since epoch: UInt64) async throws -> PhaseResult
     {
         guard await isAuthorized() else { throw Failure.revoked }
         guard let hook = JavaScriptHook(rawValue: phase.rawValue) else { throw Failure.invalidResult }
@@ -277,7 +285,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         for approved in snapshot.revisions {
             guard await isAuthorized() else { throw Failure.revoked }
             // A revocation the app could not write still takes effect.
-            guard !isRevoked(approved.revisionID) else { continue }
+            guard try !isLeftOut(approved.revisionID, since: epoch) else { continue }
             let package = approved.package, manifest = package.manifest
             guard manifest.matches.contains(where: {
                 $0.matches(method: request.method, host: request.host, path: request.path, status: isResponse ? response?.status : nil)
@@ -296,7 +304,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
             }
             guard await isAuthorized() else { throw Failure.revoked }
             // Revoked while it ran: nothing it produced is used.
-            guard !isRevoked(approved.revisionID) else { continue }
+            guard try !isLeftOut(approved.revisionID, since: epoch) else { continue }
             let earlier = intents.count
             let fields = try Self.validate(output: output, manifest: manifest, revisionID: approved.revisionID, intents: &intents)
             // Its plugin read what the revisions before it wrote.
@@ -317,7 +325,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
             }
         }
         // An earlier mutation cannot be taken back out of the body, so its revocation fails the phase.
-        guard await isAuthorized(contributors) else { throw Failure.revoked }
+        guard await isAuthorized(contributors, since: epoch) else { throw Failure.revoked }
         guard isEnter, !contributors.isEmpty else { return PhaseResult(intents: intents, deferred: deferred) }
         guard try JSONValue(parsing: body) != JSONValue(parsing: original) else {
             // Nothing to replace, but what is left to do may derive from what the contributors wrote.

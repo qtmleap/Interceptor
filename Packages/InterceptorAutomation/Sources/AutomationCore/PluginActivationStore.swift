@@ -56,8 +56,8 @@ public actor PluginActivationStore {
     /// Legacy caller compatibility. Once v2 is initialized, this cannot switch the selected revision.
     /// New app callers must use InstallationCoordinator's exact-byte approval and live-consent gate.
     @discardableResult
-    public func activate(_ package: PluginPackage, revisionID: String,
-                         expectedGeneration: UUID) throws -> PluginActivationSnapshot {
+    public func activate(_ package: PluginPackage, revisionID: String, expectedGeneration: UUID,
+                         beforePublish: (@Sendable () throws -> Void)? = nil) throws -> PluginActivationSnapshot {
         guard package.manifest.schemaVersion == 2, InstallationIdentity.valid(revisionID, package: package) else {
             throw AutomationError.invalidManifest
         }
@@ -71,16 +71,18 @@ public actor PluginActivationStore {
             var revisions = document.activation.revisions.filter { InstallationIdentity.family($0.revisionID) != family }
             revisions.append(.init(revisionID: revisionID, package: package))
             guard revisions.count <= Self.maxActiveRevisions else { throw AutomationError.limitExceeded }
-            return try saveUnlocked(&document, revisions: revisions)
+            return try saveUnlocked(&document, revisions: revisions, beforePublish: beforePublish)
         }
     }
 
     /// Revocation changes grants only, never the installed selection.
     @discardableResult
-    public func revoke(revisionID: String) throws -> PluginActivationSnapshot {
+    public func revoke(revisionID: String, beforePublish: (@Sendable () throws -> Void)? = nil) throws -> PluginActivationSnapshot {
         if let catalogURL {
-            return try InstallationCoordinator(catalogURL: catalogURL, activationURL: file.url,
-                catalogWriter: { try $0.replace(with: $1) }, activationWriter: writer).revokeGrants(revisionID: revisionID).activation
+            var coordinator = InstallationCoordinator(catalogURL: catalogURL, activationURL: file.url,
+                catalogWriter: { try $0.replace(with: $1) }, activationWriter: writer)
+            if let beforePublish { coordinator = coordinator.fenced(beforePublish: beforePublish) }
+            return try coordinator.revokeGrants(revisionID: revisionID).activation
         }
         return try file.locked {
             var document = try readUnlocked()
@@ -89,7 +91,7 @@ public actor PluginActivationStore {
                 // Without catalog context a v1 revoke could silently select the last historical revision.
                 throw InstallationError.activationUnavailable
             }
-            return try saveUnlocked(&document, revisions: remaining, invalidateApprovals: true)
+            return try saveUnlocked(&document, revisions: remaining, invalidateApprovals: true, beforePublish: beforePublish)
         }
     }
 
@@ -127,12 +129,14 @@ public actor PluginActivationStore {
     }
 
     private func saveUnlocked(_ document: inout ActivationDocument, revisions: [ActivatedPlugin],
-                              invalidateApprovals: Bool = false) throws -> PluginActivationSnapshot {
+                              invalidateApprovals: Bool = false,
+                              beforePublish: (@Sendable () throws -> Void)? = nil) throws -> PluginActivationSnapshot {
         let sorted = revisions.sorted { $0.revisionID < $1.revisionID }
         guard invalidateApprovals || sorted != document.activation.revisions else { return document.activation }
         document.activation = .init(generation: UUID(), revisions: sorted)
         let data = try document.encoded()
         if document.selections != nil { try ActivationInitialization.prepare(file, writer: writer) }
+        try beforePublish?()
         try writer(file, data)
         cached = (data, document)
         return document.activation

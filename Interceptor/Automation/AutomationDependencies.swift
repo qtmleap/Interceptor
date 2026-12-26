@@ -55,9 +55,20 @@ protocol InstallationCoordinating: Sendable {
     func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState
     func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID,
                 approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    /// Coordinates like this one, asking `beforePublish` right before each write of the activation document.
+    func publishing(after beforePublish: @escaping @Sendable () throws -> Void) -> any InstallationCoordinating
 }
 
-extension InstallationCoordinator: InstallationCoordinating {}
+extension InstallationCoordinating {
+    /// Doubles take no fence. A real wrapper has to forward it to the coordinator it wraps.
+    func publishing(after _: @escaping @Sendable () throws -> Void) -> any InstallationCoordinating { self }
+}
+
+extension InstallationCoordinator: InstallationCoordinating {
+    func publishing(after beforePublish: @escaping @Sendable () throws -> Void) -> any InstallationCoordinating {
+        fenced(beforePublish: beforePublish)
+    }
+}
 
 enum AutomationInstallationRoutingError: Error, Equatable, Sendable { case coordinatorRequired }
 

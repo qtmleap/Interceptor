@@ -50,6 +50,8 @@ public struct InstallationCoordinator: Sendable {
     private let activationFile: CatalogFile?
     private let catalogWriter: Writer
     private let activationWriter: Writer
+    /// Throws once the caller may no longer commit. See `fenced(beforePublish:)`.
+    private var beforePublish: (@Sendable () throws -> Void)?
 
     public init(catalogURL: URL, activationURL: URL?) {
         self.init(catalogURL: catalogURL, activationURL: activationURL,
@@ -62,6 +64,14 @@ public struct InstallationCoordinator: Sendable {
         activationFile = activationURL.map { CatalogFile(url: $0) }
         self.catalogWriter = catalogWriter
         self.activationWriter = activationWriter
+    }
+
+    /// A copy that asks `beforePublish` under the transaction's locks, right before each write of the activation
+    /// document. When it throws, that document is left as it was.
+    public func fenced(beforePublish: @escaping @Sendable () throws -> Void) -> Self {
+        var copy = self
+        copy.beforePublish = beforePublish
+        return copy
     }
 
     public func state() throws -> InstallationState {
@@ -306,12 +316,15 @@ public struct InstallationCoordinator: Sendable {
         try Task.checkCancellation()
         try prepublication()
         guard let activationFile else { throw InstallationError.activationUnavailable }
+        // The barrier below is a write of the activation document too.
+        try beforePublish?()
         // Prepare even for grant-only/delete writes. The unchanged legacy barrier preserves both
         // generations and grants; its marker and parent entries are durable before catalog staging.
         try ActivationInitialization.prepare(activationFile, barrier: barrier, writer: activationWriter)
         if staged != catalog { try catalogWriter(catalogFile, catalogBytes) }
         try Task.checkCancellation()
         try prepublication()
+        try beforePublish?()
         try activationWriter(activationFile, sharedBytes)
         return result
     }
