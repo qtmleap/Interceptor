@@ -120,6 +120,8 @@ extension Tuberose {
     @discardableResult
     func updateTokenDeletionBoundaries(in container: ModelContainer) async throws -> TokenRecordScanner.Exclusions {
         let ledger = tokenLedger
+        // One left by a stopped process has its records listed here too.
+        if !ledger.pendingDeletions.isEmpty { await tokenKeychain.settleDeletions(ledger: ledger) }
         let dates = ledger.deletionDates
         let listed = ledger.excludedRecordIDs
         // `nil` for a host whose records are still to be listed.

@@ -139,7 +139,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     /// `clear` without blocking the caller, for the main actor. Time queued behind earlier work of this store counts
     /// against `timeout`, but does not cut that work short: it may wait for the lock up to the store's own timeout
     /// before this clear gets at least one attempt. `step` is run around the part that takes the lock, on the thread
-    /// that does, and may keep it from beginning by throwing. `shouldCancel` calls off the wait for the lock.
+    /// that does, and may keep it from beginning by throwing. `shouldCancel` calls off the wait for the lock, and is asked
+    /// once more when it is held: it throws `SharedStoreLockError.cancelled` with the files as they were.
     func clearAsync(
         timeout: TimeInterval = defaultLockTimeout,
         shouldCancel: (@Sendable () -> Bool)? = nil,
@@ -164,6 +165,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
         guard case let .file(fileURL) = storage else { return }
         try locked(fileURL, timeout: lockTimeout, shouldCancel: shouldCancel) {
+            // Asked again ahead of the first change. Once begun, the clear is completed.
+            if shouldCancel?() == true { throw SharedStoreLockError.cancelled }
             // A damaged marker is replaced, counting past whatever can still be read. The epoch is new either way, so
             // nothing recorded before comes back when the count starts over.
             chmod(Self.markerURL(of: fileURL).path, 0o600)

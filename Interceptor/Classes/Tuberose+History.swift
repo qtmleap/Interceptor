@@ -30,7 +30,7 @@ extension Tuberose {
             if !historyFailures.contains(where: { $0.part == .history }) { await noteNoRecordsLeft(of: deletionDates) }
             do {
                 try await diagnostics.clearAsync(
-                    shouldCancel: { session.steps.isExpired }, step: { try session.step($0) },
+                    shouldCancel: { session.isOutOfTime }, step: { try session.step($0) },
                 )
             } catch {
                 failures.append((.diagnostics, error))

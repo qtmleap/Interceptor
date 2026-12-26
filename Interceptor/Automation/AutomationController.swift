@@ -262,10 +262,9 @@ final class AutomationController {
         publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
         catalog = loaded
         await drainPendingPackageLeases()
-        // Settled before the backfill's read, which suspends without making what was published here any older.
-        let isCurrent = receipt == projectionReceipt
         await schedulePackageBackfill()
-        return isCurrent
+        // Asked after the last suspension: a later read that failed meanwhile has withdrawn what was published here.
+        return receipt == projectionReceipt
     }
 
     var selectionGeneration: UUID? { installationState?.selectionGeneration }
@@ -368,7 +367,7 @@ final class AutomationController {
         settleRevocationWriteFailure()
     }
 
-    /// `isCurrent` says that no later read or change had started once this one was published.
+    /// `isCurrent` says that no later read or change had started by the time this one returns.
     private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, isCurrent: Bool) {
         let receipt = nextProjectionReceipt()
         do {
@@ -379,9 +378,8 @@ final class AutomationController {
                     publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
                     applyInstallation(state)
                     await drainPendingPackageLeases()
-                    let isCurrent = receipt == projectionReceipt
                     await schedulePackageBackfill()
-                    return (state, isCurrent)
+                    return (state, receipt == projectionReceipt)
                 }
             }
             return (state, false)
@@ -618,10 +616,10 @@ final class AutomationController {
         if installationCoordinator != nil {
             guard await refreshActivationProjection() else { return }
             for id in pendingRevocations.sorted() {
-                // A superseded read is not evidence that a pending revocation became orphaned.
-                guard await refreshActivationProjection() else { return }
+                // Neither a superseded read nor unknown authority is evidence that a pending revocation became orphaned.
+                guard await refreshActivationProjection(), let installed = installationState?.installed else { return }
                 guard pendingRevocations.contains(id) else { continue }
-                if installationState?.installed.contains(where: { $0.id == id }) == true {
+                if installed.contains(where: { $0.id == id }) {
                     // Out of background time, reading for the next one would take the locks without it.
                     guard await revokeActivation(id: id), !isCatalogRefreshDeferred else { return }
                 } else { clearPendingRevocation(id) }

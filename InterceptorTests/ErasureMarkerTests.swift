@@ -236,6 +236,99 @@ final class ErasureMarkerTests: XCTestCase {
     }
 }
 
+/// The diagnostics go last, so they are what meets the end of the background time.
+extension ErasureMarkerTests {
+    /// Diagnostics with one outcome on disk, at a URL the test can look at.
+    private func writtenDiagnostics(queue: DispatchQueue = DispatchQueue(label: "ErasureMarkerTests.diagnostics"))
+        -> (store: PluginExecutionDiagnosticsStore, directory: URL)
+    {
+        let directory = URL.temporaryDirectory.appending(path: "diagnostics-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = PluginExecutionDiagnosticsStore(
+            fileURL: directory.appending(path: "diagnostics.json"), flushDelay: 60, queue: queue,
+        ).warmed()
+        store.record(PluginDiagnosticSubject(host: "a.example.com", pluginID: nil), .executed)
+        store.flush()
+        return (store, directory)
+    }
+
+    /// Every file in `directory` but the lock.
+    private func contents(of directory: URL) throws -> [String: Data] {
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { !$0.hasSuffix(".lock") }
+        return try Dictionary(uniqueKeysWithValues: names.map { try ($0, Data(contentsOf: directory.appending(path: $0))) })
+    }
+
+    private func assertOnlyDiagnosticsInterrupted(_ deletion: Task<Void, any Error>, line: UInt = #line) async {
+        await assertThrowsErrorAsync({ try await deletion.value }, verify: {
+            let failures = ($0 as? DataErasureFailure)?.failures
+            XCTAssertEqual(failures?.map(\.part), [.diagnostics], line: line)
+            XCTAssertTrue(failures?.first?.error is HistoryEraser.Interrupted, line: line)
+        }, line: line)
+    }
+
+    func testDiagnosticsAreNotBegunWithinTheBackgroundTimeMargin() async throws {
+        let fixture = try makeFixture()
+        let queue = DispatchQueue(label: "ErasureMarkerTests.held")
+        let diagnostics = writtenDiagnostics(queue: queue)
+        let written = try contents(of: diagnostics.directory)
+        XCTAssertFalse(written.isEmpty)
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        // Holds the clear back until the time is short. Bounded, so that a failure cannot hang.
+        queue.async { _ = gate.wait(timeout: .now() + 10) }
+        let task = ControlledBackgroundTask()
+        let tuberose = fixture.makeTuberose(diagnostics: diagnostics.store)
+        tuberose.backgroundTasks = task.source
+
+        let deletion = Task { try await tuberose.clearAllCapturedData(in: fixture.context) }
+        try await wait { try count(in: fixture) == 0 }
+        try await Task.sleep(for: .milliseconds(200))
+        task.remaining = HistoryEraser.backgroundTimeMargin - 1
+        // The time left is sampled.
+        try await Task.sleep(for: .milliseconds(600))
+        gate.signal()
+
+        await assertOnlyDiagnosticsInterrupted(deletion)
+        XCTAssertEqual(try contents(of: diagnostics.directory), written)
+        assertMarked(.allSavedData, savedData, in: fixture)
+    }
+
+    func testLittleBackgroundTimeLeftEndsTheWaitForTheDiagnosticsLock() async throws {
+        let fixture = try makeFixture()
+        let diagnostics = writtenDiagnostics()
+        let written = try contents(of: diagnostics.directory)
+        let task = ControlledBackgroundTask()
+        let tuberose = fixture.makeTuberose(diagnostics: diagnostics.store)
+        tuberose.backgroundTasks = task.source
+        try holdLock(at: XCTUnwrap(diagnostics.store.lockURL))
+
+        let deletion = Task { try await tuberose.clearAllCapturedData(in: fixture.context) }
+        try await wait { try count(in: fixture) == 0 }
+        try await Task.sleep(for: .milliseconds(200))
+        let shortened = ContinuousClock.now
+        task.remaining = HistoryEraser.backgroundTimeMargin - 1
+
+        await assertOnlyDiagnosticsInterrupted(deletion)
+        XCTAssertLessThan(ContinuousClock.now - shortened, .seconds(2))
+        XCTAssertEqual(try contents(of: diagnostics.directory), written)
+        assertMarked(.allSavedData, savedData, in: fixture)
+    }
+
+    func testTimeThatRunsOutAsTheDiagnosticsLockIsTakenLeavesTheFiles() async throws {
+        let diagnostics = writtenDiagnostics()
+        let written = try contents(of: diagnostics.directory)
+        let asks = Counter()
+
+        // Time left on the way to the lock, and none once it is held.
+        await assertThrowsErrorAsync {
+            try await diagnostics.store.clearAsync(shouldCancel: { asks.increment() > 1 })
+        } verify: { XCTAssertEqual($0 as? SharedStoreLockError, .cancelled) }
+
+        XCTAssertEqual(asks.value, 2)
+        XCTAssertEqual(try contents(of: diagnostics.directory), written)
+    }
+}
+
 /// The rules of the ledger, without anything to erase.
 extension ErasureMarkerTests {
     func testALaterFailureIsNotAnsweredByAnEarlierSuccess() throws {

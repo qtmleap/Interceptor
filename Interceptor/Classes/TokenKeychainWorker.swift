@@ -57,8 +57,31 @@ final class TokenKeychainWorker {
 
     func read(_ hosts: [String], ledger: TokenDeletionLedger) async -> StoredTokenRead {
         await perform { storage in
+            Self.settleDeletions(in: storage, ledger: ledger)
             // A token deleted here must not come back from iCloud.
-            StoredTokenRead(hosts: hosts, deleted: Set(ledger.deletionDates.keys), from: storage)
+            return StoredTokenRead(hosts: hosts, deleted: ledger.deletedHosts, from: storage)
+        }
+    }
+
+    /// `settleDeletions`, for a reader of the ledger that reads no token.
+    func settleDeletions(ledger: TokenDeletionLedger) async {
+        await perform { Self.settleDeletions(in: $0, ledger: ledger) }
+    }
+
+    /// Operations run one at a time and a deletion withdraws its own intent, so what one finds was left by a process that
+    /// stopped meanwhile. A token that cannot be read leaves its intent.
+    private nonisolated static func settleDeletions(in storage: any TokenStorage, ledger: TokenDeletionLedger) {
+        for host in ledger.pendingDeletions {
+            do {
+                if try storage.token(forHost: host) == nil {
+                    ledger.noteDeleted(host)
+                } else {
+                    // Still stored, so it was not deleted.
+                    ledger.pendingDeletions.remove(host)
+                }
+            } catch {
+                SwiftyLogger.error("Failed to read the token of \(host): \(error)")
+            }
         }
     }
 
@@ -67,6 +90,7 @@ final class TokenKeychainWorker {
         await perform { [deletions] storage in
             for (host, token) in legacy {
                 guard deletions.withLock({ $0 }) == generation, CaptureAuthorization.isGranted(in: ledger.defaults) else { return }
+                guard !ledger.deletedHosts.contains(host) else { continue }
                 // A token stored since the read is newer than the synced one.
                 do {
                     if try storage.token(forHost: host) == nil { try storage.setToken(token, forHost: host) }
@@ -85,6 +109,8 @@ final class TokenKeychainWorker {
             var handled: Set<String> = []
             for result in results {
                 guard deletions.withLock({ $0 }) == generation, CaptureAuthorization.isGranted(in: ledger.defaults) else { break }
+                // Not settled yet, so it is looked at again.
+                guard !ledger.pendingDeletions.contains(result.host) else { continue }
                 // The scan left out what was deleted, whenever the clock says it was captured. Asked again before storing.
                 if let token = result.match?.token, !ledger.isDeleted(token, forHost: result.host),
                    (try? storage.token(forHost: result.host)) != token
@@ -111,16 +137,18 @@ final class TokenKeychainWorker {
                 // Before the token goes. One that cannot be read is deleted all the same.
                 let stored = try? storage.token(forHost: host)
                 ledger.rememberDeleted([stored, shown.first { $0.host == host }].compactMap(\.self), forHost: host)
+                let wasPending = ledger.pendingDeletions.contains(host)
+                ledger.pendingDeletions.insert(host)
                 do {
                     try storage.deleteToken(forHost: host)
                 } catch {
                     // It is still stored, so it is not a deleted one.
                     ledger.deletedDigests = remembered
+                    if !wasPending { ledger.pendingDeletions.remove(host) }
                     firstFailure = firstFailure ?? error
                     continue
                 }
-                ledger.excludedRecordIDs[host] = nil
-                ledger.deletionDates[host] = .now
+                ledger.noteDeleted(host)
                 deleted.insert(host)
             }
             // Here rather than on return: a write queued behind this one runs before the caller resumes.

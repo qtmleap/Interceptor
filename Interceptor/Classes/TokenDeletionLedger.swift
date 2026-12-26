@@ -6,6 +6,7 @@ struct TokenDeletionLedger: @unchecked Sendable {
     private static let deletionDatesKey = "TokenDeletionDates"
     private static let excludedRecordIDsKey = "ExcludedTokenRecordIDs"
     private static let deletedDigestsKey = "DeletedTokenDigests"
+    private static let pendingDeletionsKey = "PendingTokenDeletions"
     static let maxDigestsPerHost = 20
 
     /// The consent defaults; `UserDefaults` is thread safe.
@@ -15,6 +16,29 @@ struct TokenDeletionLedger: @unchecked Sendable {
     var deletionDates: [String: Date] {
         get { defaults.dictionary(forKey: Self.deletionDatesKey) as? [String: Date] ?? [:] }
         nonmutating set { defaults.set(newValue, forKey: Self.deletionDatesKey) }
+    }
+
+    /// Hosts whose token is being removed from this device. Listed before it goes, so that an app stopped before the date
+    /// is written does not take a synced copy for one of a host never deleted.
+    var pendingDeletions: Set<String> {
+        get { Set(defaults.stringArray(forKey: Self.pendingDeletionsKey) ?? []) }
+        nonmutating set {
+            defaults.set(newValue.sorted(), forKey: Self.pendingDeletionsKey)
+            // Ahead of the Keychain, which the process may not outlive for long.
+            defaults.synchronize()
+        }
+    }
+
+    /// The hosts no synced copy may be shown or copied for.
+    var deletedHosts: Set<String> {
+        Set(deletionDates.keys).union(pendingDeletions)
+    }
+
+    /// Writes what a completed removal leaves to be remembered, and only then withdraws the intent.
+    func noteDeleted(_ host: String) {
+        excludedRecordIDs[host] = nil
+        deletionDates[host] = .now
+        pendingDeletions.remove(host)
     }
 
     /// Per host, the records that existed when its token was deleted, none of which may restore it. Unlike the date, this

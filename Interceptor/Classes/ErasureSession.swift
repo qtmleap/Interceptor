@@ -49,9 +49,10 @@ final class ErasureSession {
     }
 
     /// `work`, which may hold an App Group lock, on the calling thread, which is not the main one, as one of `steps`.
-    /// Throws `HistoryEraser.Interrupted` instead of running it once expired, or when it gives up its wait for the lock.
+    /// Throws `HistoryEraser.Interrupted` instead of running it once `isOutOfTime`, or when it gives up its wait for the
+    /// lock.
     nonisolated func step(_ work: () throws -> Void) throws {
-        guard steps.enter() else { throw HistoryEraser.Interrupted() }
+        guard !isOutOfTime, steps.enter() else { throw HistoryEraser.Interrupted() }
         defer { steps.leave() }
         do {
             try work()
@@ -60,10 +61,9 @@ final class ErasureSession {
         }
     }
 
-    /// `step` off the main actor, not begun once `isOutOfTime`, which `work` also gives up its wait for the lock on.
+    /// `step` off the main actor, where `work` also gives up its wait for the lock once `isOutOfTime`.
     nonisolated func run(_ work: @escaping CancellableWork) async throws {
         try await Task.detached(priority: .userInitiated) { [self] in
-            guard !isOutOfTime else { throw HistoryEraser.Interrupted() }
             try step { try work { self.isOutOfTime } }
         }.value
     }
