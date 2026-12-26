@@ -1,12 +1,32 @@
 import Foundation
 import os
 
+/// The shutdown of the proxy of one run. It runs at most once; asking again gives the same task to wait for.
+private final class ProxyShutdown: Sendable {
+    private let requested = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let action: @Sendable () async -> Void
+
+    init(_ action: @escaping @Sendable () async -> Void) {
+        self.action = action
+    }
+
+    @discardableResult
+    func request() -> Task<Void, Never> {
+        requested.withLock { [action] task in
+            if let task { return task }
+            let new = Task { await action() }
+            task = new
+            return new
+        }
+    }
+}
+
 /// Serializes tunnel start/stop work and owns start-ticket validity.
 ///
 /// A ticket is issued synchronously, before any suspension, so a later stop or newer start
 /// invalidates it immediately. Global operations run strictly in invocation order on a tail
 /// task chain; there is no check-then-await window between them. Registered shutdown actions
-/// are always invoked outside the lock.
+/// are always invoked outside the lock. Those of the proxy are asked for at once, but waited for on the chain.
 ///
 /// Shutdown budget: the app's `VPNStopWaiter` watches a stop for about 9.5 s. One deadline, taken as the stop arrives,
 /// therefore bounds everything it waits for, both the operations ahead of it and the stages of its cleanup.
@@ -20,11 +40,14 @@ final class TunnelLifecycle: @unchecked Sendable {
     private let lock = NSLock()
     private var current: UUID?
     private var shutdown: (@Sendable () -> Void)?
+    private var proxy: ProxyShutdown?
     private var tail: Task<Void, Never>?
     /// The starts that a stop has yet to cancel.
     private var starts: [Task<Void, Error>] = []
-    /// When the latest `stopTunnel` has to be over. Cleared by a start made after it, once that one runs.
-    private var stopDeadline: ContinuousClock.Instant?
+    /// The deadlines of the `stopTunnel` calls that are still waiting.
+    private var waitingStops: [UUID: ContinuousClock.Instant] = [:]
+    /// Left by the last of them, for a cleanup that outlives it. Cleared by a start made after it, once that one runs.
+    private var lastStopDeadline: ContinuousClock.Instant?
 
     func isCurrent(_ ticket: UUID) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -51,11 +74,15 @@ final class TunnelLifecycle: @unchecked Sendable {
         let ticket = UUID()
         lock.lock()
         let old = shutdown
+        let stopping = proxy
         current = ticket
         shutdown = nil
+        proxy = nil
         let previous = tail
         let task = Task<Void, Error> {
             await previous?.value
+            // The proxy of the replaced run is down before this one can start its own.
+            await stopping?.request().value
             self.expireStopDeadline(for: ticket)
             try await operation(ticket)
         }
@@ -63,6 +90,7 @@ final class TunnelLifecycle: @unchecked Sendable {
         tail = Task { _ = await task.result }
         lock.unlock()
         old?()
+        stopping?.request()
         return Start(ticket: ticket, task: task)
     }
 
@@ -78,11 +106,21 @@ final class TunnelLifecycle: @unchecked Sendable {
         return valid
     }
 
-    /// Invalidates `ticket` only if it is still current (failed-start cleanup).
+    /// Registers how to take down the proxy the run of `ticket` has started: a stop or a newer start then asks for that at
+    /// once, whatever the run is still suspended in. `false`: the ticket is stale, and the caller has to stop its proxy.
+    @discardableResult
+    func attachProxy(_ ticket: UUID, stop action: @escaping @Sendable () async -> Void) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard current == ticket else { return false }
+        proxy = ProxyShutdown(action)
+        return true
+    }
+
+    /// Invalidates `ticket` only if it is still current (failed-start cleanup). The failed start stops its proxy itself.
     func invalidate(_ ticket: UUID) {
         lock.lock()
         let old: (@Sendable () -> Void)?
-        if current == ticket { old = shutdown; current = nil; shutdown = nil } else { old = nil }
+        if current == ticket { old = shutdown; current = nil; shutdown = nil; proxy = nil } else { old = nil }
         lock.unlock()
         old?()
     }
@@ -90,7 +128,7 @@ final class TunnelLifecycle: @unchecked Sendable {
     /// Synchronously invalidates and cancels the starts, then enqueues `cleanup` after all earlier operations.
     /// With `expected`, a stale ticket is ignored and nil is returned without enqueuing.
     func stop(expected: UUID? = nil, cleanup: @escaping @Sendable () async -> Void) -> Task<Void, Never>? {
-        enqueueStop(expected: expected, deadline: nil, cleanup: cleanup)?.task
+        enqueueStop(expected: expected, waiting: nil, cleanup: cleanup)?.task
     }
 
     /// `stop` for `stopTunnel`: returns by `deadline` at the latest, whatever the operations ahead are stuck in. Those and
@@ -99,11 +137,14 @@ final class TunnelLifecycle: @unchecked Sendable {
     func stopAndWait(until deadline: ContinuousClock.Instant, flushDiagnostics: (Duration) -> Void,
                      cleanup: @escaping @Sendable () async -> Void) async -> Bool
     {
+        let id = UUID()
         // Never nil without an expected ticket.
-        guard let stop = enqueueStop(expected: nil, deadline: deadline, cleanup: cleanup) else { return false }
+        guard let stop = enqueueStop(expected: nil, waiting: (id, deadline), cleanup: cleanup) else { return false }
+        defer { retireStop(id) }
         if let previous = stop.previous, await !Self.finishes(by: deadline - Self.flushReserve, { await previous.value }) {
-            // The cleanup cannot begin in time, but what was recorded so far is still written.
-            flushDiagnostics(budget(Self.diagnosticsFlushTimeout))
+            // The cleanup cannot begin in time, but what was recorded so far is still written, within the deadline of this
+            // stop: a later one may have more time.
+            flushDiagnostics(Self.budget(Self.diagnosticsFlushTimeout, until: deadline))
             return false
         }
         return await Self.finishes(by: deadline) { await stop.task.value }
@@ -112,7 +153,13 @@ final class TunnelLifecycle: @unchecked Sendable {
     /// What a cleanup stage may take: `limit`, but no more than is left until the deadline of a stop, less `reserve`.
     func budget(_ limit: Duration, reserving reserve: Duration = .zero) -> Duration {
         guard let deadline = currentStopDeadline else { return limit }
-        return max(.zero, min(limit, ContinuousClock.now.duration(to: deadline) - reserve))
+        return Self.budget(limit, until: deadline, reserving: reserve)
+    }
+
+    private static func budget(_ limit: Duration, until deadline: ContinuousClock.Instant,
+                               reserving reserve: Duration = .zero) -> Duration
+    {
+        max(.zero, min(limit, ContinuousClock.now.duration(to: deadline) - reserve))
     }
 
     /// The stages of a tunnel cleanup. Each budget is taken as its stage begins, so that a stop which arrives during an
@@ -135,18 +182,26 @@ final class TunnelLifecycle: @unchecked Sendable {
         return drained
     }
 
+    /// The cleanups are shared, so the stop that has to be over first bounds them.
     private var currentStopDeadline: ContinuousClock.Instant? {
         lock.lock(); defer { lock.unlock() }
-        return stopDeadline
+        return waitingStops.values.min() ?? lastStopDeadline
     }
 
-    /// A start that a stop has not overtaken runs after that stop is over, so its deadline no longer applies.
+    /// A stop that has returned no longer shortens the cleanups for one that still waits.
+    private func retireStop(_ id: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        guard let deadline = waitingStops.removeValue(forKey: id) else { return }
+        if waitingStops.isEmpty { lastStopDeadline = deadline }
+    }
+
+    /// A start that a stop has not overtaken runs after that stop's cleanup, so no earlier deadline applies to it.
     private func expireStopDeadline(for ticket: UUID) {
         lock.lock(); defer { lock.unlock() }
-        if current == ticket { stopDeadline = nil }
+        if current == ticket { waitingStops = [:]; lastStopDeadline = nil }
     }
 
-    private func enqueueStop(expected: UUID?, deadline: ContinuousClock.Instant?,
+    private func enqueueStop(expected: UUID?, waiting: (id: UUID, deadline: ContinuousClock.Instant)?,
                              cleanup: @escaping @Sendable () async -> Void)
         -> (previous: Task<Void, Never>?, task: Task<Void, Never>)?
     {
@@ -156,20 +211,26 @@ final class TunnelLifecycle: @unchecked Sendable {
             return nil
         }
         let old = shutdown
+        let stopping = proxy
         current = nil
         shutdown = nil
-        if let deadline { stopDeadline = deadline }
+        proxy = nil
+        if let waiting { waitingStops[waiting.id] = waiting.deadline }
         let cancelled = starts
         starts = []
         let previous = tail
         let task = Task<Void, Never> {
             await previous?.value
             await cleanup()
+            // After the cleanup, so that a proxy that hangs cannot keep it from running; before the next operation,
+            // so that this request cannot reach the proxy of a later run.
+            await stopping?.request().value
         }
         tail = task
         lock.unlock()
         cancelled.forEach { $0.cancel() }
         old?()
+        stopping?.request()
         return (previous, task)
     }
 

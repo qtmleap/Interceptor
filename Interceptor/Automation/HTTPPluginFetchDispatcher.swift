@@ -50,6 +50,8 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
     /// only it knows which of them ran.
     @discardableResult
     func submit(subjects: [PluginDiagnosticSubject], reporting work: @escaping @Sendable (Reporter) async throws -> Void) -> Bool {
+        // A cancelled caller's work is discarded, not rejected.
+        guard !Task.isCancelled else { return false }
         let id = UUID()
         let (admitted, isBusy) = lock.withLock {
             guard !invalidated, active == nil else { return (false, !invalidated) }

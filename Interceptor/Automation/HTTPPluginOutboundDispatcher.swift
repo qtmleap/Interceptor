@@ -34,8 +34,8 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
         var admitted = 0
         for intent in intents {
             let decision: (id: UUID?, notify: Bool) = lock.withLock {
-                // No new callbacks after shutdown can extend an already completed drain.
-                guard !invalidated else { return (nil, false) }
+                // No new callbacks after shutdown can extend an already completed drain. A cancelled caller's work is discarded.
+                guard !invalidated, !Task.isCancelled else { return (nil, false) }
                 guard entries.count < Self.capacity else {
                     pendingCallbacks += 1
                     return (nil, true)

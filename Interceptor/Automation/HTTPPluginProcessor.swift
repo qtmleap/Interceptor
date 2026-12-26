@@ -3,6 +3,7 @@ import AutomationRuntime
 import Foundation
 import Mudmouth
 import MudmouthHTTPHooks
+import os
 
 /// Immutable connection-time grants. A generation change invalidates all work admitted by this instance.
 final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
@@ -13,6 +14,8 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     // The single executor rejects overlapping runs, so whole phases are admitted one at a time.
     private let admission = HTTPPluginPhaseAdmission()
     private let hasCaptureConsent: @Sendable () -> Bool
+    /// Cleared by `shutdown`, for the check the transport makes on its event loop.
+    private let isOpen: OSAllocatedUnfairLock<Bool>
     private let isRevocationPending: @Sendable (String) -> Bool
     private let outbound: HTTPPluginOutboundDispatcher
     private let outboundTransport: any HTTPPluginOutboundTransport
@@ -55,9 +58,12 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         self.store = store
         self.snapshot = snapshot
         self.hasCaptureConsent = hasCaptureConsent
-        self.outboundTransport = outboundTransport
+        let isOpen = OSAllocatedUnfairLock(initialState: true)
+        self.isOpen = isOpen
+        let transport = outboundTransport.gated { isOpen.withLock { $0 } && hasCaptureConsent() }
+        self.outboundTransport = transport
         self.isRevocationPending = isRevocationPending
-        outbound = HTTPPluginOutboundDispatcher(transport: outboundTransport, observer: outboundObserver, diagnostics: diagnostics)
+        outbound = HTTPPluginOutboundDispatcher(transport: transport, observer: outboundObserver, diagnostics: diagnostics)
         fetchDispatcher = HTTPPluginFetchDispatcher(observer: fetchObserver, diagnostics: diagnostics)
     }
 
@@ -76,9 +82,14 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     func isAuthorized() async -> Bool {
-        guard outbound.isActive, fetchDispatcher.isActive, hasCaptureConsent() else { return false }
+        guard isAdmitting else { return false }
         let current = await store.isCurrent(admitted: snapshot)
-        return current && outbound.isActive && fetchDispatcher.isActive
+        // Read again: consent can be withdrawn, or the processor shut down, while the store was busy.
+        return current && isAdmitting
+    }
+
+    private var isAdmitting: Bool {
+        outbound.isActive && fetchDispatcher.isActive && hasCaptureConsent()
     }
 
     /// The recheck for work already admitted for these revisions. A revocation the app could not write to the grants
@@ -98,6 +109,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
 
     /// Synchronous so tunnel shutdown/revocation cannot leave a window for new outbound admission.
     func shutdown() {
+        isOpen.withLock { $0 = false }
         outbound.shutdown()
         fetchDispatcher.shutdown()
         fetchExecutor.cancel()
@@ -133,6 +145,7 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
             // The complete result is validated before any send; authorization is rechecked first.
             try Task.checkCancellation()
             guard await isAuthorized() else { throw Failure.revoked }
+            try Task.checkCancellation()
             submit(intents)
         }
     }
@@ -208,7 +221,10 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         // The complete phase, including every result and mutation, is validated before any send.
         // No networking is awaited while a phase or VM permit is held.
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
-        guard await isAuthorized(result.contributors) else { throw Failure.revoked }
+        let authorized = await isAuthorized(result.contributors)
+        // Cancelled during that wait: the phase is discarded, so none of its work may start. Nothing suspends below.
+        guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
+        guard authorized else { throw Failure.revoked }
         if result.deferred.isEmpty {
             submit(result.intents)
         } else {

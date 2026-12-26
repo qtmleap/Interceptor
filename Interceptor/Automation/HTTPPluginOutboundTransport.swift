@@ -12,9 +12,16 @@ protocol HTTPPluginOutboundTransport: Sendable {
     /// Retains the response body (<= `maxResponseBytes`) within `min(timeoutMilliseconds, 5000)`.
     func fetch(_ request: HTTPPluginOutboundRequest, timeoutMilliseconds: Int, maxResponseBytes: Int,
                isAuthorized: @escaping @Sendable () async -> Bool) async -> HTTPPluginFetchOutcome
+    /// A transport that also asks `consent` synchronously on its event loop, as the last thing before a request is written.
+    func gated(by consent: @escaping @Sendable () -> Bool) -> any HTTPPluginOutboundTransport
 }
 
 extension HTTPPluginOutboundTransport {
+    /// Test doubles that write nothing have no event loop to gate.
+    func gated(by consent: @escaping @Sendable () -> Bool) -> any HTTPPluginOutboundTransport {
+        self
+    }
+
     /// Existing test doubles and transports do not support fetch.
     func fetch(_ request: HTTPPluginOutboundRequest, timeoutMilliseconds: Int, maxResponseBytes: Int,
                isAuthorized: @escaping @Sendable () async -> Bool) async -> HTTPPluginFetchOutcome
@@ -62,6 +69,7 @@ struct HTTPPluginDirectTransport: HTTPPluginOutboundTransport {
     private let resolver: Resolver
     private let tlsContext: NIOSSLContext?
     private let permitsTestAddress: Bool
+    private var consent: @Sendable () -> Bool = { true }
     /// One shared event loop per extension process, reused across tunnel restarts.
     private static let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
 
@@ -85,6 +93,12 @@ struct HTTPPluginDirectTransport: HTTPPluginOutboundTransport {
         permitsTestAddress = bypassDestinationPolicyForTesting
     }
     #endif
+
+    func gated(by consent: @escaping @Sendable () -> Bool) -> any HTTPPluginOutboundTransport {
+        var transport = self
+        transport.consent = consent
+        return transport
+    }
 
     func perform(_ request: HTTPPluginOutboundRequest,
                  isAuthorized: @escaping @Sendable () async -> Bool) async -> HTTPPluginOutboundOutcome
@@ -144,7 +158,7 @@ struct HTTPPluginDirectTransport: HTTPPluginOutboundTransport {
             else { return .init(.rejected) }
             guard !Task.isCancelled else { return .init(.cancelled) }
             let exchange = HTTPPluginOutboundExchange(loop: Self.group.next(), request: request, limits: limits,
-                                                      isAuthorized: isAuthorized)
+                                                      consent: consent, isAuthorized: isAuthorized)
             return await exchange.perform(address: address, tlsContext: tlsContext)
         } catch is CancellationError {
             return .init(.cancelled)
@@ -160,6 +174,7 @@ private final class HTTPPluginOutboundExchange: @unchecked Sendable {
     let loop: EventLoop
     private let request: HTTPPluginOutboundRequest
     let limits: HTTPPluginExchangeLimits
+    private let consent: @Sendable () -> Bool
     private let isAuthorized: @Sendable () async -> Bool
     private let promise: EventLoopPromise<HTTPPluginOutboundOutcome>
     /// Mutated on the event loop only; read after the promise (completed from the loop) resolves.
@@ -169,11 +184,12 @@ private final class HTTPPluginOutboundExchange: @unchecked Sendable {
     private var authorizationTask: Task<Void, Never>?
 
     init(loop: EventLoop, request: HTTPPluginOutboundRequest, limits: HTTPPluginExchangeLimits,
-         isAuthorized: @escaping @Sendable () async -> Bool)
+         consent: @escaping @Sendable () -> Bool, isAuthorized: @escaping @Sendable () async -> Bool)
     {
         self.loop = loop
         self.request = request
         self.limits = limits
+        self.consent = consent
         self.isAuthorized = isAuthorized
         promise = loop.makePromise(of: HTTPPluginOutboundOutcome.self)
     }
@@ -230,7 +246,8 @@ private final class HTTPPluginOutboundExchange: @unchecked Sendable {
             let allowed = await isAuthorized()
             loop.execute {
                 guard !self.finished else { return }
-                guard allowed, let channel = self.channel, channel.isActive else { self.finish(.rejected); return }
+                // `allowed` was decided off the loop and may be stale by now; the consent is read where the bytes leave.
+                guard allowed, self.consent(), let channel = self.channel, channel.isActive else { self.finish(.rejected); return }
                 var headers = HTTPHeaders()
                 headers.add(name: "host", value: self.request.host)
                 headers.add(name: "connection", value: "close")

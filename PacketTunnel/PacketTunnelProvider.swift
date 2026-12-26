@@ -93,7 +93,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     PluginDiagnosticSubject(host: diagnostic.host, pluginID: nil), PluginExecutionOutcome(diagnostic.kind),
                 )
             }
-            try requireCurrent(ticket)
+            // Before anything else can stall: from here on a stop, or a newer start, takes the proxy down at once.
+            guard lifecycle.attachProxy(ticket, stop: { await MITM.stopTunnel() }) else { throw CancellationError() }
             try CaptureAuthorization.requireConsent()
             try await setTunnelNetworkSettings(CaptureHostList.tunnelSettings(hosts: hosts))
             try requireCurrent(ticket)
