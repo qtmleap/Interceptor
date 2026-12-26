@@ -222,8 +222,10 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// Publishes nothing; safe to call on an event loop. Only the small clear marker is read here, once it has an epoch:
     /// an event submitted before a `clear` must keep the clear from before it, however late the queue gets to it.
-    /// Nothing is recorded while the marker is damaged.
+    /// Nothing is recorded while the marker is damaged, or while recording is not allowed: asked here as well as at
+    /// publication, which cannot tell an outcome from before consent was granted again.
     func record(_ subject: PluginDiagnosticSubject, _ outcome: PluginExecutionOutcome, at date: Date = .now) {
+        guard isRecordingAllowed() else { return }
         let subject = PluginDiagnosticSubject(
             host: String(subject.host.prefix(253)),
             pluginID: subject.pluginID.map(Self.key(forRevision:)),

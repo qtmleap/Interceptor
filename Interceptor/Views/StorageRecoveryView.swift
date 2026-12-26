@@ -129,11 +129,13 @@ struct StorageRecoveryView: View {
     }
 
     private func deleteTokens() {
-        do {
-            try client.clearAllStoredTokens()
-            toast = FeedbackToast("Saved Tokens Deleted")
-        } catch {
-            report = Report(title: "Unable to Delete", message: line(DataErasureFailure.Part.tokens.title, error))
+        Task {
+            do {
+                try await client.clearAllStoredTokens()
+                toast = FeedbackToast("Saved Tokens Deleted")
+            } catch {
+                report = Report(title: "Unable to Delete", message: line(DataErasureFailure.Part.tokens.title, error))
+            }
         }
     }
 

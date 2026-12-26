@@ -120,7 +120,7 @@ final class HistoryReaderDrainTests: XCTestCase {
         let reset = await history.reset()
         XCTAssertEqual(reset, .completed)
         XCTAssertEqual(history.state, .ready)
-        try tuberose.applyScanResults(results, from: previous)
+        try await tuberose.applyScanResults(results, from: previous)
 
         XCTAssertEqual(fixture.storage.writeCount, 0)
         XCTAssertTrue(tuberose.tokens.isEmpty)
@@ -129,7 +129,7 @@ final class HistoryReaderDrainTests: XCTestCase {
         // The same results of the current store are applied, so only their generation kept them out.
         let current = try await history.withHistoryContainer { _, generation in generation }
         XCTAssertNotEqual(current, previous)
-        try tuberose.applyScanResults(results, from: current)
+        try await tuberose.applyScanResults(results, from: current)
         XCTAssertEqual(tuberose.tokens, [token])
     }
 

@@ -30,7 +30,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try await tuberose.refreshTokensFromRecords()
         XCTAssertEqual(accessTokens(tuberose), ["future"])
 
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         let relaunched = fixture.makeTuberose()
         try await relaunched.refreshTokensFromRecords()
 
@@ -50,7 +50,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try fixture.insertSplatoon2Record(session: "future", capturedAt: .now.addingTimeInterval(86_400))
         let tuberose = fixture.makeTuberose()
         try await tuberose.refreshTokensFromRecords()
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         try await tuberose.refreshTokensFromRecords()
         XCTAssertEqual(accessTokens(tuberose), [])
 
@@ -78,7 +78,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
             let refresh = isScheduled ? tuberose.scheduleTokenRefresh() : Task { await tuberose.refreshTokens() }
             await gate.entered()
 
-            try tuberose.deleteToken(forHost: splatoon2)
+            try await tuberose.deleteToken(forHost: splatoon2)
             XCTAssertNil(tuberose.tokenRefreshTask)
             gate.open()
             await refresh.value
@@ -101,7 +101,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try holdLock(at: held)
         tuberose.historyLockURL = held
 
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertNil(listedIDs(fixture))
 
@@ -130,7 +130,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try fixture.insertSplatoon2Record(session: "one")
         try fixture.insertSplatoon2Record(session: "two")
         let tuberose = fixture.makeTuberose()
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         try await tuberose.refreshTokensFromRecords()
         XCTAssertEqual(listedIDs(fixture)?.count, 2)
 
@@ -170,7 +170,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try fixture.insertSplatoon2Record(session: "deleted")
         let tuberose = fixture.makeTuberose()
         try await tuberose.refreshTokensFromRecords()
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         try await tuberose.refreshTokensFromRecords()
         XCTAssertEqual(listedIDs(fixture)?.count, 1)
         XCTAssertEqual(digests(fixture), try [digest(of: "deleted")])
@@ -199,7 +199,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try await tuberose.refreshTokensFromRecords()
         fixture.history.simulateStoreFailure()
 
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         await assertThrowsErrorAsync { try await tuberose.refreshTokensFromRecords() }
         XCTAssertNil(listedIDs(fixture))
         fixture.history.retry()
@@ -222,7 +222,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2, accessToken: "deleted")
         let tuberose = fixture.makeTuberose()
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
         try await tuberose.refreshTokensFromRecords()
         tuberose.scanTokens = { container, since, paths, _, lockURL in
             try TokenRecordScanner.scan(Tuberose.tokenHosts, in: container, after: since, paths: paths, lockURL: lockURL)
@@ -235,25 +235,25 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         XCTAssertEqual(accessTokens(tuberose), [])
     }
 
-    func testATokenThatCouldNotBeDeletedIsNotRememberedAsDeleted() throws {
+    func testATokenThatCouldNotBeDeletedIsNotRememberedAsDeleted() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
         fixture.storage.deleteErrorHosts = [splatoon2]
         let tuberose = fixture.makeTuberose()
 
-        XCTAssertThrowsError(try tuberose.deleteToken(forHost: splatoon2))
+        await assertThrowsErrorAsync { try await tuberose.deleteToken(forHost: splatoon2) }
 
         XCTAssertEqual(digests(fixture), [])
     }
 
-    func testOnlyTheLatestDigestsAreKept() throws {
+    func testOnlyTheLatestDigestsAreKept() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let tuberose = fixture.makeTuberose()
         let count = Tuberose.maxDeletedDigestsPerHost + 5
 
         for index in 0 ..< count {
             fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2, accessToken: "\(index)")
-            try tuberose.deleteToken(forHost: splatoon2)
+            try await tuberose.deleteToken(forHost: splatoon2)
         }
 
         XCTAssertEqual(digests(fixture), try (5 ..< count).map { try digest(of: "\($0)") })
@@ -270,7 +270,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
             try fixture.insertSessionRecord(host: host, cookie: cookie)
             let tuberose = fixture.makeTuberose()
             try await tuberose.refreshTokensFromRecords()
-            try tuberose.deleteToken(forHost: host)
+            try await tuberose.deleteToken(forHost: host)
             try await tuberose.refreshTokensFromRecords()
 
             // Captured before the deletion, and only now written by the tunnel.

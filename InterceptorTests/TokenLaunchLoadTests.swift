@@ -47,11 +47,11 @@ final class TokenLaunchLoadTests: XCTestCase {
         XCTAssertTrue(tuberose.tokens.isEmpty)
 
         read.release.signal()
-        await tuberose.initialTokenLoad?.value
+        await tuberose.storedTokenLoad?.value
 
         XCTAssertEqual(tuberose.tokens, [stored])
         XCTAssertEqual(tuberose.tokenRefreshError, TokenStorageUnreadable().localizedDescription)
-        XCTAssertEqual(fixture.storage.mainThreadReadCount, 0)
+        XCTAssertEqual(fixture.storage.mainThreadAccessCount, 0)
     }
 
     func testAReadThatOutlivesConsentIsDiscarded() async throws {
@@ -65,7 +65,7 @@ final class TokenLaunchLoadTests: XCTestCase {
 
         tuberose.revokeCaptureConsent()
         read.release.signal()
-        await tuberose.initialTokenLoad?.value
+        await tuberose.storedTokenLoad?.value
 
         XCTAssertTrue(tuberose.tokens.isEmpty)
         XCTAssertNil(tuberose.tokenRefreshError)
@@ -81,10 +81,15 @@ final class TokenLaunchLoadTests: XCTestCase {
         let tuberose = fixture.makeTuberose()
         await fulfillment(of: [read.entered], timeout: 5)
 
-        try tuberose.deleteToken(forHost: splatoon2)
-        try tuberose.deleteToken(forHost: splatoon3)
+        let deletion = Task {
+            try await tuberose.deleteToken(forHost: splatoon2)
+            try await tuberose.deleteToken(forHost: splatoon3)
+        }
+        let requested = await waitUntil { tuberose.tokenDeletionGeneration > 0 }
+        XCTAssertTrue(requested)
         read.release.signal()
-        await tuberose.initialTokenLoad?.value
+        try await deletion.value
+        await tuberose.storedTokenLoad?.value
 
         XCTAssertEqual(tuberose.tokens, [kept], "The others are still shown")
         XCTAssertEqual(fixture.storage.local, [smash: kept])
@@ -99,9 +104,13 @@ final class TokenLaunchLoadTests: XCTestCase {
         await fulfillment(of: [read.entered], timeout: 5)
 
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2, accessToken: "later")
-        try tuberose.loadStoredTokens()
+        let loads = tuberose.tokenLoadGeneration
+        let later = Task { try await tuberose.loadStoredTokens() }
+        let requested = await waitUntil { tuberose.tokenLoadGeneration > loads }
+        XCTAssertTrue(requested)
         read.release.signal()
-        await tuberose.initialTokenLoad?.value
+        try await later.value
+        await tuberose.storedTokenLoad?.value
 
         XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["later"])
     }

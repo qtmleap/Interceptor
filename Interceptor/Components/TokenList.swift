@@ -93,11 +93,13 @@ struct ServiceTokenView: View {
     }
 
     private func deleteToken() {
-        do {
-            try client.deleteToken(forHost: token.host)
-            dismiss()
-        } catch {
-            deletionError = error.localizedDescription
+        Task {
+            do {
+                try await client.deleteToken(forHost: token.host)
+                dismiss()
+            } catch {
+                deletionError = error.localizedDescription
+            }
         }
     }
 

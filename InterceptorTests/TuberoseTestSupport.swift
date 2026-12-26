@@ -240,7 +240,7 @@ final class TuberoseFixture {
     /// `makeTuberose` once the tokens stored before it are shown.
     func makeLoadedTuberose() async -> Tuberose {
         let tuberose = makeTuberose()
-        await tuberose.initialTokenLoad?.value
+        await tuberose.storedTokenLoad?.value
         return tuberose
     }
 

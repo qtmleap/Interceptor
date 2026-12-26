@@ -8,6 +8,7 @@
 import Foundation
 @testable import Interceptor
 import Mudmouth
+import os
 import XCTest
 
 final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
@@ -264,6 +265,25 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
             let value = try XCTUnwrap(Bundle(path: path)).localizedString(forKey: key, value: "missing", table: nil)
             XCTAssertNotEqual(value, "missing", language)
         }
+    }
+
+    /// With the marker in place, `record` does not have to write anything to take an outcome.
+    func testAnOutcomeRecordedWhileNotAllowedIsNotPublishedOnceAllowedAgain() throws {
+        let isAllowed = OSAllocatedUnfairLock(initialState: true)
+        let store = PluginExecutionDiagnosticsStore(
+            fileURL: fileURL, flushDelay: 60, isRecordingAllowed: { isAllowed.withLock { $0 } },
+        )
+        try store.clear()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: PluginExecutionDiagnosticsStore.markerURL(of: fileURL).path))
+
+        isAllowed.withLock { $0 = false }
+        store.record(PluginDiagnosticSubject(host: "denied.example.com", pluginID: nil), .executed)
+        store.waitForBufferedRecords()
+        isAllowed.withLock { $0 = true }
+        store.record(PluginDiagnosticSubject(host: "allowed.example.com", pluginID: nil), .executed)
+        store.flush()
+
+        XCTAssertEqual(store.entries().map(\.host), ["allowed.example.com"])
     }
 
     func testNothingIsWrittenWhileRecordingIsNotAllowed() {

@@ -105,12 +105,12 @@ public final class Tuberose: ObservableObject {
 
     /// Newest capture already examined per token host, so it is not parsed again.
     var lastProcessedRecordDate: [String: Date] = [:]
-    /// Advanced by every token deletion, so that a scan under way across one is not applied.
-    var tokenDeletionGeneration = 0
-    /// Advanced before the main actor reads or writes the stored tokens, so that an earlier read is not shown over that.
+    /// Advanced by every load of the stored tokens, so that an earlier one is not shown over a later one.
     var tokenLoadGeneration = 0
-    /// The read of the stored tokens at launch; tests wait for it.
-    private(set) var initialTokenLoad: Task<Void, Never>?
+    /// Ends when the latest scan is stored, which the next one waits for.
+    var tokenApplication: Task<Void, Never>?
+    /// The load of the stored tokens at launch or on consent; tests wait for it.
+    private(set) var storedTokenLoad: Task<Void, Never>?
 
     /// Advanced by every return to the app and every trip to the background; an automatic start belongs to one.
     var foregroundSession: UInt64 = 0
@@ -139,7 +139,7 @@ public final class Tuberose: ObservableObject {
     var backgroundTasks = BackgroundTaskSource.live
     var historyObservation: AnyCancellable?
     let pendingRevocations: PendingRevocationStore
-    let storage: any TokenStorage
+    let tokenKeychain: TokenKeychainWorker
     let consentStore: UserDefaults
     private var wasConsentGranted: Bool
     /// Advanced by every withdrawal, so that a start waiting across one does not go on.
@@ -192,7 +192,7 @@ public final class Tuberose: ObservableObject {
     ) {
         _activateOnForeground = AppStorage(wrappedValue: false, "ACTIVATE_ON_FOREGROUND", store: preferences)
         self.store = store ?? SSLProxyingListStore()
-        self.storage = storage
+        tokenKeychain = TokenKeychainWorker(storage: storage)
         self.consentStore = consentStore
         self.pendingRevocations = pendingRevocations
         self.mudmouth = mudmouth ?? .default
@@ -208,7 +208,7 @@ public final class Tuberose: ObservableObject {
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
         // Neither read the Keychain nor migrate synced tokens before the user agrees. The launch does not wait for it.
         if wasConsentGranted {
-            initialTokenLoad = Task { [weak self] in await self?.loadStoredTokensOffMain() }
+            loadStoredTokensSoon()
         }
         guard observeLifecycle else { return }
         reloadRecordingError()
@@ -290,35 +290,13 @@ public final class Tuberose: ObservableObject {
             }
             // Nothing is stored for a refresh that was given up on while it read.
             try Task.checkCancellation()
-            try applyScanResults(results, from: generation, deletions: deletions)
+            try await applyScanResults(results, from: generation, deletions: deletions)
             // What was read from a history that is gone by now says nothing about the current one.
             if refresh == latestTokenRefresh, historyStorage.isCurrent(generation) { tokenRefreshError = nil }
         } catch {
             if refresh == latestTokenRefresh { noteTokenRefreshFailure(error) }
             throw error
         }
-    }
-
-    /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile, or a token
-    /// was deleted since `deletions`, the `tokenDeletionGeneration` of when it started.
-    func applyScanResults(_ results: [TokenRecordScanner.Result], from generation: Int, deletions: Int? = nil) throws {
-        // Consent and deletions may have changed while parsing.
-        try requireConsent()
-        guard historyStorage.isCurrent(generation), deletions == nil || deletions == tokenDeletionGeneration else { return }
-        // Also when a later write fails, so that the launch's read does not overwrite what this one stored.
-        tokenLoadGeneration += 1
-        for result in results {
-            // An overlapping refresh already handled something at least as new.
-            guard result.newest > (lastProcessedRecordDate[result.host] ?? .distantPast) else { continue }
-            // The scan left out what was deleted, whenever the clock says it was captured. Asked again before storing.
-            if let match = result.match, !isDeletedToken(match.token, forHost: result.host),
-               (try? storage.token(forHost: result.host)) != match.token
-            {
-                try storage.setToken(match.token, forHost: result.host)
-            }
-            lastProcessedRecordDate[result.host] = result.newest
-        }
-        try loadStoredTokens()
     }
 
     private func consentMayHaveChanged() {
@@ -333,8 +311,12 @@ public final class Tuberose: ObservableObject {
             tokenRefreshError = nil
             return
         }
-        loadStoredTokensReportingFailure()
+        loadStoredTokensSoon()
         scheduleTokenRefresh()
+    }
+
+    private func loadStoredTokensSoon() {
+        storedTokenLoad = Task { [weak self] in await self?.loadStoredTokensReportingFailure() }
     }
 }
 

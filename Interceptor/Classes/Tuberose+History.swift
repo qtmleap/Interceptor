@@ -29,7 +29,7 @@ extension Tuberose {
         } catch {
             failures.append((.history, error))
         }
-        do { try clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
+        do { try await clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
         do { try await diagnostics.clearAsync() } catch { failures.append((.diagnostics, error)) }
         if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
     }

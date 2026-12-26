@@ -3,163 +3,124 @@ import Mudmouth
 import SwiftData
 import SwiftyLogger
 
-/// What one read of the stored tokens found. Reading writes nothing, so it can be made off the main actor and thrown away.
-private struct StoredTokenRead: Sendable {
-    let hosts: [String]
-    var local: [String: AccessToken] = [:]
-    /// Synced by an old version, for hosts with no token on this device and none deleted here.
-    var legacy: [String: AccessToken] = [:]
-    var unreadable: Set<String> = []
-
-    /// An unreadable item is not a missing one, and is not to be replaced with older synced data.
-    init(hosts: [String], deleted: Set<String>, from storage: any TokenStorage) {
-        self.hosts = hosts
-        for host in hosts {
-            do {
-                if let token = try storage.token(forHost: host) {
-                    local[host] = token
-                } else if !deleted.contains(host), let token = try? storage.legacyToken(forHost: host) {
-                    legacy[host] = token
-                }
-            } catch {
-                SwiftyLogger.error("Failed to read the token of \(host): \(error)")
-                unreadable.insert(host)
-            }
-        }
-    }
-}
-
-/// The saved tokens: reading them, deleting them, and keeping deleted ones from coming back.
+/// The saved tokens: loading them and storing what was captured.
 extension Tuberose {
-    /// A host that cannot be read keeps the token it showed, and the others are loaded before this throws.
-    func loadStoredTokens() throws {
-        tokenLoadGeneration += 1
-        try show(storedTokenReader()())
-    }
-
-    /// `loadStoredTokens` outside a refresh, which would otherwise report the failure.
-    func loadStoredTokensReportingFailure() {
-        do { try loadStoredTokens() } catch { noteTokenRefreshFailure(error) }
-    }
-
-    /// `loadStoredTokensReportingFailure` for the launch, with the Keychain read off the main actor. What was read is thrown
-    /// away if consent was withdrawn or the tokens were loaded again meanwhile, and read again if one was deleted.
-    func loadStoredTokensOffMain() async {
+    /// Shows the stored tokens. A host that cannot be read keeps the token it showed, and the others are loaded before
+    /// this throws. What was read is thrown away if consent was withdrawn or a later load was asked for meanwhile, and
+    /// read again if a token was deleted.
+    func loadStoredTokens() async throws {
         let consent = consentGeneration
-        let loads = tokenLoadGeneration
-        var isWanted: Bool { isConsentGranted && consent == consentGeneration && loads == tokenLoadGeneration }
+        tokenLoadGeneration += 1
+        let load = tokenLoadGeneration
+        var isWanted: Bool { isConsentGranted && consent == consentGeneration && load == tokenLoadGeneration }
+        // Capture configuration edits must not hide tokens that were already saved.
+        let hosts = SSLProxyingListStore.defaultOptions.map(\.host)
         while isWanted {
             let deletions = tokenDeletionGeneration
-            let read = await Task.detached(priority: .userInitiated, operation: storedTokenReader()).value
+            let read = await tokenKeychain.read(hosts, ledger: tokenLedger)
             guard isWanted else { return }
             // It may hold the deleted one, but the others are still to be shown.
             guard deletions == tokenDeletionGeneration else { continue }
-            do { try show(read) } catch { noteTokenRefreshFailure(error) }
+            show(read)
+            if !read.legacy.isEmpty { await tokenKeychain.migrate(read.legacy, after: deletions, ledger: tokenLedger) }
+            if !read.unreadable.isEmpty { throw TokenStorageUnreadable() }
             return
         }
     }
 
-    /// A read with what it needs from the main actor already taken.
-    private func storedTokenReader() -> @Sendable () -> StoredTokenRead {
-        // Capture configuration edits must not hide tokens that were already saved.
-        let hosts = SSLProxyingListStore.defaultOptions.map(\.host)
-        // A token deleted here must not come back from iCloud.
-        let deleted = Set(deletionDates.keys)
-        return { [storage] in StoredTokenRead(hosts: hosts, deleted: deleted, from: storage) }
+    /// `loadStoredTokens` outside a refresh, which would otherwise report the failure.
+    func loadStoredTokensReportingFailure() async {
+        do { try await loadStoredTokens() } catch { noteTokenRefreshFailure(error) }
     }
 
-    private func show(_ read: StoredTokenRead) throws {
+    private func show(_ read: StoredTokenRead) {
         let loaded = read.hosts.compactMap { host -> AccessToken? in
             if read.unreadable.contains(host) { return tokens.first { $0.host == host } }
-            if let token = read.local[host] { return token }
-            guard let legacy = read.legacy[host] else { return nil }
-            // Copy previously synced data without deleting the cloud/other-device copy.
-            try? storage.setToken(legacy, forHost: host)
-            return legacy
+            return read.local[host] ?? read.legacy[host]
         }
         if loaded != tokens { tokens = loaded }
-        if !read.unreadable.isEmpty { throw TokenStorageUnreadable() }
+    }
+
+    /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile, or a token
+    /// was deleted since `deletions`, the `tokenDeletionGeneration` of when it started.
+    func applyScanResults(_ results: [TokenRecordScanner.Result], from generation: Int, deletions: Int? = nil) async throws {
+        // One at a time, so that each is compared with what the one before it managed to store.
+        let previous = tokenApplication
+        let (turn, finished) = AsyncStream.makeStream(of: Void.self)
+        tokenApplication = Task { for await _ in turn {} }
+        defer { finished.finish() }
+        await previous?.value
+        try Task.checkCancellation()
+        // Consent and deletions may have changed while parsing or waiting.
+        try requireConsent()
+        guard historyStorage.isCurrent(generation), deletions == nil || deletions == tokenDeletionGeneration else { return }
+        // An overlapping refresh already handled something at least as new.
+        let newer = results.filter { $0.newest > (lastProcessedRecordDate[$0.host] ?? .distantPast) }
+        let processed = lastProcessedRecordDate
+        // Noted before the write, so that a deletion or withdrawal made during it also forgets these.
+        for result in newer {
+            lastProcessedRecordDate[result.host] = result.newest
+        }
+        let consent = consentGeneration
+        let outcome = await tokenKeychain.store(newer, after: deletions ?? tokenDeletionGeneration, ledger: tokenLedger)
+        let isCurrent = historyStorage.isCurrent(generation)
+        // What was not stored is looked at again.
+        for result in newer where !isCurrent || !outcome.handled.contains(result.host) {
+            if lastProcessedRecordDate[result.host] == result.newest { lastProcessedRecordDate[result.host] = processed[result.host] }
+        }
+        finished.finish()
+        guard consent == consentGeneration, isConsentGranted else { return }
+        // Also after a failed write, so that what is stored is shown.
+        do { try await loadStoredTokens() } catch { throw outcome.failure ?? error }
+        if let failure = outcome.failure { throw failure }
     }
 }
 
 /// Deletion never requires consent: a user who has withdrawn must still be able to erase their data.
 extension Tuberose {
-    private static let deletionDatesKey = "TokenDeletionDates"
-    private static let excludedRecordIDsKey = "ExcludedTokenRecordIDs"
-    private static let deletedDigestsKey = "DeletedTokenDigests"
-    static let maxDeletedDigestsPerHost = 20
+    static let maxDeletedDigestsPerHost = TokenDeletionLedger.maxDigestsPerHost
 
-    /// When each host's token was last deleted. Synced copies must not restore it.
-    private var deletionDates: [String: Date] {
-        consentStore.dictionary(forKey: Self.deletionDatesKey) as? [String: Date] ?? [:]
+    var tokenLedger: TokenDeletionLedger {
+        TokenDeletionLedger(defaults: consentStore)
     }
 
-    /// Per host, the records that existed when its token was deleted, none of which may restore it. Unlike the date, this
-    /// holds whatever the clock said or says. A deleted host without an entry is still waiting for its records to be listed.
-    private var excludedTokenRecordIDs: [String: [String]] {
-        get { consentStore.dictionary(forKey: Self.excludedRecordIDsKey) as? [String: [String]] ?? [:] }
-        set { consentStore.set(newValue, forKey: Self.excludedRecordIDsKey) }
-    }
-
-    /// Per host, digests of the latest tokens deleted, oldest first. An exchange may be recorded after its token
-    /// was deleted, when no list of records could have held it.
-    private var deletedTokenDigests: [String: [String]] {
-        get { consentStore.dictionary(forKey: Self.deletedDigestsKey) as? [String: [String]] ?? [:] }
-        set { consentStore.set(newValue, forKey: Self.deletedDigestsKey) }
-    }
-
-    func isDeletedToken(_ token: AccessToken, forHost host: String) -> Bool {
-        deletedTokenDigests[host]?.contains(TokenRecordScanner.digest(of: token)) == true
-    }
-
-    private func rememberDeletedTokens(_ deleted: [AccessToken], forHost host: String) {
-        let digests = Set(deleted.map { TokenRecordScanner.digest(of: $0) })
-        guard !digests.isEmpty else { return }
-        let kept = (deletedTokenDigests[host] ?? []).filter { !digests.contains($0) }
-        deletedTokenDigests[host] = Array((kept + digests).suffix(Self.maxDeletedDigestsPerHost))
+    /// Advanced by every token deletion, so that a scan under way across one is not applied.
+    var tokenDeletionGeneration: Int {
+        tokenKeychain.deletionGeneration
     }
 
     /// Deletes this device's token for one host. Copies already in iCloud Keychain are kept but ignored.
-    func deleteToken(forHost host: String) throws {
-        let remembered = deletedTokenDigests
-        // Before the token goes. One that cannot be read is deleted all the same.
-        let stored = try? storage.token(forHost: host)
-        rememberDeletedTokens([stored, tokens.first { $0.host == host }].compactMap(\.self), forHost: host)
-        do {
-            try storage.deleteToken(forHost: host)
-        } catch {
-            // It is still stored, so it is not a deleted one.
-            deletedTokenDigests = remembered
-            throw error
-        }
-        // What a scan already under way finds may be what is deleted here.
-        tokenDeletionGeneration += 1
-        cancelTokenRefresh()
-        excludedTokenRecordIDs[host] = nil
-        consentStore.set(deletionDates.merging([host: .now]) { $1 }, forKey: Self.deletionDatesKey)
-        lastProcessedRecordDate[host] = nil
-        tokens.removeAll { $0.host == host }
-        if Self.tokenHosts.contains(host) { listExcludedRecordsSoon() }
+    func deleteToken(forHost host: String) async throws {
+        try await deleteTokens(forHosts: [host])
     }
 
     /// Attempts every host before reporting the first failure.
-    func clearAllStoredTokens() throws {
-        var firstError: (any Error)?
+    func clearAllStoredTokens() async throws {
         // Hosts the user removed from the list may still have a token, so include the defaults.
         var seen = Set<String>()
         let hosts = (SSLProxyingListStore.defaultOptions + options).map(\.host).filter { seen.insert($0).inserted }
-        for host in hosts {
-            do { try deleteToken(forHost: host) } catch { firstError = firstError ?? error }
+        try await deleteTokens(forHosts: hosts)
+    }
+
+    private func deleteTokens(forHosts hosts: [String]) async throws {
+        // What a scan already under way finds may be what is deleted here.
+        cancelTokenRefresh()
+        let outcome = await tokenKeychain.delete(hosts, shown: tokens, ledger: tokenLedger)
+        for host in outcome.deleted {
+            lastProcessedRecordDate[host] = nil
         }
-        if let firstError { throw firstError }
+        tokens.removeAll { outcome.deleted.contains($0.host) }
+        if outcome.deleted.contains(where: Self.tokenHosts.contains) { listExcludedRecordsSoon() }
+        if let failure = outcome.failure { throw failure }
     }
 
     /// Lists the records a deletion left in `container`, and forgets the listed ones that are gone. Returns what a scan
     /// has to leave out, and throws rather than let one run without knowing it.
     @discardableResult
     func updateTokenDeletionBoundaries(in container: ModelContainer) async throws -> TokenRecordScanner.Exclusions {
-        let dates = deletionDates
-        let listed = excludedTokenRecordIDs
+        let ledger = tokenLedger
+        let dates = ledger.deletionDates
+        let listed = ledger.excludedRecordIDs
         // `nil` for a host whose records are still to be listed.
         let wanted = Self.tokenHosts.filter { dates[$0] != nil && listed[$0]?.isEmpty != true }
             .map { (host: $0, ids: listed[$0]?.compactMap(UUID.init(uuidString:))) }
@@ -169,17 +130,19 @@ extension Tuberose {
                     try (host: host, ids: TokenRecordScanner.recordIDs(of: host, among: ids, in: container, lockURL: historyLockURL))
                 }
             }
-            var updated = excludedTokenRecordIDs
-            for (host, ids) in found {
-                // A later deletion has its own list to make, and a list made meanwhile stays.
-                guard deletionDates[host] == dates[host], listed[host] != nil || updated[host] == nil else { continue }
-                updated[host] = ids.map(\.uuidString)
+            await tokenKeychain.perform { _ in
+                var updated = ledger.excludedRecordIDs
+                for (host, ids) in found {
+                    // A later deletion has its own list to make, and a list made meanwhile stays.
+                    guard ledger.deletionDates[host] == dates[host], listed[host] != nil || updated[host] == nil else { continue }
+                    updated[host] = ids.map(\.uuidString)
+                }
+                ledger.excludedRecordIDs = updated
             }
-            excludedTokenRecordIDs = updated
         }
         return TokenRecordScanner.Exclusions(
-            records: excludedTokenRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
-            tokenDigests: deletedTokenDigests.mapValues(Set.init),
+            records: ledger.excludedRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
+            tokenDigests: ledger.deletedDigests.mapValues(Set.init),
         )
     }
 

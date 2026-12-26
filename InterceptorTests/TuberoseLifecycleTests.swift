@@ -142,6 +142,7 @@ final class TuberoseLifecycleTests: XCTestCase {
             shared.set(original, forKey: CaptureAuthorization.key)
         }
         CaptureAuthorization.grant()
+        _ = await Mudmouth.default.reloadCAIdentityIfNeeded()
         try proxy.stop()
         try proxy.start()
         let configuration = URLSessionConfiguration.ephemeral
@@ -179,7 +180,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         try fixture.insertSplatoon2Record(session: "before-deletion", capturedAt: .now.addingTimeInterval(-60))
         let tuberose = await fixture.makeLoadedTuberose()
 
-        try tuberose.deleteToken(forHost: splatoon2)
+        try await tuberose.deleteToken(forHost: splatoon2)
 
         XCTAssertEqual(tuberose.tokens, [kept])
         XCTAssertEqual(fixture.storage.local, [splatoon3: kept])
@@ -192,7 +193,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.legacy, [splatoon2: deleted])
     }
 
-    func testClearAllStoredTokensRemovesDefaultAndUserAddedHosts() throws {
+    func testClearAllStoredTokensRemovesDefaultAndUserAddedHosts() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let defaults = SSLProxyingListStore.defaultOptions.map(\.host)
         let added = "added.example.com"
@@ -204,7 +205,7 @@ final class TuberoseLifecycleTests: XCTestCase {
             fixture.storage.local[host] = try TokenFixture.token(host: host)
         }
 
-        try tuberose.clearAllStoredTokens()
+        try await tuberose.clearAllStoredTokens()
 
         XCTAssertTrue(tuberose.tokens.isEmpty)
         XCTAssertTrue(fixture.storage.local.isEmpty)
@@ -279,12 +280,12 @@ final class TuberoseLifecycleTests: XCTestCase {
         fixture.storage.deleteErrorHosts = [splatoon3]
         let tuberose = await fixture.makeLoadedTuberose()
 
-        XCTAssertThrowsError(try tuberose.deleteToken(forHost: splatoon3)) {
+        await assertThrowsErrorAsync { try await tuberose.deleteToken(forHost: splatoon3) } verify: {
             XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
         }
         XCTAssertEqual(tuberose.tokens.count, 3, "A failed deletion must not look successful")
 
-        XCTAssertThrowsError(try tuberose.clearAllStoredTokens()) {
+        await assertThrowsErrorAsync { try await tuberose.clearAllStoredTokens() } verify: {
             XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
         }
         XCTAssertEqual(tuberose.tokens, [stuck], "Later hosts are still deleted")

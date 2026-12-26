@@ -122,6 +122,7 @@ final class TokenRefreshFailureTests: XCTestCase {
         let reported = await waitUntil { tuberose.tokenRefreshError != nil }
         XCTAssertTrue(reported)
         XCTAssertEqual(tuberose.tokenRefreshError, readFailure.localizedDescription)
+        await tuberose.storedTokenLoad?.value
         XCTAssertEqual(tuberose.tokens.map(\.host), [splatoon2])
     }
 
