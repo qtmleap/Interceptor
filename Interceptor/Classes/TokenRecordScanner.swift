@@ -26,6 +26,8 @@ enum TokenRecordScanner {
         var records: [String: Set<UUID>] = [:]
         /// Per host, `digest(of:)` of the tokens that are passed over, whichever record holds one.
         var tokenDigests: [String: Set<String>] = [:]
+        /// Hosts not looked at: whether their token was deleted is not yet known.
+        var hosts: Set<String> = []
     }
 
     /// What is remembered of a deleted token in place of the token itself. The session cookies of Splatoon 2 and Smash
@@ -60,7 +62,7 @@ enum TokenRecordScanner {
         afterPage: () throws -> Void = {},
     ) throws -> [Result] {
         let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: shouldCancel)
-        return try hosts.compactMap { host in
+        return try hosts.filter { !excluding.hosts.contains($0) }.compactMap { host in
             let since = after[host] ?? .distantPast
             let excluded = Array(excluding.records[host] ?? [])
             let deleted = excluding.tokenDigests[host] ?? []

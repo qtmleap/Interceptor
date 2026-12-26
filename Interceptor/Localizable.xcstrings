@@ -1,6 +1,38 @@
 {
   "sourceLanguage": "ja",
   "strings": {
+    "DIAGNOSTICS_ERASURE_INCOMPLETE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An earlier deletion of plugin diagnostics did not complete, so some of them may remain. Deleting saved data in Data Use & Consent removes them, along with the saved tokens and history."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前のプラグイン実行記録の削除が完了していないため、一部が残っている可能性があります。「データ利用と同意」で保存データを削除すると、保存済みトークンと履歴とあわせて削除されます。"
+          }
+        }
+      }
+    },
+    "TOKEN_DELETION_NOT_RECORDED": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The deletion could not be recorded, so the token was not deleted. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除の記録を保存できなかったため、トークンは削除していません。もう一度お試しください。"
+          }
+        }
+      }
+    },
     "TOKEN_STORAGE_UNREADABLE": {
       "extractionState": "manual",
       "localizations": {

@@ -154,6 +154,8 @@ public final class Tuberose: ObservableObject {
     var backgroundTasks = BackgroundTaskSource.live
     /// Tests hold a batch of a deletion while it has the lock.
     var historySave: @Sendable (ModelContext) throws -> Void = { try $0.save() }
+    /// The token deletions that outlive the process; tests fail its writes.
+    var tokenDeletionJournal: TokenDeletionJournal
     let erasureLedger: HistoryErasureLedger
     var hasReportedIncompleteErasure = false
     var historyObservation: AnyCancellable?
@@ -207,12 +209,14 @@ public final class Tuberose: ObservableObject {
         historyStorage: @escaping @MainActor () -> HistoryStorage = { .shared },
         captureFailures: CaptureFailureSource = .live,
         erasureLedger: HistoryErasureLedger? = nil,
+        tokenDeletionJournal: TokenDeletionJournal = .shared,
         observeLifecycle: Bool = true,
         notifications: NotificationCenter = .default,
     ) {
         _activateOnForeground = AppStorage(wrappedValue: false, "ACTIVATE_ON_FOREGROUND", store: preferences)
         self.store = store ?? SSLProxyingListStore()
         tokenKeychain = TokenKeychainWorker(storage: storage)
+        self.tokenDeletionJournal = tokenDeletionJournal
         self.consentStore = consentStore
         self.erasureLedger = erasureLedger ?? HistoryErasureLedger(marker: HistoryErasureMarker(defaults: preferences))
         self.pendingRevocations = pendingRevocations
@@ -297,6 +301,10 @@ public final class Tuberose: ObservableObject {
     /// `tokenRefreshError`, and `tokens` stay as they were last loaded.
     func refreshTokensFromRecords(in context: ModelContext? = nil) async throws {
         try requireConsent()
+        // Settled ahead, so that what this refresh settles does not make its own scan stale.
+        if !tokenLedger.pendingDeletions.isEmpty { await tokenKeychain.settleDeletions(ledger: tokenLedger) }
+        // Withdrawn meanwhile.
+        try requireConsent()
         let since = lastProcessedRecordDate
         // Taken before the reads, so that a deletion made during them discards what they find.
         let deletions = tokenDeletionGeneration
@@ -308,7 +316,8 @@ public final class Tuberose: ObservableObject {
             let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens, historyLockURL] container, generation in
                 let container = context?.container ?? container
                 let excluded = try await updateTokenDeletionBoundaries(in: container)
-                return try await (scanTokens(container, since, paths, excluded, historyLockURL), generation)
+                let found = try await scanTokens(container, since, paths, excluded, historyLockURL)
+                return (found.filter { !excluded.hosts.contains($0.host) }, generation)
             }
             // Nothing is stored for a refresh that was given up on while it read.
             try Task.checkCancellation()

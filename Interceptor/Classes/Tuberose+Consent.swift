@@ -57,7 +57,7 @@ extension Tuberose {
             isWithdrawingConsent = false
         }
         // Collected after the stop, so that waiting for its lock never delays the stop.
-        let erasure = Task { [diagnostics] in try await diagnostics.clearAsync() }
+        let erasure = Task { try await eraseDiagnostics() }
         // With nothing running there is nothing to wait for, and a failure to ask would be a false alarm.
         // A status that cannot be read is not "nothing running".
         if await !vpn.query().isStopped {

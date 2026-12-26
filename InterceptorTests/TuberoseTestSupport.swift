@@ -189,6 +189,9 @@ final class TuberoseFixture {
     /// Stands in for the file that tells the tunnel of an erasure.
     let epochURL = URL.temporaryDirectory.appending(path: "epoch-\(UUID().uuidString).json")
     let pendingRevocations: PendingRevocationStore
+    let tokenDeletionJournal = TokenDeletionJournal(
+        url: URL.temporaryDirectory.appending(path: "token-deletions-\(UUID().uuidString).plist"),
+    )
     let diagnostics = PluginExecutionDiagnosticsStore(
         fileURL: URL.temporaryDirectory.appending(path: "diagnostics-\(UUID().uuidString)/diagnostics.json"),
         flushDelay: 60,
@@ -239,6 +242,7 @@ final class TuberoseFixture {
             isStorageRecoveryActive: isStorageRecoveryActive,
             historyStorage: { history },
             captureFailures: captureFailures ?? failures.source,
+            tokenDeletionJournal: tokenDeletionJournal,
             observeLifecycle: observeLifecycle,
             notifications: notifications,
         )
@@ -311,6 +315,7 @@ final class TuberoseFixture {
         consentStore.removePersistentDomain(forName: suites[0])
         preferences.removePersistentDomain(forName: suites[1])
         try? pendingRevocations.replace([])
+        try? FileManager.default.removeItem(at: tokenDeletionJournal.url)
         UserDefaults().removePersistentDomain(forName: suites[2])
     }
 }

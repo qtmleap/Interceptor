@@ -36,8 +36,8 @@ struct StoredTokenRead: Sendable {
 final class TokenKeychainWorker {
     private let storage: any TokenStorage
     private let queue = DispatchQueue(label: "TokenKeychainWorker", qos: .userInitiated)
-    /// Advanced by every deletion, when it is asked for and again as it ends, so that nothing found before or during one
-    /// is stored or shown.
+    /// Advanced by every deletion, when it is asked for and again as it ends, and when one left unfinished is settled, so
+    /// that nothing found before or during one is stored or shown.
     private let deletions = OSAllocatedUnfairLock(initialState: 0)
 
     var deletionGeneration: Int {
@@ -56,28 +56,35 @@ final class TokenKeychainWorker {
     }
 
     func read(_ hosts: [String], ledger: TokenDeletionLedger) async -> StoredTokenRead {
-        await perform { storage in
-            Self.settleDeletions(in: storage, ledger: ledger)
+        await perform { [deletions] storage in
+            Self.settleDeletions(in: storage, ledger: ledger, advancing: deletions)
             // A token deleted here must not come back from iCloud.
             return StoredTokenRead(hosts: hosts, deleted: ledger.deletedHosts, from: storage)
         }
     }
 
-    /// `settleDeletions`, for a reader of the ledger that reads no token.
-    func settleDeletions(ledger: TokenDeletionLedger) async {
-        await perform { Self.settleDeletions(in: $0, ledger: ledger) }
+    /// `settleDeletions`, for a reader of the ledger that reads no token. Returns the hosts that could not be settled.
+    @discardableResult
+    func settleDeletions(ledger: TokenDeletionLedger) async -> Set<String> {
+        await perform { [deletions] storage in
+            Self.settleDeletions(in: storage, ledger: ledger, advancing: deletions)
+            return ledger.pendingDeletions
+        }
     }
 
     /// Operations run one at a time and a deletion withdraws its own intent, so what one finds was left by a process that
-    /// stopped meanwhile. A token that cannot be read leaves its intent.
-    private nonisolated static func settleDeletions(in storage: any TokenStorage, ledger: TokenDeletionLedger) {
+    /// stopped meanwhile. A token that cannot be read leaves its intent. A deletion established here advances
+    /// `deletions`, as what is being read or scanned meanwhile may hold the deleted token.
+    private nonisolated static func settleDeletions(
+        in storage: any TokenStorage, ledger: TokenDeletionLedger, advancing deletions: OSAllocatedUnfairLock<Int>,
+    ) {
         for host in ledger.pendingDeletions {
             do {
                 if try storage.token(forHost: host) == nil {
-                    ledger.noteDeleted(host)
+                    if ledger.noteDeleted(host) { deletions.withLock { $0 += 1 } }
                 } else {
                     // Still stored, so it was not deleted.
-                    ledger.pendingDeletions.remove(host)
+                    ledger.withdrawIntent(host)
                 }
             } catch {
                 SwiftyLogger.error("Failed to read the token of \(host): \(error)")
@@ -138,13 +145,19 @@ final class TokenKeychainWorker {
                 let stored = try? storage.token(forHost: host)
                 ledger.rememberDeleted([stored, shown.first { $0.host == host }].compactMap(\.self), forHost: host)
                 let wasPending = ledger.pendingDeletions.contains(host)
-                ledger.pendingDeletions.insert(host)
+                do {
+                    try ledger.recordIntent(host)
+                } catch {
+                    ledger.deletedDigests = remembered
+                    firstFailure = firstFailure ?? error
+                    continue
+                }
                 do {
                     try storage.deleteToken(forHost: host)
                 } catch {
                     // It is still stored, so it is not a deleted one.
                     ledger.deletedDigests = remembered
-                    if !wasPending { ledger.pendingDeletions.remove(host) }
+                    if !wasPending { ledger.withdrawIntent(host) }
                     firstFailure = firstFailure ?? error
                     continue
                 }

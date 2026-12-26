@@ -81,7 +81,7 @@ extension Tuberose {
     static let maxDeletedDigestsPerHost = TokenDeletionLedger.maxDigestsPerHost
 
     var tokenLedger: TokenDeletionLedger {
-        TokenDeletionLedger(defaults: consentStore)
+        TokenDeletionLedger(defaults: consentStore, journal: tokenDeletionJournal)
     }
 
     /// Advanced by every token deletion, so that a scan under way across one is not applied.
@@ -116,12 +116,13 @@ extension Tuberose {
     }
 
     /// Lists the records a deletion left in `container`, and forgets the listed ones that are gone. Returns what a scan
-    /// has to leave out, and throws rather than let one run without knowing it.
+    /// has to leave out, including every host whose deletion is still unsettled, and throws rather than let one run without
+    /// knowing it.
     @discardableResult
     func updateTokenDeletionBoundaries(in container: ModelContainer) async throws -> TokenRecordScanner.Exclusions {
         let ledger = tokenLedger
         // One left by a stopped process has its records listed here too.
-        if !ledger.pendingDeletions.isEmpty { await tokenKeychain.settleDeletions(ledger: ledger) }
+        let unsettled = ledger.pendingDeletions.isEmpty ? [] : await tokenKeychain.settleDeletions(ledger: ledger)
         let dates = ledger.deletionDates
         let listed = ledger.excludedRecordIDs
         // `nil` for a host whose records are still to be listed.
@@ -146,6 +147,7 @@ extension Tuberose {
         return TokenRecordScanner.Exclusions(
             records: ledger.excludedRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
             tokenDigests: ledger.deletedDigests.mapValues(Set.init),
+            hosts: unsettled,
         )
     }
 

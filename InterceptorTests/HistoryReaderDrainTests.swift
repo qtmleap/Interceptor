@@ -45,7 +45,7 @@ final class HistoryReaderDrainTests: XCTestCase {
             vpn: fixture.vpn.source,
             historyStorage: { history },
             captureFailures: fixture.failures.source,
-            observeLifecycle: false,
+            tokenDeletionJournal: fixture.tokenDeletionJournal, observeLifecycle: false,
         )
     }
 

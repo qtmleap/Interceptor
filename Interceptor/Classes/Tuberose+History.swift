@@ -28,13 +28,7 @@ extension Tuberose {
             let historyFailures = await eraseHistory(in: context, session: session)
             failures += historyFailures
             if !historyFailures.contains(where: { $0.part == .history }) { await noteNoRecordsLeft(of: deletionDates) }
-            do {
-                try await diagnostics.clearAsync(
-                    shouldCancel: { session.isOutOfTime }, step: { try session.step($0) },
-                )
-            } catch {
-                failures.append((.diagnostics, error))
-            }
+            do { try await eraseDiagnostics(session: session) } catch { failures.append((.diagnostics, error)) }
             if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
         }
     }
@@ -106,7 +100,7 @@ extension Tuberose {
         isDeletingPluginDiagnostics = true
         defer { isDeletingPluginDiagnostics = false }
         do {
-            try await diagnostics.clearAsync(timeout: timeout)
+            try await eraseDiagnostics(timeout: timeout)
             return true
         } catch {
             let message = "\(DataErasureFailure.Part.diagnostics.title): \(error.localizedDescription)"
@@ -127,6 +121,19 @@ extension Tuberose {
             }
             throw DataErasureFailure(failures: failures)
         }
+    }
+
+    /// Erases the plugin diagnostics as a part of the erasure `session` belongs to, or else as an erasure of its own,
+    /// with its own background time and mark. The wait for their lock ends when that time runs out.
+    func eraseDiagnostics(
+        session: ErasureSession? = nil, timeout: TimeInterval = PluginExecutionDiagnosticsStore.defaultLockTimeout,
+    ) async throws {
+        guard let session else {
+            return try await erasing(.diagnostics) { try await eraseDiagnostics(session: $0, timeout: timeout) }
+        }
+        try await diagnostics.clearAsync(
+            timeout: timeout, shouldCancel: { session.isOutOfTime }, step: { try session.step($0) },
+        )
     }
 
     /// Runs one erasure under its own background time, marked as incomplete until `body` returns.

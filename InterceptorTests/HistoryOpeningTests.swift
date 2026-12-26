@@ -101,7 +101,7 @@ final class HistoryOpeningTests: XCTestCase {
             pendingRevocations: fixture.pendingRevocations, diagnostics: fixture.diagnostics, vpn: fixture.vpn.source,
             connect: { if $0?() != false { fixture.vpn.connect() } },
             isStorageRecoveryActive: { storage.state != .ready }, historyStorage: { storage },
-            captureFailures: fixture.failures.source, observeLifecycle: false,
+            captureFailures: fixture.failures.source, tokenDeletionJournal: fixture.tokenDeletionJournal, observeLifecycle: false,
         )
         tuberose.activateOnForeground = true
         await fulfillment(of: [entered], timeout: 5)

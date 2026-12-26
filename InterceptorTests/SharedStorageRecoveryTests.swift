@@ -140,7 +140,7 @@ final class SharedStorageRecoveryTests: XCTestCase {
         let tuberose = Tuberose(
             store: SSLProxyingListStore(defaults: fixture.preferences), storage: fixture.storage,
             consentStore: fixture.consentStore, preferences: fixture.preferences, pendingRevocations: shared,
-            diagnostics: fixture.diagnostics, vpn: fixture.vpn.source, observeLifecycle: false,
+            diagnostics: fixture.diagnostics, vpn: fixture.vpn.source, tokenDeletionJournal: fixture.tokenDeletionJournal, observeLifecycle: false,
         )
         tuberose.activateOnForeground = true
         var attempts = 0
