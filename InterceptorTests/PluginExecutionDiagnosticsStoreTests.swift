@@ -68,7 +68,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         store.flush()
 
         let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-        XCTAssertEqual(Set(envelope.keys), ["clearGeneration", "entries"])
+        XCTAssertEqual(Set(envelope.keys), ["clearGeneration", "clearEpoch", "entries"])
         let persisted = try XCTUnwrap(envelope["entries"] as? [[String: Any]])
 
         XCTAssertEqual(persisted.count, 1)

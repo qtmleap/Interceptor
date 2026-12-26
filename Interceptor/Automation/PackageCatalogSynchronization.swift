@@ -26,20 +26,20 @@ final class PackageCatalogSynchronization {
     }
 
     func stage(_ snapshot: VerifiedSnapshot, installed: [InstalledRevision], leaseID: UUID,
-               admit: @MainActor () throws -> Bool = { true }) async throws
+               admit: @MainActor () async throws -> Bool = { true }) async throws
     {
         try await acquirePreparation()
         defer { releasePreparation() }
         try Task.checkCancellation()
-        guard try admit() else { return }
+        guard try await admit() else { return }
         let inputs: [(IndexEntry, Data?)]
         do {
             // Stored bytes are not looked for in a store that is still opening.
             try await database.waitUntilReady()
-            inputs = try snapshot.index.plugins.map { entry in
-                let stored = try database.reusableBytes(sha256: entry.sha256)
+            let stored = try await database.loadReusableBytes(sha256s: snapshot.index.plugins.map(\.sha256))
+            inputs = snapshot.index.plugins.map { entry in
                 let selected = installed.first { $0.package.revision == entry.sha256 }?.package.bytes
-                return (entry, stored ?? selected)
+                return (entry, stored[entry.sha256] ?? selected)
             }
         } catch { throw PackageCatalogStorageFailure(underlying: error) }
         let packages = try await Self.prepare(inputs, from: snapshot, client: client)

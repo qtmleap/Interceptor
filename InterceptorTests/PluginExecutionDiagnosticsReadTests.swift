@@ -21,6 +21,77 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertTrue(store.entries().isEmpty, file: file, line: line)
     }
 
+    /// Holds the lock as another process would, until the returned closure is called.
+    private func holdReleasableLock(of store: PluginExecutionDiagnosticsStore) throws -> () -> Void {
+        let url = try XCTUnwrap(store.lockURL)
+        let descriptor = open(url.path, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        return { close(descriptor) }
+    }
+
+    func testOutcomesStayBufferedUntilAPublicationSucceeds() throws {
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, lockTimeout: 0.2)
+        store.record(subject("a.example.com"), .executed)
+        store.waitForBufferedRecords()
+        let release = try holdReleasableLock(of: store)
+
+        store.flush()
+
+        XCTAssertEqual(store.publicationError as? SharedStoreLockError, .lockTimeout)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        release()
+        store.record(subject("a.example.com"), .executed)
+        store.flush()
+        XCTAssertNil(store.publicationError)
+        XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 2]])
+    }
+
+    func testOutcomesSurviveAWriteThatFailsUnderTheLock() throws {
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        store.record(subject("a.example.com"), .executed)
+        store.flush()
+        store.record(subject("b.example.com"), .executed)
+        store.waitForBufferedRecords()
+        // A directory that is not empty cannot be replaced by the file.
+        try FileManager.default.removeItem(at: fileURL)
+        try FileManager.default.createDirectory(at: fileURL.appending(path: "blocker"), withIntermediateDirectories: true)
+
+        store.flush()
+
+        XCTAssertNotNil(store.publicationError)
+        try FileManager.default.removeItem(at: fileURL)
+        store.flush()
+        XCTAssertNil(store.publicationError)
+        // A new `URL`: this one still remembers being a directory.
+        let reader = PluginExecutionDiagnosticsStore(fileURL: URL(filePath: fileURL.path))
+        XCTAssertEqual(try reader.loadEntries().map(\.host), ["b.example.com"])
+    }
+
+    /// Polls often enough to act between two retries.
+    private func poll(_ condition: () -> Bool) -> Bool {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return false }
+            usleep(10_000)
+        }
+        return true
+    }
+
+    func testAFailedPublicationIsRetriedWithoutAnotherRecord() throws {
+        // Retried 0.4, 0.8 and 1.6 seconds after the failures before.
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 0.2, lockTimeout: 0.1)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let release = try holdReleasableLock(of: store)
+        store.record(subject("a.example.com"), .executed)
+        XCTAssertTrue(poll { store.publicationError != nil })
+
+        release()
+
+        XCTAssertTrue(poll { FileManager.default.fileExists(atPath: fileURL.path) })
+        XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])
+    }
+
     func testAMissingFileReadsAsNoOutcomes() throws {
         XCTAssertEqual(try PluginExecutionDiagnosticsStore(fileURL: fileURL).loadEntries(), [])
         XCTAssertEqual(try PluginExecutionDiagnosticsStore(storage: .disabled).loadEntries(), [])

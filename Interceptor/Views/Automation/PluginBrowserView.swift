@@ -578,17 +578,6 @@ struct PluginPackagesEmpty: View {
     }
 }
 
-struct PluginBrowserErrors: View {
-    let controller: AutomationController
-    var queryError: Error?
-    var body: some View {
-        if let error = controller.storeError ?? controller.installationError ?? controller.packageCatalogError ?? controller.actionError ?? queryError {
-            Section { Text(LocalizedStringKey(PluginBrowserMessage.key(for: error))).foregroundStyle(AutomationStatusColor.error) }
-                .accessibilityIdentifier("plugins.error")
-        }
-    }
-}
-
 enum PluginBrowserMessage {
     static func key(for error: Error) -> String {
         if let error = error as? PluginBrowserError {

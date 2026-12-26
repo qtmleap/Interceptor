@@ -360,7 +360,7 @@ final class PluginBrowserModel {
     private func performRefresh() async {
         isRefreshing = true; refreshErrors = [:]
         defer { isRefreshing = false }
-        await controller.refreshCatalog()
+        await controller.refreshCatalogRetryingOpen()
         if let error = controller.storeError { refreshErrors["catalog"] = error; return }
         let records = controller.repositories
         do { try await controller.retryDefaultRepository() }

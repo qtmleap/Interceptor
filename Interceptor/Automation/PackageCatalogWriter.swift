@@ -2,13 +2,16 @@ import AutomationCore
 import Foundation
 import SwiftData
 
-/// Serialized writer. Contexts are created on this actor's executor and never leave it; writes never await.
+/// Serialized writer, which also makes the long reads. Contexts are created on this actor's executor and never leave it;
+/// neither writes nor reads await.
 actor PackageCatalogWriter {
     private let container: ModelContainer
     private let now: @Sendable () -> Date
     private let leaseDuration: TimeInterval
     /// Protected again after a write, as that adds files. `nil` for a store in memory.
     private let protectedDirectory: URL?
+    /// Runs before each read, where the read does. For tests.
+    let willRead: @Sendable () -> Void
     private var lastReceipt: UInt64?
     /// Protect the newest published projection if another cleanup delivers an older Core read.
     private var synchronizedSnapshots = Set<String>()
@@ -16,18 +19,21 @@ actor PackageCatalogWriter {
     /// Persisted leases from an earlier process have no live owner and can expire normally.
     private var activeLeaseIDs = Set<UUID>()
 
-    init(container: ModelContainer, now: @escaping @Sendable () -> Date, leaseDuration: TimeInterval, protectedDirectory: URL?) {
+    init(container: ModelContainer, now: @escaping @Sendable () -> Date, leaseDuration: TimeInterval, protectedDirectory: URL?,
+         willRead: @escaping @Sendable () -> Void = {})
+    {
         self.container = container
         self.now = now
         self.leaseDuration = leaseDuration
         self.protectedDirectory = protectedDirectory
+        self.willRead = willRead
     }
 
     private func protectFiles() throws {
         if let protectedDirectory { try PackageCatalogFileProtection.protectContents(of: protectedDirectory) }
     }
 
-    private func makeContext() -> ModelContext {
+    func makeContext() -> ModelContext {
         let context = ModelContext(container)
         context.autosaveEnabled = false
         return context
@@ -90,7 +96,7 @@ actor PackageCatalogWriter {
         }
 
         let context = makeContext()
-        var available = try availableContent(
+        var available = try PackageCatalogQueries.availableContent(
             for: sources.flatMap { $0.1.index.plugins.map(\.sha256) } + selected.values.map(\.package.revision), in: context,
         )
         var visibleFamilies = Set<String>()
@@ -175,19 +181,6 @@ actor PackageCatalogWriter {
         guard try context.fetchCount(FetchDescriptor<CatalogSnapshotModel>(predicate: #Predicate { $0.key == key })) == 0 else { return }
         context.insert(CatalogSnapshotModel(key: key, sourceURL: snapshot.url.canonical, repositoryID: snapshot.index.id,
                                             digest: snapshot.payloadDigest, entryCount: snapshot.index.plugins.count, createdAt: now()))
-    }
-
-    /// Digests that already have both raw bytes and typed detail stored.
-    private func availableContent(for digests: [String], in context: ModelContext) throws -> Set<String> {
-        let wanted = Array(Set(digests))
-        guard !wanted.isEmpty else { return [] }
-        var contentDescriptor = FetchDescriptor<CatalogContentModel>(predicate: #Predicate { wanted.contains($0.sha256) })
-        contentDescriptor.propertiesToFetch = [\.sha256]
-        var detailDescriptor = FetchDescriptor<CatalogDetailModel>(predicate: #Predicate { wanted.contains($0.sha256) })
-        detailDescriptor.propertiesToFetch = [\.sha256]
-        let contents = try Set(context.fetch(contentDescriptor).map(\.sha256))
-        let details = try Set(context.fetch(detailDescriptor).map(\.sha256))
-        return contents.intersection(details)
     }
 
     private func storeContent(_ package: PluginPackage, presentation: PluginPackagePresentation, in context: ModelContext) throws {

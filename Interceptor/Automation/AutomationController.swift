@@ -19,19 +19,19 @@ final class AutomationController {
 
     let packageCatalog: (any PackageCatalogStoring)?
     /// The display database is independent of authority, trust, and installation storage.
-    private(set) var packageCatalogError: Error?
+    var packageCatalogError: Error?
     /// Invalidates database presentation reads even when authority remains Equatable-equal.
     private(set) var packageCatalogRevision: UInt64 = 0
     @ObservationIgnored private var successfulPackageProjectionReceipt: UInt64?
     @ObservationIgnored private var pendingPackageLeaseIDs = Set<UUID>()
     @ObservationIgnored private var isDrainingPackageLeases = false
-    private(set) var packageCatalogBackfillErrors: [String: Error] = [:]
-    private(set) var isBackfillingPackages = false
-    @ObservationIgnored private let packageSynchronization: PackageCatalogSynchronization?
-    private let automaticPackageBackfill: Bool
+    var packageCatalogBackfillErrors: [String: Error] = [:]
+    var isBackfillingPackages = false
+    @ObservationIgnored let packageSynchronization: PackageCatalogSynchronization?
+    let automaticPackageBackfill: Bool
     @ObservationIgnored private var startupTask: Task<Void, Never>?
-    @ObservationIgnored private var packageBackfillTask: Task<Void, Never>?
-    @ObservationIgnored private var attemptedPackageBackfills = Set<String>()
+    @ObservationIgnored var packageBackfillTask: Task<Void, Never>?
+    @ObservationIgnored var attemptedPackageBackfills = Set<String>()
 
     let store: any AutomationStoring
     let client: any RepositoryFetching
@@ -52,7 +52,7 @@ final class AutomationController {
     /// The list could not be located, so it is still to be read. Unlike an unknown one, it has lost nothing.
     @ObservationIgnored private var isRevocationListUnread = false
     private var activationErrorPreservesStore = false
-    private let hasCaptureConsent: @Sendable () -> Bool
+    let hasCaptureConsent: @Sendable () -> Bool
     private let stopCapture: @MainActor () -> Void
     private let clock: @Sendable () -> Date
     private let defaultRepository: DefaultRepository?
@@ -218,7 +218,7 @@ final class AutomationController {
         try await bootstrapDefaultRepository()
     }
 
-    private func bootstrapDefaultRepository() async throws {
+    func bootstrapDefaultRepository() async throws {
         try Task.checkCancellation()
         guard hasCaptureConsent(), let source = defaultRepository, catalog.record(for: source.url) == nil else { return }
         let snapshot = try await client.preview(url: source.url, now: now)
@@ -248,17 +248,18 @@ final class AutomationController {
         projectionFailureReceipt = nil
         if installationCoordinator != nil {
             do {
-                let observation = try await readInstallationReceipt(honorCancellation: false)
-                return observation.receipt == projectionReceipt
+                return try await readInstallationReceipt(honorCancellation: false).isCurrent
             } catch { return false } // The receipt-owning read publishes a current failure itself.
         }
         let synchronized = await synchronizePackageCatalog(visible: loaded.visibleRepositories, installed: loaded.revisions, receipt: receipt)
         guard receipt == projectionReceipt else { return false }
         publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
         catalog = loaded
-        schedulePackageBackfill()
         await drainPendingPackageLeases()
-        return receipt == projectionReceipt
+        // Settled before the backfill's read, which suspends without making what was published here any older.
+        let isCurrent = receipt == projectionReceipt
+        await schedulePackageBackfill()
+        return isCurrent
     }
 
     var selectionGeneration: UUID? { installationState?.selectionGeneration }
@@ -346,7 +347,8 @@ final class AutomationController {
         settleRevocationWriteFailure()
     }
 
-    private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, receipt: UInt64) {
+    /// `isCurrent` says that no later read or change had started once this one was published.
+    private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, isCurrent: Bool) {
         let receipt = nextProjectionReceipt()
         do {
             let state = try await withInstallation(honorCancellation: honorCancellation) { try $0.state() }
@@ -355,11 +357,13 @@ final class AutomationController {
                 if receipt == projectionReceipt {
                     publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
                     applyInstallation(state)
-                    schedulePackageBackfill()
                     await drainPendingPackageLeases()
+                    let isCurrent = receipt == projectionReceipt
+                    await schedulePackageBackfill()
+                    return (state, isCurrent)
                 }
             }
-            return (state, receipt)
+            return (state, false)
         } catch is CancellationError {
             // Cancelling a request is not evidence that durable authority became unreadable.
             // Replace its invalidated observation once, without inheriting caller cancellation.
@@ -628,8 +632,8 @@ final class AutomationController {
                 guard receipt == projectionReceipt else { throw AutomationError.staleSnapshot }
                 publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
                 catalog = current; storeError = nil
-                schedulePackageBackfill()
                 await drainPendingPackageLeases()
+                await schedulePackageBackfill()
             } catch { storeError = error; throw error }
             guard current.revisions.contains(where: { $0.id == revision.id && $0.package.bytes == revision.package.bytes }) else {
                 throw AutomationError.staleSnapshot
@@ -795,7 +799,7 @@ final class AutomationController {
         }
     }
 
-    private func recordPackageFailure(_ error: Error) -> Error {
+    func recordPackageFailure(_ error: Error) -> Error {
         if let failure = error as? PackageCatalogStorageFailure {
             packageCatalogError = failure.underlying
             return failure.underlying
@@ -823,7 +827,7 @@ final class AutomationController {
         packageCatalogRevision += 1
     }
 
-    private func finishPackageLease(_ leaseID: UUID) async {
+    func finishPackageLease(_ leaseID: UUID) async {
         guard packageCatalog != nil else { return }
         pendingPackageLeaseIDs.insert(leaseID)
         await drainPendingPackageLeases()
@@ -853,69 +857,10 @@ final class AutomationController {
         }
     }
 
-    private func isCurrentPackageSnapshot(_ snapshot: VerifiedSnapshot) -> Bool {
+    func isCurrentPackageSnapshot(_ snapshot: VerifiedSnapshot) -> Bool {
         catalog.record(for: snapshot.url).map {
             $0.visible && $0.payloadDigest == snapshot.payloadDigest && $0.repositoryID == snapshot.index.id
         } == true
-    }
-
-    private func schedulePackageBackfill() {
-        guard hasCaptureConsent(), !Task.isCancelled, automaticPackageBackfill,
-              let packageCatalog, let packageSynchronization, packageBackfillTask == nil
-        else { return }
-        let pending: [VerifiedSnapshot]
-        do {
-            pending = try repositories.compactMap { record in
-                guard let snapshot = record.snapshot,
-                      !attemptedPackageBackfills.contains(packageBackfillIdentity(snapshot)),
-                      try !packageCatalog.isComplete(snapshot) else { return nil }
-                return snapshot
-            }
-        } catch { packageCatalogError = error; return }
-        guard !pending.isEmpty else { return }
-        isBackfillingPackages = true
-        packageBackfillTask = Task { [weak self] in
-            guard let self else { return }
-            for snapshot in pending {
-                guard !Task.isCancelled, hasCaptureConsent() else { break }
-                let leaseID = UUID()
-                var failure: Error?
-                var didStart = false
-                do {
-                    try await packageSynchronization.stage(snapshot, installed: scripts, leaseID: leaseID) {
-                        let identity = self.packageBackfillIdentity(snapshot)
-                        guard !Task.isCancelled, self.hasCaptureConsent(),
-                              self.isCurrentPackageSnapshot(snapshot),
-                              !self.attemptedPackageBackfills.contains(identity) else { return false }
-                        do { if try packageCatalog.isComplete(snapshot) { return false } }
-                        catch { throw PackageCatalogStorageFailure(underlying: error) }
-                        self.attemptedPackageBackfills.insert(identity)
-                        didStart = true
-                        return true
-                    }
-                } catch { failure = error }
-                guard didStart || failure != nil else { continue }
-                await refreshCatalog()
-                await finishPackageLease(leaseID)
-                guard isCurrentPackageSnapshot(snapshot) else { continue }
-                if let failure {
-                    do {
-                        if try !packageCatalog.isComplete(snapshot) {
-                            packageCatalogBackfillErrors[snapshot.url.canonical] = recordPackageFailure(failure)
-                        }
-                    } catch { packageCatalogError = error }
-                } else {
-                    packageCatalogBackfillErrors.removeValue(forKey: snapshot.url.canonical)
-                }
-            }
-            packageBackfillTask = nil
-            isBackfillingPackages = false
-            if !Task.isCancelled, hasCaptureConsent() { schedulePackageBackfill() }
-        }
-    }
-
-    private func packageBackfillIdentity(_ snapshot: VerifiedSnapshot) -> String {
-        snapshot.url.canonical + "|" + snapshot.index.id.uuidString + "|" + snapshot.payloadDigest
     }
 
     // MARK: Stable file location

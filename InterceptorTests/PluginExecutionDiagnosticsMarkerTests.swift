@@ -71,6 +71,35 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path), "A publication puts the marker back")
     }
 
+    /// The buffered outcome is the first there ever was, recorded before any clear.
+    func testAFirstOutcomeStaysErasedWhenBothFilesAreLostAfterAClear() throws {
+        let (tunnel, app) = try makeStoresWithAStaleBuffer()
+        try FileManager.default.removeItem(at: markerURL)
+        try FileManager.default.removeItem(at: fileURL)
+
+        tunnel.flush()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path), "Nothing is published")
+        XCTAssertEqual(try app.loadEntries(), [])
+        XCTAssertNil(tunnel.publicationError, "An erased outcome is dropped, not retried")
+        tunnel.record(subject("later.example.com"), .executed)
+        XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"])
+    }
+
+    func testTheFirstRecordEstablishesAnEpochAndNeverReplacesIt() throws {
+        let first = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        first.record(subject("a.example.com"), .executed)
+
+        let established = try XCTUnwrap(epoch(in: markerURL))
+        let attributes = try FileManager.default.attributesOfItem(atPath: markerURL.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).record(subject("b.example.com"), .executed)
+        first.flush()
+
+        XCTAssertEqual(try epoch(in: markerURL), established)
+        XCTAssertEqual(try epoch(in: fileURL), established)
+    }
+
     private func overwriteMarkerWithAnOlderGeneration() throws {
         try Data(#"{"clearGeneration":0}"#.utf8).write(to: markerURL)
     }
@@ -231,7 +260,8 @@ extension PluginExecutionDiagnosticsStoreTests {
             store.record(subject("new.example.com"), .executed)
             XCTAssertEqual(store.entries().map(\.host), ["new.example.com", "legacy.example.com"], "\(hasMarker)")
             XCTAssertEqual(try generation(in: markerURL), 2)
-            XCTAssertNil(try epoch(in: markerURL), "Only a clear starts an epoch")
+            XCTAssertNotNil(try epoch(in: markerURL), "A record starts an epoch, keeping what was published")
+            XCTAssertEqual(try epoch(in: fileURL), try epoch(in: markerURL))
 
             try store.clear()
             try legacy.write(to: fileURL)

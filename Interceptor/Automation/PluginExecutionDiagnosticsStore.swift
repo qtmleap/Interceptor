@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Mudmouth
 import os
+import SwiftyLogger
 
 /// The only thing remembered about a run. It never carries a body, a header, a URL or an error message.
 enum PluginExecutionOutcome: String, Codable, Sendable, CaseIterable {
@@ -62,10 +63,13 @@ enum PluginExecutionDiagnosticsError: LocalizedError, Equatable {
 /// Aggregated outcomes shared by the tunnel (writer) and the app (reader). Writes are coalesced off the caller's
 /// thread, merged into the file on disk and atomic. A lock file beside it keeps a clear, a publication and a read of the
 /// two processes apart. Losing diagnostics is acceptable, so failures to record are ignored; failures to erase are thrown.
+/// Outcomes that could not be published stay buffered and are tried again.
 final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     static let maxEntries = 64
     /// Seconds a locked operation waits for another holder of the lock, which may be a suspended or stuck process.
     static let defaultLockTimeout: TimeInterval = 5
+    /// Retries of a failed publication made without another `record`, each waiting twice as long as the one before.
+    static let maxRetries = 3
 
     /// Where the outcomes are kept.
     enum StorageBacking: Equatable, Sendable {
@@ -89,7 +93,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     /// Asked once per operation, so that its files and their lock always agree.
     private let resolveStorage: @Sendable () -> StorageBacking
     private let flushDelay: TimeInterval
-    private let isRecordingAllowed: @Sendable () -> Bool
+    let isRecordingAllowed: @Sendable () -> Bool
     private let queue: DispatchQueue
     /// For reading and writing; a clear is given its own.
     private let lockTimeout: TimeInterval
@@ -104,6 +108,13 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     // Both are confined to `queue`. Outcomes not yet written.
     private var pending: [Buffered: PluginDiagnosticEntry] = [:]
     private var isFlushScheduled = false
+    private var retryCount = 0
+    private let publicationFailure = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+
+    /// Why the latest publication failed, whose outcomes are still buffered. `nil` once they are published or discarded.
+    var publicationError: (any Error)? {
+        publicationFailure.withLock { $0 }
+    }
 
     /// Tests inject `queue` to hold the writer back.
     private init(
@@ -184,7 +195,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// Confined to `queue`.
     private func erase(lockTimeout: TimeInterval) throws {
-        pending = [:]
+        discardPending()
         let storage = resolveStorage()
         // Reporting success here would claim a deletion that never happened.
         guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
@@ -207,9 +218,9 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         }
     }
 
-    /// Returns without writing anything; safe to call on an event loop. Only the small clear marker is read here, or the
-    /// file while there is none: an event submitted before a `clear` must keep the clear from before it, however late
-    /// the queue gets to it. Nothing is recorded while the marker is damaged.
+    /// Publishes nothing; safe to call on an event loop. Only the small clear marker is read here, once it has an epoch:
+    /// an event submitted before a `clear` must keep the clear from before it, however late the queue gets to it.
+    /// Nothing is recorded while the marker is damaged.
     func record(_ subject: PluginDiagnosticSubject, _ outcome: PluginExecutionOutcome, at date: Date = .now) {
         let subject = PluginDiagnosticSubject(
             host: String(subject.host.prefix(253)),
@@ -232,9 +243,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
                 }
                 pending[key] = entry
             }
-            guard !isFlushScheduled else { return }
-            isFlushScheduled = true
-            queue.asyncAfter(deadline: .now() + flushDelay) { [self] in write() }
+            scheduleFlush(after: flushDelay)
         }
     }
 
@@ -289,7 +298,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     }
 
     /// Runs `body` while no other store, in this process or another, changes the files. Not re-entrant.
-    private func locked<T>(
+    func locked<T>(
         _ fileURL: URL, timeout: TimeInterval, shouldCancel: (() -> Bool)? = nil, _ body: () throws -> T,
     ) throws -> T {
         let lockURL = Self.lockURL(of: fileURL)
@@ -297,26 +306,48 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         return try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, shouldCancel: shouldCancel, body)
     }
 
+    private func scheduleFlush(after delay: TimeInterval) {
+        guard !isFlushScheduled else { return }
+        isFlushScheduled = true
+        queue.asyncAfter(deadline: .now() + delay) { [self] in write() }
+    }
+
+    /// Forgets the buffered outcomes, which were published or are not to be.
+    private func discardPending() {
+        pending = [:]
+        retryCount = 0
+        publicationFailure.withLock { $0 = nil }
+    }
+
     private func write(shouldCancel: (() -> Bool)? = nil) {
         isFlushScheduled = false
         guard !pending.isEmpty else { return }
-        guard isRecordingAllowed() else {
-            pending = [:]
-            return
-        }
-        // What cannot be locked or checked stays buffered for the next flush.
+        guard isRecordingAllowed() else { return discardPending() }
+        // What cannot be located, locked or written stays buffered, under the clear it was recorded after.
         guard let fileURL else { return }
-        try? locked(fileURL, timeout: lockTimeout, shouldCancel: shouldCancel) { try publish(to: fileURL) }
+        do {
+            try locked(fileURL, timeout: lockTimeout, shouldCancel: shouldCancel) { try publish(to: fileURL) }
+            // Nothing was added meanwhile: `pending` changes only on `queue`, which this is on.
+            discardPending()
+        } catch SharedStoreLockError.cancelled {
+            // Only the reader that asked for this write gave up.
+            scheduleFlush(after: flushDelay)
+        } catch {
+            publicationFailure.withLock { $0 = error }
+            SwiftyLogger.error("Failed to publish plugin diagnostics: \(error)")
+            guard retryCount < Self.maxRetries else { return }
+            retryCount += 1
+            scheduleFlush(after: flushDelay * Double(1 << retryCount))
+        }
     }
 
-    /// Merges the buffered outcomes into the file. Needs the lock.
+    /// Merges the buffered outcomes of the latest clear into the file; those of another one were erased. Needs the lock.
     private func publish(to fileURL: URL) throws {
-        let published = try published(at: fileURL)
+        let published = try establishEpoch(of: fileURL)
         let clear = published.clear
         // Puts back a missing marker, so that `record` need not read the whole file, and repairs one that is behind.
         if published.marker != clear { try writeMarker(clear, of: fileURL) }
         let current = pending.filter { $0.key.clear == clear }.map(\.value)
-        pending = [:]
         guard !current.isEmpty else { return }
         var merged = Dictionary(published.entries.map { ($0.subject, $0) }) { first, _ in first }
         for entry in current {
