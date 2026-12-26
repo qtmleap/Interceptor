@@ -50,7 +50,7 @@ struct ActivationDocument {
             let revisions = try entries.map { value -> ActivatedPlugin in
                 let f = try JSONFields(value, required: ["revisionID", "digest", "package"], error: .corruptStore)
                 let id = try f.string("revisionID")
-                let package = try PluginPackage.validate(try StrictBase64.decode(try f.string("package")))
+                let package = try PluginPackage.validate(StrictBase64.decode(f.string("package")))
                 guard package.manifest.schemaVersion == 2, InstallationIdentity.valid(id, package: package),
                       try f.string("digest") == package.revision,
                       families.insert(InstallationIdentity.family(id)).inserted else { throw AutomationError.corruptStore }
@@ -85,7 +85,7 @@ struct ActivationDocument {
                      "package": .string($0.package.bytes.base64EncodedString())])
         }
         var root: [String: JSONValue] = ["version": .integer(selections == nil ? 1 : 2),
-            "generation": .string(activation.generation.uuidString), "revisions": .array(entries)]
+                                         "generation": .string(activation.generation.uuidString), "revisions": .array(entries)]
         if let selections, let selectionGeneration {
             root["selectionGeneration"] = .string(selectionGeneration.uuidString)
             root["selections"] = .array(selections.keys.sorted().map {
@@ -109,7 +109,7 @@ struct ActivationDocument {
             // Stable CAS token across read-only legacy loads; changes when the projected selection changes.
             let hex = Digest.sha256Hex(Data(selected.values.sorted().joined(separator: "\n").utf8))
             let chars = Array(hex.prefix(32))
-            let text = String(chars[0..<8]) + "-" + String(chars[8..<12]) + "-" + String(chars[12..<16]) + "-" + String(chars[16..<20]) + "-" + String(chars[20..<32])
+            let text = String(chars[0 ..< 8]) + "-" + String(chars[8 ..< 12]) + "-" + String(chars[12 ..< 16]) + "-" + String(chars[16 ..< 20]) + "-" + String(chars[20 ..< 32])
             result.selectionGeneration = UUID(uuidString: text)!
         }
         guard result.selections!.count <= Limits.revisions else { throw AutomationError.limitExceeded }

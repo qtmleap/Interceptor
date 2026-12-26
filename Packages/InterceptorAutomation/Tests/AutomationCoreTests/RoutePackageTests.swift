@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class RoutePackageTests: XCTestCase {
     private let file = "hooks/api.example.com/search/POST.js"
@@ -10,7 +10,7 @@ final class RoutePackageTests: XCTestCase {
             "matches": [["hosts": ["api.example.com"], "methods": ["POST"], "path": ["kind": "exact", "value": "/search"],
                          "hooks": ["request": ["onEnter": file]]]],
             "read": ["metadata": [], "headers": [], "queryKeys": [], "body": ["mode": "json"]],
-            "write": ["requestBody": true, "responseBody": true], "endpointBindings": [], "settings": [:]
+            "write": ["requestBody": true, "responseBody": true], "endpointBindings": [], "settings": [:],
         ]
         var object: [String: Any] = ["manifest": manifest, "sourceFiles": files ?? [file: "Interceptor.attach({request:{onEnter(req){req.body.limit=5;}}});"]]
         if source { object["source"] = "" }
@@ -40,8 +40,8 @@ final class RoutePackageTests: XCTestCase {
 extension RoutePackageTests {
     func testNamedAndBulkSourceReplacementPreserveOtherFilesAndManifest() async throws {
         var root = try XCTUnwrap(JSONSerialization.jsonObject(with: package()) as? [String: Any])
-        var manifest = root["manifest"] as! [String: Any]
-        var routes = manifest["matches"] as! [[String: Any]]
+        var manifest = try XCTUnwrap(root["manifest"] as? [String: Any])
+        var routes = try XCTUnwrap(manifest["matches"] as? [[String: Any]])
         routes[0]["hooks"] = ["request": ["onEnter": file, "onLeave": "other.js"]]
         manifest["matches"] = routes; root["manifest"] = manifest
         root["sourceFiles"] = [file: "// é", "other.js": "// other"]

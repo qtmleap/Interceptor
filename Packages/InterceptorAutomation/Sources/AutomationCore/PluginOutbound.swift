@@ -129,7 +129,7 @@ public struct PluginOutboundEndpoint: Equatable, Sendable {
     }
 
     static func validatingAll(_ v: JSONValue) throws -> [String: PluginOutboundEndpoint] {
-        guard case .object(let o) = v, o.count <= PluginOutboundPolicy.maxBindings,
+        guard case let .object(o) = v, o.count <= PluginOutboundPolicy.maxBindings,
               o.keys.allSatisfy(PluginOutboundPolicy.isBindingName) else { throw AutomationError.invalidManifest }
         return try o.mapValues(validating)
     }
@@ -146,16 +146,16 @@ public struct PluginOutboundIntent: Equatable, Sendable {
     public let headers: [String: String]
 
     public static func validating(_ action: JSONValue, manifest: PluginManifest) throws -> PluginOutboundIntent {
-        guard case .object(let o) = action, Set(o.keys) == ["type", "binding", "headers"],
-              case .string("http")? = o["type"], case .string(let binding)? = o["binding"],
-              case .object(let raw)? = o["headers"] else { throw PluginOutboundIntentError.malformed }
+        guard case let .object(o) = action, Set(o.keys) == ["type", "binding", "headers"],
+              case .string("http")? = o["type"], case let .string(binding)? = o["binding"],
+              case let .object(raw)? = o["headers"] else { throw PluginOutboundIntentError.malformed }
         guard let endpoint = manifest.outbound[binding] else { throw PluginOutboundIntentError.unknownBinding }
         // `Interceptor.send` is always dispatched as GET; POST and PUT declarations only authorize `fetch`.
         guard endpoint.method == "GET" else { throw PluginOutboundIntentError.unsupportedMethod }
         var headers: [String: String] = [:], total = 0
         for (name, value) in raw {
             guard endpoint.headers.contains(name) else { throw PluginOutboundIntentError.undeclaredHeader }
-            guard case .string(let s) = value else { throw PluginOutboundIntentError.malformed }
+            guard case let .string(s) = value else { throw PluginOutboundIntentError.malformed }
             guard PluginOutboundPolicy.isAllowedHeaderValue(s) else { throw PluginOutboundIntentError.invalidHeaderValue }
             guard s.utf8.count <= PluginOutboundPolicy.maxHeaderValueBytes else { throw PluginOutboundIntentError.limitExceeded }
             total += s.utf8.count

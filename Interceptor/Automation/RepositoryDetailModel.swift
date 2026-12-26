@@ -27,9 +27,10 @@ final class RepositoryDetailModel {
     var entries: [IndexEntry] {
         (record.snapshot?.index.plugins ?? []).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
+
     var badge: AutomationTrustBadge { AutomationTrustBadge(record.trust) }
     var canPin: Bool {
-        if case .signedUnverified(let k) = record.trust { return FingerprintInput.normalized(fingerprintText) == k.hex }
+        if case let .signedUnverified(k) = record.trust { return FingerprintInput.normalized(fingerprintText) == k.hex }
         return false
     }
 

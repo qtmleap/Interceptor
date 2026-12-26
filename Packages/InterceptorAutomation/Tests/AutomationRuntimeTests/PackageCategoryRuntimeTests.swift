@@ -1,6 +1,6 @@
-import XCTest
 import AutomationCore
 @testable import AutomationRuntime
+import XCTest
 
 /// The C runtime has its own schema-2 allowlist; it must accept a valid category and reject invalid ones.
 final class PackageCategoryRuntimeTests: XCTestCase, @unchecked Sendable {
@@ -18,7 +18,7 @@ final class PackageCategoryRuntimeTests: XCTestCase, @unchecked Sendable {
 
     func testValidCategoryExecutesThroughCRuntime() async throws {
         for text in ["Network", "ネットワーク", String(repeating: "😀", count: 64), String(repeating: "a", count: 80)] {
-            let r = try await run(extra: #","category":\#(try JSONValue.string(text).jsonString())"#)
+            let r = try await run(extra: #","category":\#(JSONValue.string(text).jsonString())"#)
             XCTAssertEqual((r["actions"] as? [Any])?.count, 0)
         }
         // Absent category still runs (legacy).
@@ -42,7 +42,7 @@ final class PackageCategoryRuntimeTests: XCTestCase, @unchecked Sendable {
         for scalar in forbiddenScalars {
             let category = "a" + String(scalar) + "b"
             do {
-                _ = try await run(extra: #", "category":\#(try JSONValue.string(category).jsonString())"#)
+                _ = try await run(extra: #", "category":\#(JSONValue.string(category).jsonString())"#)
                 XCTFail("accepted category containing U+\(String(scalar.value, radix: 16, uppercase: true))")
             } catch {
                 XCTAssertEqual(error as? JavaScriptExecutionError, .invalidInput,
@@ -59,7 +59,7 @@ final class PackageCategoryRuntimeTests: XCTestCase, @unchecked Sendable {
         for value in Set(neighbors).subtracting(forbidden).sorted() {
             guard let scalar = UnicodeScalar(value) else { continue }
             let category = "a" + String(scalar) + "b"
-            let result = try await run(extra: #", "category":\#(try JSONValue.string(category).jsonString())"#)
+            let result = try await run(extra: #", "category":\#(JSONValue.string(category).jsonString())"#)
             XCTAssertEqual((result["actions"] as? [Any])?.count, 0, "U+\(String(value, radix: 16, uppercase: true))")
         }
     }
@@ -75,11 +75,11 @@ final class PackageCategoryRuntimeTests: XCTestCase, @unchecked Sendable {
     }
 
     private var forbiddenScalars: [UnicodeScalar] {
-        (UInt32(0)...0x10FFFF).compactMap { value in
+        (UInt32(0) ... 0x10FFFF).compactMap { value in
             guard let scalar = UnicodeScalar(value) else { return nil }
             switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator: return scalar
-            default: return nil
+                case .control, .format, .lineSeparator, .paragraphSeparator: return scalar
+                default: return nil
             }
         }
     }

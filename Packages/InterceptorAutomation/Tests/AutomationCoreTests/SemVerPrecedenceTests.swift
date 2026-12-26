@@ -1,5 +1,5 @@
-import XCTest
 @testable import AutomationCore
+import XCTest
 
 final class SemVerPrecedenceTests: XCTestCase {
     private func v(_ s: String) -> SemVer { try! SemVer(parsing: s) }
@@ -43,7 +43,7 @@ final class SemVerPrecedenceTests: XCTestCase {
     }
 
     func testNumericPrereleaseBeyondUInt64DoesNotOverflow() {
-        let big = "18446744073709551616"   // UInt64.max + 1
+        let big = "18446744073709551616" // UInt64.max + 1
         let bigger = "18446744073709551617"
         let huge = "100000000000000000000000"
         XCTAssertEqual(v("1.0.0-\(big)").comparePrecedence(to: v("1.0.0-\(bigger)")), .orderedAscending)

@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 private final class WriteCounter: @unchecked Sendable {
     private let lock = NSLock()
@@ -16,17 +16,21 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
     private let archiveLimit = Limits.revisions + 1
 
     private func coordinator(_ f: URL, catalogWriter: InstallationCoordinator.Writer? = nil,
-                             activationWriter: InstallationCoordinator.Writer? = nil) -> InstallationCoordinator {
+                             activationWriter: InstallationCoordinator.Writer? = nil) -> InstallationCoordinator
+    {
         InstallationCoordinator(catalogURL: f, activationURL: f.appendingPathExtension("activation"),
                                 catalogWriter: catalogWriter ?? { try $0.replace(with: $1) },
                                 activationWriter: activationWriter ?? { try $0.replace(with: $1) })
     }
+
     private func failStage(_ f: URL) -> InstallationCoordinator {
         coordinator(f, catalogWriter: { _, _ in throw AutomationError.saveFailed })
     }
+
     private func failPublish(_ f: URL) -> InstallationCoordinator {
         coordinator(f, activationWriter: { _, _ in throw AutomationError.saveFailed })
     }
+
     private func package(_ id: UUID = pluginID, source: String, requestBody: Bool = false) throws -> PluginPackage {
         try PluginPackage.validate(Data("""
         {"manifest":{"schemaVersion":2,"id":"\(id.uuidString)","name":"P","version":"1.0.0",
@@ -35,33 +39,38 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
         "write":{"requestBody":\(requestBody),"responseBody":false},"endpointBindings":[],"settings":{}},"sourceFiles":{"hooks/example.com/GET.js":"\(source)"}}
         """.utf8))
     }
+
     private func request(_ p: PluginPackage, at source: RepositoryURL = url(), file: URL, sequence: Int = 1) async throws -> InstallationRequest {
         let s = try RepositoryEnvelope.verify(envelope: envelope(indexJSON(sequence: sequence, pkg: p.bytes)), url: source, now: now)
         let record = try await AutomationStore(fileURL: file).accept(s, acknowledgeUnverified: true, now: now)
         return .init(package: p, snapshot: s, expectedSourceGeneration: record.generation, operation: .add)
     }
+
     private func approval(_ p: PluginPackage, _ s: InstallationState) -> InstallationApproval {
         .init(packageBytes: p.bytes, expectedGrantGeneration: s.activation.generation)
     }
+
     private func bytes(_ f: URL) throws -> Data { try Data(contentsOf: f) }
     private func archived(_ state: InstallationState) -> [Data] { state.catalog.revisions.map(\.package.bytes) }
 
     /// A repository family at version `next` replacing `state`'s repository selection.
     private func update(_ c: InstallationCoordinator, _ f: URL, _ state: InstallationState, to p: PluginPackage,
-                        sequence: Int, enabled: Bool) async throws -> InstallationState {
+                        sequence: Int, enabled: Bool) async throws -> InstallationState
+    {
         let base = try XCTUnwrap(state.installed.first { !$0.id.hasPrefix("local|") })
         let r = try await request(p, file: f, sequence: sequence)
         return try c.update(r, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
                             approval: enabled ? approval(p, state) : nil, now: now, captureConsent: { true })
     }
+
     private func fullState(_ f: URL, enabled: Bool, base: PluginPackage) async throws -> InstallationState {
         let c = coordinator(f)
-        var state = try c.batch([await request(base, file: f)], expectedSelectionGeneration: c.state().selectionGeneration, now: now)
+        var state = try await c.batch([request(base, file: f)], expectedSelectionGeneration: c.state().selectionGeneration, now: now)
         if enabled {
             state = try c.activate(revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
                                    approval: approval(base, state), captureConsent: { true })
         }
-        for i in 0..<(Limits.revisions - 1) {
+        for i in 0 ..< (Limits.revisions - 1) {
             state = try c.importLocal(package(UUID(), source: "// local \(i)").bytes, expectedSelectionGeneration: state.selectionGeneration)
         }
         XCTAssertEqual(state.installed.count, Limits.revisions)
@@ -72,7 +81,7 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
     func testLocalInstallDeleteCyclesBeyondArchiveCapRemainPossible() throws {
         let f = tempFile(), c = coordinator(f)
         var state = try c.state()
-        for i in 0..<(Limits.revisions + 8) {
+        for i in 0 ..< (Limits.revisions + 8) {
             let p = try package(source: "// cycle \(i)")
             state = try c.importLocal(p.bytes, expectedSelectionGeneration: state.selectionGeneration)
             XCTAssertEqual(state.installed.map(\.package.bytes), [p.bytes], "cycle \(i)")
@@ -91,10 +100,10 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
 
     func testRepeatedSameFamilyRepositoryUpdatesBeyondArchiveCapRemainPossible() async throws {
         let f = tempFile(), c = coordinator(f)
-        var state = try c.batch([await request(package(source: "// v0"), file: f)],
-                                expectedSelectionGeneration: c.state().selectionGeneration, now: now)
+        var state = try await c.batch([request(package(source: "// v0"), file: f)],
+                                      expectedSelectionGeneration: c.state().selectionGeneration, now: now)
         let grants = state.activation
-        for i in 1...(Limits.revisions + 2) {
+        for i in 1 ... (Limits.revisions + 2) {
             let next = try package(source: "// v\(i)")
             state = try await update(c, f, state, to: next, sequence: i + 1, enabled: false)
             XCTAssertEqual(state.installed.map(\.package.bytes), [next.bytes], "update \(i)")
@@ -115,7 +124,8 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
                 let base = try XCTUnwrap(state.installed.first { !$0.id.hasPrefix("local|") })
                 let r = try await request(next, file: f, sequence: 2)
                 XCTAssertThrowsError(try failing.update(r, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
-                    approval: enabled ? approval(next, state) : nil, now: now, captureConsent: { true })) {
+                                                        approval: enabled ? approval(next, state) : nil, now: now, captureConsent: { true }))
+                {
                     XCTAssertEqual($0 as? AutomationError, .saveFailed, "full-32 update must reach the injected writer")
                 }
                 let after = try coordinator(f).state()
@@ -140,7 +150,7 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
             let r = try await request(orphan, file: f, sequence: 2)
             let base = try XCTUnwrap(state.installed.first { !$0.id.hasPrefix("local|") })
             XCTAssertThrowsError(try failPublish(f).update(r, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
-                approval: enabled ? approval(orphan, state) : nil, now: now, captureConsent: { true }))
+                                                           approval: enabled ? approval(orphan, state) : nil, now: now, captureConsent: { true }))
             let hidden = try coordinator(f).state()
             XCTAssertEqual(hidden.installed, state.installed)
             XCTAssertTrue(archived(hidden).contains(orphan.bytes), "failed publication leaves hidden history")
@@ -192,7 +202,7 @@ final class ArchiveCapacityRegressionTests: AutomationTestCase {
     func testThirtyThirdSelectedFamilyIsRejectedWithoutWrites() throws {
         let f = tempFile(), c = coordinator(f)
         var state = try c.state()
-        for i in 0..<Limits.revisions {
+        for i in 0 ..< Limits.revisions {
             state = try c.importLocal(package(UUID(), source: "// local \(i)").bytes, expectedSelectionGeneration: state.selectionGeneration)
         }
         let sharedBefore = try bytes(f.appendingPathExtension("activation")), catalogBefore = try bytes(f)

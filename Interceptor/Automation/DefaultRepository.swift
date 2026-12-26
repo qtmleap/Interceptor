@@ -9,7 +9,8 @@ struct DefaultRepository: Sendable {
 
     static let official: DefaultRepository = {
         guard let url = try? RepositoryURL(parsing: "https://qtmleap.github.io/Interceptor-Plugins/repository.json"),
-              let repositoryID = UUID(uuidString: "90A213C0-9D3C-47F5-ABB8-C15C7472E2AD") else {
+              let repositoryID = UUID(uuidString: "90A213C0-9D3C-47F5-ABB8-C15C7472E2AD")
+        else {
             preconditionFailure("Invalid bundled repository identity")
         }
         return DefaultRepository(url: url, repositoryID: repositoryID,

@@ -21,7 +21,8 @@ struct PluginLicenseListStyle: LicenseListViewStyle {
 struct QuickJSLicenseView: View {
     private var notice: String {
         guard let url = Bundle.main.url(forResource: "QuickJS-LICENSE", withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else {
+              let text = try? String(contentsOf: url, encoding: .utf8)
+        else {
             return "QuickJS — MIT License (Fabrice Bellard and Charlie Gordon)."
         }
         return text

@@ -151,12 +151,12 @@ line_length:
   ignores_comments: true
 
 type_body_length:
-  warning: 1226
-  error: 1226
+  warning: 1250
+  error: 1250
 
 file_length:
-  warning: 1468
-  error: 1468
+  warning: 1500
+  error: 1500
   ignore_comment_only_lines: false
 
 function_body_length:

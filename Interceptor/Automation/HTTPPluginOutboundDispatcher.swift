@@ -61,15 +61,14 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
                     guard !Task.isCancelled, isLive(id), await isAuthorized() else { return false }
                     return !Task.isCancelled && isLive(id)
                 }
-                let outcome: HTTPPluginOutboundOutcome
-                if await authorization() {
-                    outcome = await transport.perform(
+                let outcome: HTTPPluginOutboundOutcome = if await authorization() {
+                    await transport.perform(
                         HTTPPluginOutboundRequest(host: intent.endpoint.host, path: intent.endpoint.path, headers: intent.headers,
                                                   isPermitted: isPermitted),
                         isAuthorized: authorization,
                     )
                 } else {
-                    outcome = Task.isCancelled || !isLive(id) ? .cancelled : .rejected
+                    Task.isCancelled || !isLive(id) ? .cancelled : .rejected
                 }
                 record(outcome, host: intent.endpoint.host, id: id)
                 finish(id, binding: intent.binding, outcome: outcome)
@@ -89,8 +88,7 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
     func shutdown() {
         let tasks = lock.withLock {
             invalidated = true
-            let tasks = entries.values.compactMap(\.task)
-            return tasks
+            return entries.values.compactMap(\.task)
         }
         for task in tasks { task.cancel() }
     }

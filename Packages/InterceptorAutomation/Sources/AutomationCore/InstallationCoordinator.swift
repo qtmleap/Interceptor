@@ -90,7 +90,7 @@ public struct InstallationCoordinator: Sendable {
             // Validate the entire immutable queue, including freshness of no-op reinstalls, before any write.
             for request in requests {
                 let revision = try AutomationStore.repositoryRevision(request.package, from: request.snapshot,
-                    expectedGeneration: request.expectedSourceGeneration, now: now, catalog: catalog)
+                                                                      expectedGeneration: request.expectedSourceGeneration, now: now, catalog: catalog)
                 let family = InstallationIdentity.family(revision.id)
                 guard families.insert(family).inserted else { throw InstallationError.duplicateFamily }
                 try select(revision, operation: request.operation, current: projected, catalog: catalog, next: &next)
@@ -105,7 +105,8 @@ public struct InstallationCoordinator: Sendable {
     /// Explicit disabled local import/select; legacy cache edits cannot silently switch a v2 selection.
     @discardableResult
     public func importLocal(_ bytes: Data, operation: InstallationOperation = .add,
-                            expectedSelectionGeneration: UUID) throws -> InstallationState {
+                            expectedSelectionGeneration: UUID) throws -> InstallationState
+    {
         let package = try PluginPackage.validate(bytes)
         return try locked { catalog, document in
             let projected = try checked(document, catalog: catalog, generation: expectedSelectionGeneration)
@@ -120,7 +121,8 @@ public struct InstallationCoordinator: Sendable {
 
     @discardableResult
     public func activate(revisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval,
-                         captureConsent: @Sendable () -> Bool) throws -> InstallationState {
+                         captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    {
         try locked { catalog, document in
             let projected = try checked(document, catalog: catalog, generation: expectedSelectionGeneration)
             let revision = try selected(revisionID, in: projected, catalog: catalog)
@@ -184,12 +186,13 @@ public struct InstallationCoordinator: Sendable {
     /// Enabled replacement is a new exact-byte grant, not a pending switch. Disabled replacement never grants.
     @discardableResult
     public func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID,
-                       approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState {
+                       approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    {
         try locked { catalog, document in
             let projected = try checked(document, catalog: catalog, generation: expectedSelectionGeneration)
             let base = try selected(baseRevisionID, in: projected, catalog: catalog)
             let revision = try AutomationStore.repositoryRevision(request.package, from: request.snapshot,
-                expectedGeneration: request.expectedSourceGeneration, now: now, catalog: catalog)
+                                                                  expectedGeneration: request.expectedSourceGeneration, now: now, catalog: catalog)
             guard InstallationIdentity.family(base.id) == InstallationIdentity.family(revision.id) else { throw AutomationError.staleSnapshot }
             if let approval { try validateApproval(approval, package: revision.package, document: projected) }
             if base.id == revision.id {
@@ -252,15 +255,16 @@ public struct InstallationCoordinator: Sendable {
     }
 
     private func select(_ revision: InstalledRevision, operation: InstallationOperation, current: ActivationDocument,
-                        catalog: Catalog, next: inout ActivationDocument) throws {
+                        catalog: Catalog, next: inout ActivationDocument) throws
+    {
         let family = InstallationIdentity.family(revision.id)
         switch operation {
-        case .add:
-            guard current.selections?[family] == nil else { throw InstallationError.familyAlreadyInstalled }
-            next.selections![family] = revision.id
-        case .reinstall(let id):
-            let existing = try selected(id, in: current, catalog: catalog)
-            guard id == revision.id, existing.package.bytes == revision.package.bytes else { throw AutomationError.staleSnapshot }
+            case .add:
+                guard current.selections?[family] == nil else { throw InstallationError.familyAlreadyInstalled }
+                next.selections![family] = revision.id
+            case let .reinstall(id):
+                let existing = try selected(id, in: current, catalog: catalog)
+                guard id == revision.id, existing.package.bytes == revision.package.bytes else { throw AutomationError.staleSnapshot }
         }
     }
 
@@ -293,7 +297,8 @@ public struct InstallationCoordinator: Sendable {
     }
 
     private func setGrants(_ grants: [ActivatedPlugin], in document: inout ActivationDocument,
-                           invalidateApprovals: Bool = false) throws {
+                           invalidateApprovals: Bool = false) throws
+    {
         guard grants.count <= PluginActivationStore.maxActiveRevisions else { throw AutomationError.limitExceeded }
         let sorted = grants.sorted { $0.revisionID < $1.revisionID }
         if invalidateApprovals || sorted != document.activation.revisions {
@@ -305,7 +310,8 @@ public struct InstallationCoordinator: Sendable {
     /// Removing authority takes none, so it cannot be refused.
     private func commit(catalog: Catalog, staged: Catalog, original: ActivationDocument, projected: ActivationDocument,
                         next proposed: ActivationDocument,
-                        grantConsent: (@Sendable () -> Bool)? = nil) throws -> InstallationState {
+                        grantConsent: (@Sendable () -> Bool)? = nil) throws -> InstallationState
+    {
         var next = proposed
         let selectionChanged = next.selections != projected.selections
         let grantsChanged = next.activation != projected.activation

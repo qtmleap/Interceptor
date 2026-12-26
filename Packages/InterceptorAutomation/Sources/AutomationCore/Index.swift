@@ -52,22 +52,21 @@ public struct SemVer: Equatable, Sendable {
             if c != .orderedSame { return c }
         }
         switch (l.pre, r.pre) {
-        case (nil, nil): return .orderedSame
-        case (nil, _?): return .orderedDescending
-        case (_?, nil): return .orderedAscending
-        case let (a?, b?):
-            for (x, y) in zip(a, b) {
-                let c: ComparisonResult
-                switch (isNumeric(x), isNumeric(y)) {
-                case (true, true): c = numeric(x, y)
-                case (true, false): c = .orderedAscending
-                case (false, true): c = .orderedDescending
-                case (false, false): c = bytewise(x, y)
+            case (nil, nil): return .orderedSame
+            case (nil, _?): return .orderedDescending
+            case (_?, nil): return .orderedAscending
+            case let (a?, b?):
+                for (x, y) in zip(a, b) {
+                    let c: ComparisonResult = switch (isNumeric(x), isNumeric(y)) {
+                        case (true, true): numeric(x, y)
+                        case (true, false): .orderedAscending
+                        case (false, true): .orderedDescending
+                        case (false, false): bytewise(x, y)
+                    }
+                    if c != .orderedSame { return c }
                 }
-                if c != .orderedSame { return c }
-            }
-            if a.count == b.count { return .orderedSame }
-            return a.count < b.count ? .orderedAscending : .orderedDescending
+                if a.count == b.count { return .orderedSame }
+                return a.count < b.count ? .orderedAscending : .orderedDescending
         }
     }
 }
@@ -85,7 +84,8 @@ public struct IndexEntry: Equatable, Sendable {
     public let category: String?
 
     init(id: UUID, name: String, version: String, packagePath: String, sha256: String, size: Int,
-         author: String? = nil, summary: String? = nil, category: String? = nil) {
+         author: String? = nil, summary: String? = nil, category: String? = nil)
+    {
         self.id = id; self.name = name; self.version = version; self.packagePath = packagePath
         self.sha256 = sha256; self.size = size
         self.author = author; self.summary = summary; self.category = category
@@ -147,14 +147,14 @@ public enum RepositoryEnvelope {
     /// Everything except wall-clock checks (used when reloading persisted snapshots).
     static func verifyStructure(envelope: Data, url: RepositoryURL) throws -> VerifiedSnapshot {
         guard envelope.count <= Limits.envelope else { throw AutomationError.limitExceeded }
-        let top = try JSONFields(try StrictJSON.parse(envelope), required: ["schemaVersion", "payload"], optional: ["signature"])
+        let top = try JSONFields(StrictJSON.parse(envelope), required: ["schemaVersion", "payload"], optional: ["signature"])
         guard try top.int("schemaVersion") == 1 else { throw AutomationError.invalidJSON }
-        let payload = try StrictBase64.decode(try top.string("payload"))
+        let payload = try StrictBase64.decode(top.string("payload"))
         guard payload.count <= Limits.payload else { throw AutomationError.limitExceeded }
 
         var status = SignatureStatus.unsigned
         if top.has("signature") {
-            let sig = try JSONFields(try top.value("signature"), required: ["algorithm", "publicKey", "value"], error: .invalidSignature)
+            let sig = try JSONFields(top.value("signature"), required: ["algorithm", "publicKey", "value"], error: .invalidSignature)
             guard try sig.string("algorithm") == "ed25519",
                   let key = try? StrictBase64.decode(try sig.string("publicKey")), key.count == 32,
                   let value = try? StrictBase64.decode(try sig.string("value")), value.count == 64,
@@ -163,7 +163,7 @@ public enum RepositoryEnvelope {
                   let fp = PublicKeyFingerprint(rawKey: key) else { throw AutomationError.invalidSignature }
             status = .signed(fp)
         }
-        let index = try parseIndex(try StrictJSON.parse(payload))
+        let index = try parseIndex(StrictJSON.parse(payload))
         return VerifiedSnapshot(url: url, index: index, payloadDigest: Digest.sha256Hex(payload), signature: status, envelope: envelope)
     }
 
@@ -172,8 +172,9 @@ public enum RepositoryEnvelope {
         guard try f.int("schemaVersion") == 1 else { throw AutomationError.invalidJSON }
         let name = try f.string("name")
         let seq = try f.int("sequence")
-        guard Text.isDisplayName(name), (1...Limits.maxSequence).contains(seq),
-              let issued = DateCodec.parse(try f.string("issuedAt")), let expires = DateCodec.parse(try f.string("expiresAt")) else {
+        guard Text.isDisplayName(name), (1 ... Limits.maxSequence).contains(seq),
+              let issued = try DateCodec.parse(f.string("issuedAt")), let expires = try DateCodec.parse(f.string("expiresAt"))
+        else {
             throw AutomationError.invalidJSON
         }
         let raw = try f.array("plugins")
@@ -183,7 +184,7 @@ public enum RepositoryEnvelope {
             let e = try JSONFields(p, required: ["id", "name", "version", "packagePath", "sha256", "size"], optional: ["author", "summary", "category"])
             let id = try e.uuid("id"), size = try e.int("size")
             let version = try e.string("version"), path = try e.string("packagePath"), sha = try e.string("sha256")
-            guard Text.isDisplayName(try e.string("name")), (1...Int64(Limits.package)).contains(size),
+            guard try Text.isDisplayName(e.string("name")), (1 ... Int64(Limits.package)).contains(size),
                   RepositoryURL.isValidRelativePath(path), Digest.isHex64(sha), seen.insert(id).inserted,
                   (try? SemVer(parsing: version)) != nil else { throw AutomationError.invalidJSON }
             var author: String?, summary: String?, category: String?
@@ -202,9 +203,9 @@ public enum RepositoryEnvelope {
                 guard Text.isScalarBoundedText(c, maxScalars: 80, maxBytes: 256) else { throw AutomationError.invalidJSON }
                 category = c
             }
-            entries.append(IndexEntry(id: id, name: try e.string("name"), version: version, packagePath: path, sha256: sha, size: Int(size),
-                                      author: author, summary: summary, category: category))
+            try entries.append(IndexEntry(id: id, name: e.string("name"), version: version, packagePath: path, sha256: sha, size: Int(size),
+                                          author: author, summary: summary, category: category))
         }
-        return RepositoryIndex(id: try f.uuid("id"), name: name, sequence: seq, issuedAt: issued, expiresAt: expires, plugins: entries)
+        return try RepositoryIndex(id: f.uuid("id"), name: name, sequence: seq, issuedAt: issued, expiresAt: expires, plugins: entries)
     }
 }

@@ -87,7 +87,7 @@ private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked S
 
     private func begin(_ continuation: CheckedContinuation<Data, Error>) {
         lock.lock()
-        if let early = outcome { lock.unlock(); continuation.resume(with: early); return }  // cancelled before start
+        if let early = outcome { lock.unlock(); continuation.resume(with: early); return } // cancelled before start
         self.continuation = continuation
         lock.unlock()
 
@@ -114,11 +114,11 @@ private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked S
         let timer = DispatchWorkItem { [weak self] in self?.finish(.failure(RepositoryClientError.timedOut)) }
 
         lock.lock()
-        if outcome != nil { lock.unlock(); session.invalidateAndCancel(); return }  // finished while configuring
+        if outcome != nil { lock.unlock(); session.invalidateAndCancel(); return } // finished while configuring
         self.session = session; self.task = task; self.timer = timer
         lock.unlock()
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + deadline, execute: timer)  // monotonic clock
+        DispatchQueue.global().asyncAfter(deadline: .now() + deadline, execute: timer) // monotonic clock
         task.resume()
     }
 
@@ -126,13 +126,13 @@ private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked S
         lock.lock()
         guard outcome == nil else { lock.unlock(); return }
         outcome = result
-        let continuation = self.continuation, session = self.session, task = self.task, timer = self.timer
+        let continuation = continuation, session = session, task = task, timer = timer
         self.continuation = nil; self.session = nil; self.task = nil; self.timer = nil
         lock.unlock()
 
         timer?.cancel()
         task?.cancel()
-        session?.invalidateAndCancel()  // releases the session's strong reference to this delegate
+        session?.invalidateAndCancel() // releases the session's strong reference to this delegate
         continuation?.resume(with: result)
     }
 
@@ -141,7 +141,8 @@ private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked S
     // MARK: URLSessionDataDelegate
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void)
+    {
         guard !isFinished else { completionHandler(.cancel); return }
         guard let http = response as? HTTPURLResponse else {
             finish(.failure(RepositoryClientError.nonHTTPResponse)); completionHandler(.cancel); return
@@ -174,24 +175,28 @@ private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked S
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void)
+    {
         finish(.failure(RepositoryClientError.redirected))
         completionHandler(nil)
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
+    {
         answer(challenge, completionHandler)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
+    {
         answer(challenge, completionHandler)
     }
 
     /// Only the system's default TLS server-trust evaluation is allowed; no credential is ever supplied.
     private func answer(_ challenge: URLAuthenticationChallenge,
-                        _ completionHandler: @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+                        _ completionHandler: @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
+    {
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
             completionHandler(.performDefaultHandling, nil)
         } else {
@@ -201,7 +206,8 @@ private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked S
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, willCacheResponse proposedResponse: CachedURLResponse,
-                    completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void) {
+                    completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void)
+    {
         completionHandler(nil)
     }
 }

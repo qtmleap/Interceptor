@@ -29,7 +29,7 @@ enum JSONPrettyPrinter {
     static func layout(_ raw: [UInt8], maxBytes: Int) -> (output: [UInt8], isComplete: Bool) {
         var out = [UInt8](), depth = 0, index = 0
         out.reserveCapacity(min(raw.count * 2, max(maxBytes, 0)))
-        /// Grows straight to the budget, since doubling could reserve well past it.
+        // Grows straight to the budget, since doubling could reserve well past it.
         func reserve(_ count: Int) {
             if out.count + count > out.capacity { out.reserveCapacity(maxBytes) }
         }

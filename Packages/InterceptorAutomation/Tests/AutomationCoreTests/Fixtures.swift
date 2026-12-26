@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import CryptoKit
 import XCTest
-@testable import AutomationCore
 
 let now = Date(timeIntervalSince1970: 1_800_000_000)
 let repoID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
@@ -8,7 +8,8 @@ let pluginID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
 let iso: @Sendable (Date) -> String = { DateCodec.string($0) }
 
 func manifestJSON(name: String = "P", version: String = "1.0.0", subscriptions: String? = nil, read: String? = nil,
-                  bindings: String = #"["alert"]"#, settings: String = "{}", extra: String = "", schema: String = "1") -> String {
+                  bindings: String = #"["alert"]"#, settings: String = "{}", extra: String = "", schema: String = "1") -> String
+{
     let subs = subscriptions ?? #"[{"phase":"request.completed","match":{"hosts":["api.example.com"],"methods":["POST"],"path":{"kind":"exact","value":"/v1/jobs"}}}]"#
     let rd = read ?? #"{"metadata":["method","host"],"headers":["x-a"],"queryKeys":["q"],"body":{"mode":"none"}}"#
     return #"{"schemaVersion":\#(schema),"id":"\#(pluginID)","name":"\#(name)","version":"\#(version)","subscriptions":\#(subs),"read":\#(rd),"endpointBindings":\#(bindings),"settings":\#(settings)\#(extra)}"#
@@ -74,6 +75,6 @@ func snap(_ payload: Data, key: Curve25519.Signing.PrivateKey? = nil, at: Date =
     try RepositoryEnvelope.verify(envelope: envelope(payload, key: key), url: url(), now: at)
 }
 
-func assertThrows<T>(_ e: AutomationError, _ f: @autoclosure () throws -> T, file: StaticString = #filePath, line: UInt = #line) {
+func assertThrows(_ e: AutomationError, _ f: @autoclosure () throws -> some Any, file: StaticString = #filePath, line: UInt = #line) {
     XCTAssertThrowsError(try f(), file: file, line: line) { XCTAssertEqual($0 as? AutomationError, e, file: file, line: line) }
 }

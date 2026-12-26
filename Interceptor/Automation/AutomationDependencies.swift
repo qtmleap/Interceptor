@@ -31,13 +31,17 @@ protocol AutomationStoring: Sendable {
 extension AutomationStoring {
     /// Old doubles must not silently bypass the reviewed source's admission condition.
     func accept(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool, now: Date,
-                expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord {
+                expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord
+    {
         throw AutomationError.staleSnapshot
     }
+
     func acceptAndPin(_ snapshot: VerifiedSnapshot, fingerprint: String, now: Date,
-                      expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord {
+                      expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord
+    {
         throw AutomationError.staleSnapshot
     }
+
     /// Fail closed for doubles that predate refresh.
     func refresh(_ snapshot: VerifiedSnapshot, expectedGeneration: UUID, acknowledgeUnverified: Bool, now: Date) async throws -> RepositoryRecord {
         throw AutomationError.staleSnapshot
@@ -79,33 +83,43 @@ struct CoordinatorCatalogStore: AutomationStoring {
     func load() async throws -> Catalog { try await base.load() }
     func catalog() async -> Catalog { await base.catalog() }
     func seedIfAbsent(_ snapshot: VerifiedSnapshot, expectedURL: RepositoryURL, expectedRepositoryID: UUID,
-                      expectedFingerprint: String, now: Date) async throws -> RepositoryRecord {
+                      expectedFingerprint: String, now: Date) async throws -> RepositoryRecord
+    {
         try await base.seedIfAbsent(snapshot, expectedURL: expectedURL, expectedRepositoryID: expectedRepositoryID,
                                     expectedFingerprint: expectedFingerprint, now: now)
     }
+
     func preview(_ snapshot: VerifiedSnapshot, now: Date) async throws -> AcceptancePreview { try await base.preview(snapshot, now: now) }
     func accept(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool, now: Date) async throws -> RepositoryRecord {
         try await base.accept(snapshot, acknowledgeUnverified: acknowledgeUnverified, now: now)
     }
+
     func acceptAndPin(_ snapshot: VerifiedSnapshot, fingerprint: String, now: Date) async throws -> RepositoryRecord {
         try await base.acceptAndPin(snapshot, fingerprint: fingerprint, now: now)
     }
+
     func accept(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool, now: Date,
-                expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord {
+                expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord
+    {
         try await base.accept(snapshot, acknowledgeUnverified: acknowledgeUnverified, now: now, expecting: expecting)
     }
+
     func acceptAndPin(_ snapshot: VerifiedSnapshot, fingerprint: String, now: Date,
-                      expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord {
+                      expecting: RepositoryAcceptanceExpectation) async throws -> RepositoryRecord
+    {
         try await base.acceptAndPin(snapshot, fingerprint: fingerprint, now: now, expecting: expecting)
     }
+
     func refresh(_ snapshot: VerifiedSnapshot, expectedGeneration: UUID, acknowledgeUnverified: Bool, now: Date) async throws -> RepositoryRecord {
         try await base.refresh(snapshot, expectedGeneration: expectedGeneration, acknowledgeUnverified: acknowledgeUnverified, now: now)
     }
+
     func pin(_ url: RepositoryURL, fingerprint: String) async throws -> RepositoryRecord { try await base.pin(url, fingerprint: fingerprint) }
     func remove(_ url: RepositoryURL) async throws { try await base.remove(url) }
     func install(_ package: PluginPackage, from snapshot: VerifiedSnapshot, expectedGeneration: UUID, now: Date) async throws -> InstalledRevision {
         throw AutomationInstallationRoutingError.coordinatorRequired
     }
+
     func importLocal(_ bytes: Data) async throws -> InstalledRevision { throw AutomationInstallationRoutingError.coordinatorRequired }
     func editSource(of revisionID: String, to source: String) async throws -> InstalledRevision { throw AutomationInstallationRoutingError.coordinatorRequired }
     func editSource(of revisionID: String, file: String, to source: String) async throws -> InstalledRevision { throw AutomationInstallationRoutingError.coordinatorRequired }

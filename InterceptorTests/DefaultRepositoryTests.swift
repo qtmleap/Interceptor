@@ -1,8 +1,8 @@
 import AutomationCore
 import AutomationRepository
 import CryptoKit
-import XCTest
 @testable import Interceptor
+import XCTest
 
 @MainActor
 final class DefaultRepositoryTests: XCTestCase {
@@ -27,7 +27,7 @@ final class DefaultRepositoryTests: XCTestCase {
     private func controller(
         _ client: FakeRepositoryClient,
         default repo: DefaultRepository?,
-        hasCaptureConsent: @escaping @Sendable () -> Bool = { true }
+        hasCaptureConsent: @escaping @Sendable () -> Bool = { true },
     ) -> AutomationController {
         AutomationController(store: AutomationStore(fileURL: storeURL), client: client, executor: FakeScriptRunner(),
                              clock: { AutomationFixtures.now }, defaultRepository: repo,
@@ -53,7 +53,7 @@ final class DefaultRepositoryTests: XCTestCase {
         let record = try XCTUnwrap(c.repositories.first)
         XCTAssertEqual(c.repositories.count, 1)
         XCTAssertEqual(record.url, descriptor.url)
-        guard case .pinned(let pinned) = record.trust else { return XCTFail("default repository must be pinned") }
+        guard case let .pinned(pinned) = record.trust else { return XCTFail("default repository must be pinned") }
         XCTAssertEqual(pinned.hex, descriptor.fingerprint)
         XCTAssertNil(c.storeError); XCTAssertNil(c.actionError)
         let persisted = try await AutomationStore(fileURL: storeURL).load()

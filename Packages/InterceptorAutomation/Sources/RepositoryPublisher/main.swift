@@ -75,7 +75,7 @@ func readOpened(_ fd: Int32, _ path: String, limit: Int, mode: Bool) throws -> D
         let n = read(fd, &buf, buf.count)
         if n < 0 { throw errno_("cannot read \(path)") }
         if n == 0 { break }
-        out.append(contentsOf: buf[0..<n])
+        out.append(contentsOf: buf[0 ..< n])
     }
     guard out.count <= limit else { throw Fail(message: "\(path): larger than \(limit) bytes") }
     return out
@@ -100,7 +100,7 @@ func publish(directory: String, id: UUID, name: String, sequence: Int64, keyPath
     if let keyPath {
         let resolved = try checkedKeyPath(keyPath)
         guard !(resolved + "/").hasPrefix(root.path + "/") else { throw Fail(message: "key must be outside the published directory") }
-        signer = try Curve25519.Signing.PrivateKey(rawRepresentation: try readRegular(resolved, limit: 32, mode: true))
+        signer = try Curve25519.Signing.PrivateKey(rawRepresentation: readRegular(resolved, limit: 32, mode: true))
     }
     let pluginsDir = root.appendingPathComponent("plugins").path
     var st = stat()
@@ -137,7 +137,7 @@ func publish(directory: String, id: UUID, name: String, sequence: Int64, keyPath
     let data = try JSONValue.object(envelope).data()
 
     // Verify exactly what a client would, then re-validate every package against the verified entries.
-    let snapshot = try RepositoryEnvelope.verify(envelope: data, url: try RepositoryURL(parsing: "https://repository.example/repository.json"), now: Date())
+    let snapshot = try RepositoryEnvelope.verify(envelope: data, url: RepositoryURL(parsing: "https://repository.example/repository.json"), now: Date())
     for entry in snapshot.index.plugins { _ = try PluginPackage.validate(packages[entry.packagePath]!, against: entry) }
 
     let output = root.appendingPathComponent("repository.json").path
@@ -165,7 +165,7 @@ func verify(directory: String, now: Date) throws {
     let rootFD = try openDirectory(directory, at: nil, "repository directory")
     defer { close(rootFD) }
     let envelope = try readRegular(at: rootFD, "repository.json", display: directory + "/repository.json", limit: Limits.envelope)
-    let snapshot = try RepositoryEnvelope.verify(envelope: envelope, url: try RepositoryURL(parsing: "https://repository.example/repository.json"), now: now)
+    let snapshot = try RepositoryEnvelope.verify(envelope: envelope, url: RepositoryURL(parsing: "https://repository.example/repository.json"), now: now)
     var pluginsFD: Int32 = -1
     defer { if pluginsFD >= 0 { close(pluginsFD) } }
     for entry in snapshot.index.plugins {
@@ -182,23 +182,24 @@ func verify(directory: String, now: Date) throws {
 
 func run(_ args: [String]) throws {
     switch args.first {
-    case "--help", "-h": print(usage, terminator: "")
-    case "keygen" where args.count == 2: try keygen(args[1])
-    case "publish" where args.count >= 2:
-        var opts = [String: String](), i = 2
-        while i < args.count {
-            guard ["--id", "--name", "--sequence", "--key"].contains(args[i]), i + 1 < args.count, opts[args[i]] == nil else { throw Fail(message: "bad argument \(args[i])") }
-            opts[args[i]] = args[i + 1]; i += 2
-        }
-        guard let idText = opts["--id"], let id = UUID(uuidString: idText), let name = opts["--name"],
-              let seqText = opts["--sequence"], let seq = Int64(seqText), (1...Limits.maxSequence).contains(seq) else {
-            throw Fail(message: "publish needs --id UUID --name NAME --sequence 1...\(Limits.maxSequence)")
-        }
-        try publish(directory: args[1], id: id, name: name, sequence: seq, keyPath: opts["--key"])
-    case "verify" where args.count == 4 && args[2] == "--now":
-        guard let epoch = Int64(args[3]), epoch >= 0 else { throw Fail(message: "verify needs --now EPOCH_SECONDS (non-negative integer)") }
-        try verify(directory: args[1], now: Date(timeIntervalSince1970: TimeInterval(epoch)))
-    default: throw Fail(message: "unknown or incomplete command (try --help)")
+        case "--help", "-h": print(usage, terminator: "")
+        case "keygen" where args.count == 2: try keygen(args[1])
+        case "publish" where args.count >= 2:
+            var opts = [String: String](), i = 2
+            while i < args.count {
+                guard ["--id", "--name", "--sequence", "--key"].contains(args[i]), i + 1 < args.count, opts[args[i]] == nil else { throw Fail(message: "bad argument \(args[i])") }
+                opts[args[i]] = args[i + 1]; i += 2
+            }
+            guard let idText = opts["--id"], let id = UUID(uuidString: idText), let name = opts["--name"],
+                  let seqText = opts["--sequence"], let seq = Int64(seqText), (1 ... Limits.maxSequence).contains(seq)
+            else {
+                throw Fail(message: "publish needs --id UUID --name NAME --sequence 1...\(Limits.maxSequence)")
+            }
+            try publish(directory: args[1], id: id, name: name, sequence: seq, keyPath: opts["--key"])
+        case "verify" where args.count == 4 && args[2] == "--now":
+            guard let epoch = Int64(args[3]), epoch >= 0 else { throw Fail(message: "verify needs --now EPOCH_SECONDS (non-negative integer)") }
+            try verify(directory: args[1], now: Date(timeIntervalSince1970: TimeInterval(epoch)))
+        default: throw Fail(message: "unknown or incomplete command (try --help)")
     }
 }
 

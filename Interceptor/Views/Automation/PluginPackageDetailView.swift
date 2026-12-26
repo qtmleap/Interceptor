@@ -45,8 +45,8 @@ struct PluginPackageDetailView: View {
     var body: some View {
         Group {
             switch presentation {
-                case .success(let package?): ready(package)
-                case .failure(let error):
+                case let .success(package?): ready(package)
+                case let .failure(error):
                     ContentUnavailableView {
                         Label("AUTO_BROWSER_PACKAGE_UNAVAILABLE", systemImage: "exclamationmark.triangle")
                     } description: {
@@ -101,8 +101,7 @@ struct PluginPackageDetailView: View {
                                       guard !busy, selected != nil else { return }
                                       showDelete = true
                                   })
-                              })
-            {
+                              }) {
                 if queued {
                     model.openQueue()
                 } else if let record, let entry {
@@ -110,7 +109,7 @@ struct PluginPackageDetailView: View {
                     getError = nil
                     Task {
                         defer { isPreparingGet = false }
-                        if !(await model.enqueueGet(entry: entry, record: record)) { getError = model.queueError }
+                        if await !(model.enqueueGet(entry: entry, record: record)) { getError = model.queueError }
                     }
                 }
             }
@@ -224,7 +223,7 @@ struct PluginPackageDetailView: View {
         }
     }
 
-    @ViewBuilder private func version(_ package: PluginPackagePresentation) -> some View {
+    private func version(_ package: PluginPackagePresentation) -> some View {
         Section {
             if let published = package.manifest.publishedAt {
                 LabeledContent {

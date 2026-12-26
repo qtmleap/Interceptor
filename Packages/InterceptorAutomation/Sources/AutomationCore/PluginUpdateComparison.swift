@@ -17,7 +17,7 @@ public enum PluginUpdateComparison: Equatable, Sendable {
     case invalidMetadata
 
     public static func compare(installed: InstalledRevision, published: IndexEntry?, repository: RepositoryURL) -> PluginUpdateComparison {
-        guard case .repository(let url, _) = installed.provenance.origin, url == repository else { return .unrelated }
+        guard case let .repository(url, _) = installed.provenance.origin, url == repository else { return .unrelated }
         let manifest = installed.package.manifest
         guard let published else { return .notListed }
         guard published.id == manifest.id else { return .unrelated }
@@ -31,9 +31,9 @@ public enum PluginUpdateComparison: Equatable, Sendable {
             return .current
         }
         switch publishedVersion.comparePrecedence(to: installedVersion) {
-        case .orderedDescending: return .available(version: published.version)
-        case .orderedAscending: return .older(version: published.version)
-        case .orderedSame: return .changedContent(version: published.version)
+            case .orderedDescending: return .available(version: published.version)
+            case .orderedAscending: return .older(version: published.version)
+            case .orderedSame: return .changedContent(version: published.version)
         }
     }
 
@@ -43,7 +43,7 @@ public enum PluginUpdateComparison: Equatable, Sendable {
         if let published, published.id != manifestID { return .unrelated }
         guard let published else { return .notListed }
         let related = installed.filter {
-            guard case .repository(let url, _) = $0.provenance.origin else { return false }
+            guard case let .repository(url, _) = $0.provenance.origin else { return false }
             return url == repository && $0.package.manifest.id == manifestID
         }
         guard !related.isEmpty else { return .notInstalled }

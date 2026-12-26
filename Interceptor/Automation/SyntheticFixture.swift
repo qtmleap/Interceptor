@@ -80,6 +80,7 @@ struct ValidatedAction: Equatable, Identifiable {
         case webhook(UUID)
         case http(binding: String, destination: String)
     }
+
     let id: Int
     let kind: Kind
     let json: String
@@ -88,10 +89,12 @@ struct ValidatedAction: Equatable, Identifiable {
         if case let .webhook(id) = kind { return id }
         return nil
     }
+
     var outboundBinding: String? {
         if case let .http(binding, _) = kind { return binding }
         return nil
     }
+
     var destination: String? {
         if case let .http(_, destination) = kind { return destination }
         return nil

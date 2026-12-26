@@ -25,7 +25,7 @@ public struct RepositoryURL: Equatable, Hashable, Sendable {
             hostPart = String(authority[..<colon])
             let p = authority[authority.index(after: colon)...]
             guard !p.isEmpty, p.count <= 5, p.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), p.first != "0",
-                  let n = Int(p), (1...65_535).contains(n) else { throw AutomationError.invalidURL }
+                  let n = Int(p), (1 ... 65_535).contains(n) else { throw AutomationError.invalidURL }
             port = n == 443 ? nil : n
         }
         let host = hostPart.lowercased()
@@ -41,10 +41,10 @@ public struct RepositoryURL: Equatable, Hashable, Sendable {
         guard segs.allSatisfy(RepositoryURL.isValidSegment) else { throw AutomationError.invalidURL }
         let canonical = RepositoryURL.build(host: host, port: port, segments: segs)
         guard canonical.utf8.count <= 1024, let url = URL(string: canonical) else { throw AutomationError.invalidURL }
-        self.envelopeURL = url
+        envelopeURL = url
         self.host = host
         self.port = port
-        self.segments = segs
+        segments = segs
     }
 
     public var canonical: String { envelopeURL.absoluteString }

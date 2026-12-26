@@ -27,7 +27,8 @@ final class PluginBrowserModelTests: XCTestCase {
     }
 
     private func catalogSnapshot(_ packages: [PluginPackage], url: RepositoryURL = AutomationFixtures.url,
-                                 sequence: Int64 = 1) throws -> VerifiedSnapshot {
+                                 sequence: Int64 = 1) throws -> VerifiedSnapshot
+    {
         let entries = packages.map { package -> JSONValue in
             var entry = AutomationFixtures.entry(for: package).objectValue!
             for key in ["author", "summary", "category"] {
@@ -42,7 +43,7 @@ final class PluginBrowserModelTests: XCTestCase {
             "expiresAt": .string(AutomationFixtures.iso(AutomationFixtures.now.addingTimeInterval(86_400))),
             "plugins": .array(entries),
         ])
-        let envelope: JSONValue = .object(["schemaVersion": .integer(1), "payload": .string(try index.data().base64EncodedString())])
+        let envelope: JSONValue = try .object(["schemaVersion": .integer(1), "payload": .string(index.data().base64EncodedString())])
         return try RepositoryEnvelope.verify(envelope: envelope.data(), url: url, now: AutomationFixtures.now)
     }
 
@@ -77,7 +78,8 @@ final class PluginBrowserModelTests: XCTestCase {
     }
 
     private func described(_ package: PluginPackage, version: String? = nil,
-                           author: String? = nil, summary: String? = nil) throws -> PluginPackage {
+                           author: String? = nil, summary: String? = nil) throws -> PluginPackage
+    {
         var root = try XCTUnwrap(JSONValue(parsing: package.bytes).objectValue)
         var manifest = try XCTUnwrap(root["manifest"]?.objectValue)
         if let version { manifest["version"] = .string(version) }
@@ -133,8 +135,8 @@ final class PluginBrowserModelTests: XCTestCase {
     }
 
     func testCatalogPackagesSortTiesByNameThenSourceThenUUID() async throws {
-        let low = try AutomationFixtures.package(name: "Same", id: UUID(uuidString: "00000000-0000-4000-8000-000000000001")!)
-        let high = try AutomationFixtures.package(name: "Same", id: UUID(uuidString: "00000000-0000-4000-8000-000000000002")!)
+        let low = try AutomationFixtures.package(name: "Same", id: XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000001")))
+        let high = try AutomationFixtures.package(name: "Same", id: XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000002")))
         let (controller, model, store, _, record, _) = try await fixture(packages: [high, low], repositorySnapshot: catalogSnapshot([high, low]))
         let otherURL = try RepositoryURL(parsing: otherSource)
         let other = try await store.accept(catalogSnapshot([high, low], url: otherURL), acknowledgeUnverified: true, now: AutomationFixtures.now)
@@ -331,7 +333,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let newer = try revised(old, version: "2.0.0", marker: "\n// new")
         let snapshot = try AutomationFixtures.snapshot(packages: [newer], sequence: 2)
         let refreshed = try await controller.store.refresh(snapshot, expectedGeneration: record.generation,
-                                                acknowledgeUnverified: false, now: AutomationFixtures.now)
+                                                           acknowledgeUnverified: false, now: AutomationFixtures.now)
         await controller.refreshCatalog()
         XCTAssertFalse(model.enqueueGet(package: newer, record: refreshed))
         XCTAssertEqual(model.queue.first?.package.bytes, old.bytes)
@@ -382,7 +384,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let unclassified = try AutomationFixtures.package(name: "Unclassified")
         let (controller, model, _, _, record, client) = try await fixture(packages: [categorized, unclassified])
         _ = try await controller.store.refresh(catalogSnapshot([categorized, unclassified], sequence: 2), expectedGeneration: record.generation,
-                                    acknowledgeUnverified: false, now: AutomationFixtures.now)
+                                               acknowledgeUnverified: false, now: AutomationFixtures.now)
         await controller.refreshCatalog()
         let categories = model.categories(in: record)
         XCTAssertEqual(categories.map(\.name), ["Requests", nil])
@@ -510,23 +512,23 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await model.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(original.scripts.first)
-        await original.activate(selected, expectedGeneration: try XCTUnwrap(original.activationSnapshot?.generation))
+        try await original.activate(selected, expectedGeneration: XCTUnwrap(original.activationSnapshot?.generation))
         let newer = try revised(old, version: "2.0.0", marker: "\n// reviewed new bytes")
         let snapshot = try AutomationFixtures.snapshot(packages: [newer], sequence: 2)
         let database = try XCTUnwrap(original.packageCatalog)
         let lease = UUID()
         try await database.stage(snapshot, packages: [newer], leaseID: lease)
         let refreshed = try await original.store.refresh(snapshot, expectedGeneration: record.generation,
-                                                acknowledgeUnverified: false, now: AutomationFixtures.now)
+                                                         acknowledgeUnverified: false, now: AutomationFixtures.now)
         await original.refreshCatalog()
         try await database.finish(leaseID: lease, visible: original.repositories)
         // Historical bytes must not make the selected old installation look current.
         _ = try await store.install(newer, from: snapshot, expectedGeneration: refreshed.generation, now: AutomationFixtures.now)
-        let controller = AutomationController(store: store, client: FakeRepositoryClient(snapshot: snapshot, packages: [newer]),
-                                              executor: FakeScriptRunner(), clock: { AutomationFixtures.now },
-                                              packageCatalog: try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog")),
-                                              activationStore: PluginActivationStore(fileURL: directory.appendingPathComponent("activation.json")),
-                                              installationCoordinator: coordinator, hasCaptureConsent: { true }, stopCapture: {})
+        let controller = try AutomationController(store: store, client: FakeRepositoryClient(snapshot: snapshot, packages: [newer]),
+                                                  executor: FakeScriptRunner(), clock: { AutomationFixtures.now },
+                                                  packageCatalog: PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog")),
+                                                  activationStore: PluginActivationStore(fileURL: directory.appendingPathComponent("activation.json")),
+                                                  installationCoordinator: coordinator, hasCaptureConsent: { true }, stopCapture: {})
         await controller.load()
         let browser = PluginBrowserModel(controller: controller)
         XCTAssertEqual(controller.scripts.map(\.id), [selected.id])
@@ -538,10 +540,11 @@ final class PluginBrowserModelTests: XCTestCase {
         XCTAssertFalse(denied)
         XCTAssertEqual(controller.scripts.map(\.id), [selected.id])
         let committed = await browser.commitUpdate(candidate, approval: InstallationApproval(
-            packageBytes: candidate.package.bytes, expectedGrantGeneration: candidate.expectedGrantGeneration))
+            packageBytes: candidate.package.bytes, expectedGrantGeneration: candidate.expectedGrantGeneration,
+        ))
         XCTAssertTrue(committed)
         XCTAssertEqual(controller.scripts.map(\.package.bytes), [newer.bytes])
-        XCTAssertTrue(controller.isActive(try XCTUnwrap(controller.scripts.first?.id)))
+        XCTAssertTrue(try controller.isActive(XCTUnwrap(controller.scripts.first?.id)))
         XCTAssertFalse(controller.isActive(selected.id))
     }
 
@@ -569,7 +572,8 @@ final class PluginBrowserModelTests: XCTestCase {
         let fresh = try AutomationFixtures.snapshot(packages: [newer], sequence: 2)
         var stops = 0
         let (controller, model, _, coordinator, record, client) = try await fixture(
-            packages: [old], publishedSnapshot: fresh, publishedPackages: [newer], stopCapture: { stops += 1 })
+            packages: [old], publishedSnapshot: fresh, publishedPackages: [newer], stopCapture: { stops += 1 },
+        )
         XCTAssertTrue(model.enqueueGet(package: old, record: record))
         let before = try await Task.detached { try coordinator.state() }.value
         let recovered = try await model.recoverPackageSource(after: RepositoryClientError.responseTooLarge, record: record)
@@ -599,7 +603,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await model.confirmQueue()
         XCTAssertTrue(installed)
         XCTAssertEqual(controller.scripts.map(\.package.bytes), [newer.bytes])
-        XCTAssertFalse(controller.isActive(try XCTUnwrap(controller.scripts.first?.id)))
+        XCTAssertFalse(try controller.isActive(XCTUnwrap(controller.scripts.first?.id)))
         XCTAssertFalse(model.isProcessing)
     }
 
@@ -640,17 +644,18 @@ final class PluginBrowserModelTests: XCTestCase {
         let anotherKey = Curve25519.Signing.PrivateKey()
         let unsigned = try AutomationFixtures.snapshot(packages: [package], sequence: 2)
         let signed = try AutomationFixtures.snapshot(packages: [package], sequence: 2, key: key)
-        let cases: [(VerifiedSnapshot, VerifiedSnapshot, AutomationError)] = [
-            (unsigned, try AutomationFixtures.snapshot(packages: [newer], sequence: 1), .rollback),
-            (unsigned, try AutomationFixtures.snapshot(packages: [newer], sequence: 2), .sameSequenceDifferentPayload),
-            (unsigned, try AutomationFixtures.snapshot(packages: [newer], sequence: 3, key: key), .acknowledgmentRequired),
-            (signed, try AutomationFixtures.snapshot(packages: [newer], sequence: 3, key: anotherKey), .keyChanged),
-            (signed, try AutomationFixtures.snapshot(packages: [newer], sequence: 3), .signatureRemoved),
-            (unsigned, try AutomationFixtures.snapshot(packages: [newer], sequence: 3, repositoryID: UUID()), .repositoryIdentityChanged),
+        let cases: [(VerifiedSnapshot, VerifiedSnapshot, AutomationError)] = try [
+            (unsigned, AutomationFixtures.snapshot(packages: [newer], sequence: 1), .rollback),
+            (unsigned, AutomationFixtures.snapshot(packages: [newer], sequence: 2), .sameSequenceDifferentPayload),
+            (unsigned, AutomationFixtures.snapshot(packages: [newer], sequence: 3, key: key), .acknowledgmentRequired),
+            (signed, AutomationFixtures.snapshot(packages: [newer], sequence: 3, key: anotherKey), .keyChanged),
+            (signed, AutomationFixtures.snapshot(packages: [newer], sequence: 3), .signatureRemoved),
+            (unsigned, AutomationFixtures.snapshot(packages: [newer], sequence: 3, repositoryID: UUID()), .repositoryIdentityChanged),
         ]
         for (i, testCase) in cases.enumerated() {
             let (controller, model, _, _, record, client) = try await fixture(
-                packages: [package], repositorySnapshot: testCase.0, publishedSnapshot: testCase.1, namespace: "trust-\(i)")
+                packages: [package], repositorySnapshot: testCase.0, publishedSnapshot: testCase.1, namespace: "trust-\(i)",
+            )
             XCTAssertTrue(model.enqueueGet(package: package, record: record))
             let file = directory.appendingPathComponent("trust-\(i)/catalog.json")
             let before = try Data(contentsOf: file)
@@ -685,7 +690,7 @@ final class PluginBrowserModelTests: XCTestCase {
         XCTAssertEqual(beforeConcurrent.record(for: record.url), record)
         // Use Sources' existential seam; a concrete actor call can select the fail-closed async default.
         let concurrent = try await controller.store.refresh(latest, expectedGeneration: record.generation,
-                                                           acknowledgeUnverified: false, now: AutomationFixtures.now)
+                                                            acknowledgeUnverified: false, now: AutomationFixtures.now)
         gate.release()
         let recovered = try await recovery.value
         XCTAssertTrue(recovered)
@@ -835,7 +840,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await model.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(controller.scripts.first)
-        await controller.activate(selected, expectedGeneration: try XCTUnwrap(controller.activationSnapshot?.generation))
+        try await controller.activate(selected, expectedGeneration: XCTUnwrap(controller.activationSnapshot?.generation))
         XCTAssertTrue(controller.isActive(selected.id))
         gate.holdNextRead()
         defer { gate.releaseRead() }
@@ -859,8 +864,8 @@ final class PluginBrowserModelTests: XCTestCase {
             gate = BrowserCoordinatorReceiptGate($0); return gate
         })
         let before = try await controller.readInstallation()
-        let request = InstallationRequest(package: package, snapshot: try XCTUnwrap(record.snapshot),
-                                          expectedSourceGeneration: record.generation, operation: .add)
+        let request = try InstallationRequest(package: package, snapshot: XCTUnwrap(record.snapshot),
+                                              expectedSourceGeneration: record.generation, operation: .add)
         gate.holdNextBatchReceipt()
         defer { gate.releaseBatch(); gate.releaseRead() }
         let earlier = Task { try await controller.commitInstallationBatch([request], expectedSelectionGeneration: before.selectionGeneration) }
@@ -960,8 +965,8 @@ final class PluginBrowserModelTests: XCTestCase {
         let external = try await Task.detached {
             try coordinator.importLocal(local.bytes, expectedSelectionGeneration: before.selectionGeneration)
         }.value
-        let request = InstallationRequest(package: remote, snapshot: try XCTUnwrap(record.snapshot),
-                                          expectedSourceGeneration: record.generation, operation: .add)
+        let request = try InstallationRequest(package: remote, snapshot: XCTUnwrap(record.snapshot),
+                                              expectedSourceGeneration: record.generation, operation: .add)
         do {
             _ = try await controller.commitInstallationBatch([request], expectedSelectionGeneration: before.selectionGeneration)
             XCTFail("the stale selection token must remain rejected")
@@ -1006,7 +1011,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await browser.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(controller.scripts.first)
-        await controller.activate(selected, expectedGeneration: try XCTUnwrap(controller.activationSnapshot?.generation))
+        try await controller.activate(selected, expectedGeneration: XCTUnwrap(controller.activationSnapshot?.generation))
         gate.failNextRevocation(with: .saveFailed)
         let revoked = await controller.revokeActivation(id: selected.id)
         XCTAssertFalse(revoked)
@@ -1037,7 +1042,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await browser.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(controller.scripts.first)
-        await controller.activate(selected, expectedGeneration: try XCTUnwrap(controller.activationSnapshot?.generation))
+        try await controller.activate(selected, expectedGeneration: XCTUnwrap(controller.activationSnapshot?.generation))
         gate.holdNextRevocationReceipt()
         defer { gate.releaseRevocation() }
         let earlier = Task { await controller.revokeActivation(id: selected.id) }
@@ -1067,7 +1072,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await browser.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(controller.scripts.first)
-        await controller.activate(selected, expectedGeneration: try XCTUnwrap(controller.activationSnapshot?.generation))
+        try await controller.activate(selected, expectedGeneration: XCTUnwrap(controller.activationSnapshot?.generation))
         gate.holdNextRevocationReceipt()
         gate.failNextRevocation(with: .saveFailed)
         defer { gate.releaseRevocation() }
@@ -1096,7 +1101,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await browser.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(controller.scripts.first)
-        await controller.activate(selected, expectedGeneration: try XCTUnwrap(controller.activationSnapshot?.generation))
+        try await controller.activate(selected, expectedGeneration: XCTUnwrap(controller.activationSnapshot?.generation))
         gate.holdNextDeleteReceipt()
         defer { gate.releaseDelete() }
         let deletion = Task { await controller.deleteScript(id: selected.id) }
@@ -1119,7 +1124,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let current = try XCTUnwrap(other.scripts.first)
         XCTAssertEqual(current.id, selected.id)
         XCTAssertEqual(current.package.bytes, selected.package.bytes)
-        await other.activate(current, expectedGeneration: try XCTUnwrap(other.activationSnapshot?.generation))
+        try await other.activate(current, expectedGeneration: XCTUnwrap(other.activationSnapshot?.generation))
         XCTAssertTrue(other.isActive(current.id))
 
         gate.failNextRevocation(with: .saveFailed)
@@ -1154,7 +1159,7 @@ final class PluginBrowserModelTests: XCTestCase {
         let installed = await browser.confirmQueue()
         XCTAssertTrue(installed)
         let selected = try XCTUnwrap(controller.scripts.first)
-        await controller.activate(selected, expectedGeneration: try XCTUnwrap(controller.activationSnapshot?.generation))
+        try await controller.activate(selected, expectedGeneration: XCTUnwrap(controller.activationSnapshot?.generation))
         gate.failNextRevocation(with: .saveFailed)
         let revoked = await controller.revokeActivation(id: selected.id)
         XCTAssertFalse(revoked)
@@ -1247,8 +1252,8 @@ final class PluginBrowserModelTests: XCTestCase {
         let package = try AutomationFixtures.package(name: "Legacy route")
         let (controller, _, _, _, record, _) = try await fixture(packages: [package])
         do {
-            _ = try await controller.store.install(package, from: try XCTUnwrap(record.snapshot),
-                                                    expectedGeneration: record.generation, now: AutomationFixtures.now)
+            _ = try await controller.store.install(package, from: XCTUnwrap(record.snapshot),
+                                                   expectedGeneration: record.generation, now: AutomationFixtures.now)
             XCTFail("Legacy installation must require the coordinator route")
         } catch { XCTAssertEqual(error as? AutomationInstallationRoutingError, .coordinatorRequired) }
         XCTAssertTrue(controller.scripts.isEmpty)
@@ -1316,6 +1321,7 @@ private final class BrowserCoordinatorGate: InstallationCoordinating, @unchecked
         self.base = base
         self.blocksAfterCommit = blocksAfterCommit
     }
+
     func release() { semaphore.signal() }
     func state() throws -> InstallationState { try base.state() }
     func batch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID, now: Date) throws -> InstallationState {
@@ -1326,18 +1332,23 @@ private final class BrowserCoordinatorGate: InstallationCoordinating, @unchecked
         try Task.checkCancellation()
         return try base.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: now)
     }
+
     func importLocal(_ bytes: Data, operation: InstallationOperation, expectedSelectionGeneration: UUID) throws -> InstallationState {
         try base.importLocal(bytes, operation: operation, expectedSelectionGeneration: expectedSelectionGeneration)
     }
+
     func activate(revisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval, captureConsent: @Sendable () -> Bool) throws -> InstallationState {
         try base.activate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration, approval: approval, captureConsent: captureConsent)
     }
+
     func deactivate(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
         try base.deactivate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration)
     }
+
     func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
         try base.delete(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration)
     }
+
     func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState {
         try base.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration, approval: approval, now: now, captureConsent: captureConsent)
     }
@@ -1367,6 +1378,7 @@ private final class BrowserCoordinatorReceiptGate: InstallationCoordinating, @un
     func holdNextRead(error: AutomationError? = nil) {
         lock.withLock { nextRead = true; heldRead = false; readError = error; cancelRead = false }
     }
+
     func holdNextCancelledRead() { lock.withLock { nextRead = true; heldRead = false; readError = nil; cancelRead = true } }
     func holdNextBatchReceipt() { lock.withLock { nextBatch = true; heldBatch = false } }
     func holdNextRevocationReceipt() { lock.withLock { nextRevocation = true; heldRevocation = false } }
@@ -1392,18 +1404,22 @@ private final class BrowserCoordinatorReceiptGate: InstallationCoordinating, @un
         }
         return state
     }
+
     func batch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID, now: Date) throws -> InstallationState {
         let shouldHold = lock.withLock { let result = nextBatch; nextBatch = false; return result }
         let state = try base.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: now)
         if shouldHold { lock.withLock { heldBatch = true }; batchRelease.wait() }
         return state
     }
+
     func importLocal(_ bytes: Data, operation: InstallationOperation, expectedSelectionGeneration: UUID) throws -> InstallationState {
         try base.importLocal(bytes, operation: operation, expectedSelectionGeneration: expectedSelectionGeneration)
     }
+
     func activate(revisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval, captureConsent: @Sendable () -> Bool) throws -> InstallationState {
         try base.activate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration, approval: approval, captureConsent: captureConsent)
     }
+
     func deactivate(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
         let gate: (Bool, AutomationError?) = lock.withLock {
             revocations += 1
@@ -1419,6 +1435,7 @@ private final class BrowserCoordinatorReceiptGate: InstallationCoordinating, @un
         if gate.0 { lock.withLock { heldRevocation = true }; revocationRelease.wait() }
         return state
     }
+
     func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
         let gate: (Bool, AutomationError?) = lock.withLock {
             let result = (nextDelete, deleteError)
@@ -1433,6 +1450,7 @@ private final class BrowserCoordinatorReceiptGate: InstallationCoordinating, @un
         if gate.0 { lock.withLock { heldDelete = true }; deleteRelease.wait() }
         return state
     }
+
     func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState {
         try base.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration, approval: approval, now: now, captureConsent: captureConsent)
     }
@@ -1445,6 +1463,7 @@ private final class BrowserAsyncMutationGate {
     func hold() async {
         await withCheckedContinuation { continuation = $0; isHeld = true }
     }
+
     func release() { continuation?.resume(); continuation = nil }
 }
 

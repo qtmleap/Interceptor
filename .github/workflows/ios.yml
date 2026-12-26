@@ -61,10 +61,7 @@ jobs:
             swiftlint lint --strict --no-cache --reporter github-actions-logging
 
   swiftformat:
-    # Existing files do not pass yet. The release verifier requires this whole workflow run to
-    # succeed, so keep the job non-blocking until the sources are formatted, then drop continue-on-error.
-    name: SwiftFormat (advisory)
-    continue-on-error: true
+    name: SwiftFormat
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64, ubuntu-latest, docker]
     timeout-minutes: 15

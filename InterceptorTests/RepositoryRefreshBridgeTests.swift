@@ -1,6 +1,6 @@
 import AutomationCore
-import XCTest
 @testable import Interceptor
+import XCTest
 
 /// Drives the real store through the `AutomationStoring` seam so dispatch cannot fall to the fail-closed default.
 final class RepositoryRefreshBridgeTests: XCTestCase {

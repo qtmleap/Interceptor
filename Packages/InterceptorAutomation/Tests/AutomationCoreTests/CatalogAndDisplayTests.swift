@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class CatalogAndDisplayTests: AutomationTestCase {
     func testUntrustedDisplayNamesRejectBidiControlsAndExcessiveBytes() throws {

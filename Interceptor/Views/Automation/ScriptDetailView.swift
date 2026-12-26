@@ -27,29 +27,29 @@ struct ScriptDetailView: View {
     var body: some View {
         Form {
             if !testOnly {
-            Section {
-                TrustBadgeLabel(badge: session.badge)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("AUTO_REVISION_HASH").font(.footnote).foregroundStyle(.secondary)
-                    HashText(value: session.revision.package.revision)
-                }
-                if case let .localEdit(parent) = session.revision.provenance.origin {
+                Section {
+                    TrustBadgeLabel(badge: session.badge)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("AUTO_PARENT_HASH").font(.footnote).foregroundStyle(.secondary)
-                        HashText(value: parent)
+                        Text("AUTO_REVISION_HASH").font(.footnote).foregroundStyle(.secondary)
+                        HashText(value: session.revision.package.revision)
                     }
+                    if case let .localEdit(parent) = session.revision.provenance.origin {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("AUTO_PARENT_HASH").font(.footnote).foregroundStyle(.secondary)
+                            HashText(value: parent)
+                        }
+                    }
+                } header: { Text(verbatim: session.revision.package.manifest.name) } footer: { Text("AUTO_DISABLED_FOOTER") }
+                ScriptMetadataSection(manifest: session.revision.package.manifest)
+                ScriptTargetsSection(manifest: session.revision.package.manifest)
+                if session.isV2 {
+                    activationSection
                 }
-            } header: { Text(verbatim: session.revision.package.manifest.name) } footer: { Text("AUTO_DISABLED_FOOTER") }
-            ScriptMetadataSection(manifest: session.revision.package.manifest)
-            ScriptTargetsSection(manifest: session.revision.package.manifest)
-            if session.isV2 {
-                activationSection
-            }
-            Section {
-                PluginSourceRow(fileName: session.isV2 ? session.selectedSourceFile : nil, identifier: "script.openSource") {
-                    isSourcePresented = true
-                }
-            } header: { Text("AUTO_SOURCE") }
+                Section {
+                    PluginSourceRow(fileName: session.isV2 ? session.selectedSourceFile : nil, identifier: "script.openSource") {
+                        isSourcePresented = true
+                    }
+                } header: { Text("AUTO_SOURCE") }
             }
             Section {
                 if session.isV2 {
@@ -71,10 +71,10 @@ struct ScriptDetailView: View {
                 else { Text("AUTO_DRY_RUN") }
             } footer: { Text("AUTO_SYNTHETIC_FOOTER") }
             if !testOnly {
-            Section {
-                runControls
-            }
-            .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                Section {
+                    runControls
+                }
+                .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
             }
             Section { result }
         }
@@ -99,7 +99,8 @@ struct ScriptDetailView: View {
         .fullScreenCover(isPresented: $isSourcePresented) {
             PluginSourceReader(fileNames: session.isV2 ? session.sourceFileNames : [], selection: $session.selectedSourceFile,
                                source: { _ in session.source }, sourceIdentifier: "plugin.source",
-                               pickerIdentifier: "script.sourceFile", closeIdentifier: "script.closeSource") {
+                               pickerIdentifier: "script.sourceFile", closeIdentifier: "script.closeSource")
+            {
                 isSourcePresented = false
             }
         }
@@ -287,11 +288,11 @@ struct ScriptDetailView: View {
             }
             .accessibilityIdentifier(id)
         } else {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.footnote).foregroundStyle(.secondary)
-            PluginJSONViewer(json: json, identifier: id)
-                .frame(minHeight: 80, maxHeight: 220)
-        }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.footnote).foregroundStyle(.secondary)
+                PluginJSONViewer(json: json, identifier: id)
+                    .frame(minHeight: 80, maxHeight: 220)
+            }
         }
     }
 
@@ -325,9 +326,9 @@ struct ScriptDetailView: View {
                     if testOnly {
                         jsonViewer("AUTO_BODY_PREVIEW", json: preview, id: "script.bodyPreview")
                     } else {
-                    Text("AUTO_BODY_PREVIEW").font(.headline)
-                    Text(verbatim: Self.display(preview)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                        .accessibilityIdentifier("script.bodyPreview")
+                        Text("AUTO_BODY_PREVIEW").font(.headline)
+                        Text(verbatim: Self.display(preview)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                            .accessibilityIdentifier("script.bodyPreview")
                     }
                 }
                 if actions.isEmpty, session.bodyPreview == nil {
@@ -345,7 +346,7 @@ struct ScriptDetailView: View {
                         if testOnly {
                             jsonViewer("JSON", json: action.json, id: "script.actionJSON.\(action.id)")
                         } else {
-                        Text(verbatim: Self.display(action.json)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                            Text(verbatim: Self.display(action.json)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                         }
                     }
                 }

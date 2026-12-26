@@ -49,7 +49,7 @@ final class HTTPPluginLiveIntegrationTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(outcome, .response(200))
             complete.fulfill()
         }) { network in
-            secondary.use(try network.directOutboundTransport())
+            try secondary.use(network.directOutboundTransport())
             let response = try await network.roundTrip(path: "/auth/credentials", body: Data(), method: .GET)
             XCTAssertEqual(response.status, 200)
             XCTAssertEqual(try Self.json(response.body), .object(["accessToken": .string("interceptor-test-token")]))

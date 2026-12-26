@@ -1,6 +1,6 @@
 import XCTest
 
-internal final class UnifiedGuidanceUITests: XCTestCase {
+final class UnifiedGuidanceUITests: XCTestCase {
     @MainActor
     func testJapaneseGuidanceAndConsentAtLargeText() {
         continueAfterFailure = false

@@ -12,17 +12,14 @@ import SwiftUI
 
 @MainActor
 extension QuantumLeap {
-    @ViewBuilder
     static func ServiceList() -> some View {
         ServiceTokenLink()
     }
 
-    @ViewBuilder
     static func VPNSettingList() -> some View {
         VPNSetting()
     }
 
-    @ViewBuilder
     static func Certificate() -> some View {
         NavigationLink(destination: {
             CertificateView()
@@ -33,7 +30,6 @@ extension QuantumLeap {
         })
     }
 
-    @ViewBuilder
     static func ServerList() -> some View {
         NavigationLink(destination: {
             ServerListView()
@@ -44,7 +40,6 @@ extension QuantumLeap {
         })
     }
 
-    @ViewBuilder
     static func Tools() -> some View {
         Section(content: {
             QuantumLeap.Certificate()

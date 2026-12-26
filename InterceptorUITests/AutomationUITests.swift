@@ -308,7 +308,7 @@ final class AutomationUITests: XCTestCase {
     }
 
     @MainActor
-    func testUnsignedRepositoryWarningAndVerifiedPackageImport() async throws {
+    func testUnsignedRepositoryWarningAndVerifiedPackageImport() async {
         guard let repositoryURL = await requiredRepositoryURL() else { return }
         let browserURL = repositoryURL.deletingLastPathComponent().appendingPathComponent("browser/repository.json")
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
@@ -403,7 +403,7 @@ final class AutomationUITests: XCTestCase {
 
     /// Focused native menu regression, independent of the broader two-language catalog flow.
     @MainActor
-    func testInstalledPackageModifyDialogActions() async throws {
+    func testInstalledPackageModifyDialogActions() async {
         guard let repositoryURL = await requiredRepositoryURL() else { return }
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -537,7 +537,6 @@ final class AutomationUITests: XCTestCase {
         XCTAssertTrue(reopened.buttons["plugins.package.hero.action"].isEnabled)
         XCTAssertFalse(reopened.buttons["plugins.queue.open"].exists)
     }
-
 }
 
 private extension AutomationUITests {
@@ -624,7 +623,8 @@ private extension AutomationUITests {
             _ = XCTWaiter.wait(for: [settled], timeout: 1)
         }
         if !sidebar.exists || !sidebar.isHittable,
-           let toggle = app.buttons.matching(identifier: "ToggleSidebar").allElementsBoundByIndex.first(where: { $0.isHittable }) {
+           let toggle = app.buttons.matching(identifier: "ToggleSidebar").allElementsBoundByIndex.first(where: { $0.isHittable })
+        {
             toggle.tap()
         }
         if sidebar.exists {

@@ -1,5 +1,5 @@
-import XCTest
 @testable import AutomationCore
+import XCTest
 
 /// Schema 2 (four HTTP lifecycle hooks) manifest validation through the existing PluginPackage.validate entry.
 final class HTTPHooksManifestTests: XCTestCase {
@@ -8,7 +8,8 @@ final class HTTPHooksManifestTests: XCTestCase {
     private static let write = #"{"requestBody":true,"responseBody":false}"#
 
     private func v2(matches: String = "[\(match)]", read: String = read, write: String = write, bindings: String = #"["alert"]"#, extra: String = "", schema: String = "2",
-                    omit: String? = nil) -> Data {
+                    omit: String? = nil) -> Data
+    {
         var fields = [
             #""schemaVersion":\#(schema)"#, #""id":"\#(pluginID)""#, #""name":"Hook""#, #""version":"1.0.0""#,
             #""matches":\#(matches)"#, #""read":\#(read)"#, #""write":\#(write)"#, #""settings":{}"#, #""endpointBindings":\#(bindings)"#,
@@ -21,8 +22,9 @@ final class HTTPHooksManifestTests: XCTestCase {
     private func accepts(_ data: Data, line: UInt = #line) {
         XCTAssertNoThrow(try PluginPackage.validate(data), line: line)
     }
+
     private func rejects(_ data: Data, line: UInt = #line) {
-        assertThrows(.invalidManifest, try PluginPackage.validate(data), line: line)
+        try assertThrows(.invalidManifest, PluginPackage.validate(data), line: line)
     }
 
     func testSchemaTwoManifestIsAccepted() throws {
@@ -94,11 +96,11 @@ final class HTTPHooksManifestTests: XCTestCase {
         XCTAssertFalse(match.matches(method: "POST", host: "b.example.com", path: "/search", status: 200))
     }
 
-    func testV2RequiresExactHostMethodPathAndHooks() {
+    func testV2RequiresExactHostMethodPathAndHooks() throws {
         for omitted in ["hosts", "methods", "path", "hooks"] {
-            var route = try! JSONSerialization.jsonObject(with: Data(Self.match.utf8)) as! [String: Any]
+            var route = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(Self.match.utf8)) as? [String: Any])
             route[omitted] = nil
-            let json = String(decoding: try! JSONSerialization.data(withJSONObject: [route]), as: UTF8.self)
+            let json = try String(decoding: JSONSerialization.data(withJSONObject: [route]), as: UTF8.self)
             rejects(v2(matches: json))
         }
         rejects(v2(matches: "[" + Self.match.replacingOccurrences(of: "exact", with: "prefix") + "]"))

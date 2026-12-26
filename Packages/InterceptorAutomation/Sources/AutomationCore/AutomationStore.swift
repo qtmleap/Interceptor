@@ -57,7 +57,7 @@ public actor AutomationStore {
     /// Caller must hold the file lock.
     private func persistUnlocked(_ cat: Catalog) throws {
         let data = try CatalogCodec.encode(cat)
-        _ = try CatalogCodec.decode(data)   // never write what we could not read back
+        _ = try CatalogCodec.decode(data) // never write what we could not read back
         do { try writer(file, data) } catch {
             if let d = try? file.read(), let c = try? CatalogCodec.decode(d) { current = c }
             throw (error as? AutomationError) ?? AutomationError.saveFailed
@@ -70,14 +70,15 @@ public actor AutomationStore {
     /// Registers bundled publisher identity against freshly verified metadata, once per URL.
     /// Existing records (including removal tombstones) retain all user choices and high-water state.
     public func seedIfAbsent(_ snapshot: VerifiedSnapshot, expectedURL: RepositoryURL, expectedRepositoryID: UUID,
-                             expectedFingerprint: String, now: Date) throws -> RepositoryRecord {
+                             expectedFingerprint: String, now: Date) throws -> RepositoryRecord
+    {
         try transact { cat in
             try Task.checkCancellation()
             if let existing = cat.record(for: expectedURL) { return existing }
             guard snapshot.url == expectedURL else { throw AutomationError.invalidURL }
             guard snapshot.index.id == expectedRepositoryID else { throw AutomationError.repositoryIdentityChanged }
             try RepositoryEnvelope.checkTime(snapshot.index, now: now)
-            guard case .signed(let key) = snapshot.signature, Digest.isHex64(expectedFingerprint),
+            guard case let .signed(key) = snapshot.signature, Digest.isHex64(expectedFingerprint),
                   key.hex == expectedFingerprint else { throw AutomationError.fingerprintMismatch }
             guard cat.repositories.count < Limits.repositories else { throw AutomationError.limitExceeded }
             let record = RepositoryRecord(url: snapshot.url, repositoryID: snapshot.index.id, trust: .pinned(key),
@@ -107,34 +108,37 @@ public actor AutomationStore {
     }
 
     public func accept(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool, now: Date,
-                       expecting: RepositoryAcceptanceExpectation) throws -> RepositoryRecord {
+                       expecting: RepositoryAcceptanceExpectation) throws -> RepositoryRecord
+    {
         try accept(snapshot, acknowledgeUnverified: acknowledgeUnverified, fingerprint: nil, now: now, expecting: expecting)
     }
 
     public func acceptAndPin(_ snapshot: VerifiedSnapshot, fingerprint: String, now: Date,
-                             expecting: RepositoryAcceptanceExpectation) throws -> RepositoryRecord {
+                             expecting: RepositoryAcceptanceExpectation) throws -> RepositoryRecord
+    {
         try accept(snapshot, acknowledgeUnverified: true, fingerprint: fingerprint, now: now, expecting: expecting)
     }
 
     private func accept(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool, fingerprint: String?, now: Date,
-                        expecting: RepositoryAcceptanceExpectation? = nil) throws -> RepositoryRecord {
+                        expecting: RepositoryAcceptanceExpectation? = nil) throws -> RepositoryRecord
+    {
         try transact { cat in
             try Task.checkCancellation()
             let existing = cat.record(for: snapshot.url)
             switch expecting {
-            case .absent?:
-                guard existing == nil else { throw AutomationError.staleSnapshot }
-            case .generation(let generation)?:
-                guard existing?.generation == generation else { throw AutomationError.staleSnapshot }
-            case nil:
-                break
+                case .absent?:
+                    guard existing == nil else { throw AutomationError.staleSnapshot }
+                case let .generation(generation)?:
+                    guard existing?.generation == generation else { throw AutomationError.staleSnapshot }
+                case nil:
+                    break
             }
             let plan = try TrustPlanner.plan(existing: existing, snapshot: snapshot, now: now)
             if plan.requiresAck && !acknowledgeUnverified { throw AutomationError.acknowledgmentRequired }
             var trust = plan.trust
             if let fingerprint {
                 let typed = fingerprint.lowercased()
-                guard case .signed(let key) = snapshot.signature, Digest.isHex64(typed), typed == key.hex else {
+                guard case let .signed(key) = snapshot.signature, Digest.isHex64(typed), typed == key.hex else {
                     throw AutomationError.fingerprintMismatch
                 }
                 trust = .pinned(key)
@@ -178,8 +182,8 @@ public actor AutomationStore {
             let typed = fingerprint.lowercased()
             let key: PublicKeyFingerprint
             switch r.trust {
-            case .signedUnverified(let k), .pinned(let k): key = k
-            case .unsignedAcknowledged: throw AutomationError.fingerprintMismatch
+                case let .signedUnverified(k), let .pinned(k): key = k
+                case .unsignedAcknowledged: throw AutomationError.fingerprintMismatch
             }
             guard Digest.isHex64(typed), typed == key.hex else { throw AutomationError.fingerprintMismatch }
             let updated = RepositoryRecord(url: r.url, repositoryID: r.repositoryID, trust: .pinned(key), sequence: r.sequence,
@@ -263,7 +267,8 @@ public actor AutomationStore {
 
     /// Pure unlocked validation shared with the synchronous coordinator. Caller owns the catalog lock.
     static func repositoryRevision(_ package: PluginPackage, from snapshot: VerifiedSnapshot,
-                                   expectedGeneration: UUID, now: Date, catalog cat: Catalog) throws -> InstalledRevision {
+                                   expectedGeneration: UUID, now: Date, catalog cat: Catalog) throws -> InstalledRevision
+    {
         guard let r = cat.record(for: snapshot.url), r.visible, let accepted = r.snapshot else { throw AutomationError.unknownRepository }
         guard r.generation == expectedGeneration else { throw AutomationError.staleGeneration }
         guard accepted == snapshot, r.sequence == snapshot.index.sequence, r.payloadDigest == snapshot.payloadDigest else {

@@ -33,6 +33,7 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("OutboundProbe-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
     }
+
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
 
     private func snapshot(nonce: String? = nil, count: Int = 1) async throws -> PluginActivationSnapshot {
@@ -60,7 +61,8 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
     }
 
     private func make(_ snapshot: PluginActivationSnapshot?, id: String? = nil,
-                      current: @escaping @Sendable () -> Bool = { true }) -> HTTPPluginOutboundProbe? {
+                      current: @escaping @Sendable () -> Bool = { true }) -> HTTPPluginOutboundProbe?
+    {
         HTTPPluginOutboundProbe.make(options: [HTTPPluginOutboundProbe.optionKey: (id ?? runID) as NSString], snapshot: snapshot,
                                      activationURL: automation.appendingPathComponent("active.json"), isCurrent: current)
     }
@@ -68,12 +70,13 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
     private func ready() async throws -> (PluginActivationSnapshot, HTTPPluginOutboundProbe) {
         let s = try await snapshot(nonce: nonce)
         try writeOwnership(s)
-        return (s, try XCTUnwrap(make(s)))
+        return try (s, XCTUnwrap(make(s)))
     }
 
     private func receipt(_ name: String = "receipt.json") throws -> [String: JSONValue] {
         try XCTUnwrap(JSONValue(parsing: HTTPPluginOutboundProbe.readPayload(at: run.appendingPathComponent(name))).objectValue)
     }
+
     private func flush(_ p: HTTPPluginOutboundProbe, drained: Bool = true) async -> Bool { await p.finish(drained: drained) }
 
     private func readyInjecting(_ io: HTTPPluginOutboundProbe.CompletionIO) async throws -> HTTPPluginOutboundProbe {
@@ -153,7 +156,6 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(first)
         XCTAssertEqual(try Data(contentsOf: stage), Data("foreign".utf8))
         XCTAssertFalse(exists(finalFile))
-
     }
 
     func testStagingSymlinkIsNeverModifiedAndBlocksCompletion() async throws {
@@ -270,7 +272,7 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
         let (_, p) = try await ready()
         p.observer("profile", .response(200))
         _ = await flush(p)
-        let text = String(decoding: try HTTPPluginOutboundProbe.readPayload(at: run.appendingPathComponent("receipt.json")), as: UTF8.self)
+        let text = try String(decoding: HTTPPluginOutboundProbe.readPayload(at: run.appendingPathComponent("receipt.json")), as: UTF8.self)
         for forbidden in ["Bearer", "cookie", "authorization", "secondary.example.com", "http"] { XCTAssertFalse(text.contains(forbidden)) }
     }
 
@@ -441,7 +443,7 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(r["packageSHA256"], .string(s.revisions[0].package.revision))
         let instance = try XCTUnwrap(r["instanceID"]?.stringValue)
         XCTAssertEqual(UUID(uuidString: instance)?.uuidString.lowercased(), instance)
-        let text = String(decoding: try XCTUnwrap(data), as: UTF8.self)
+        let text = try String(decoding: XCTUnwrap(data), as: UTF8.self)
         XCTAssertFalse(text.contains(nonce))
     }
 
@@ -516,7 +518,8 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
         let (_, p) = try await readyProbe()
         let id = UUID().uuidString.lowercased()
         for bad in [id.uppercased(), "{" + id + "}", id + " ", " " + id, String(id.dropLast()), id.replacingOccurrences(of: "-", with: ""),
-                    "", "../" + id, "not-a-uuid"] {
+                    "", "../" + id, "not-a-uuid"]
+        {
             XCTAssertNil(HTTPPluginOutboundProbe.reply(request: request(bad), probe: p), bad)
         }
     }
@@ -540,7 +543,7 @@ final class HTTPPluginOutboundProbeTests: XCTestCase, @unchecked Sendable {
         let stopTicket = lifecycle.start { _ in }.ticket
         let (_, stopped) = try await readyProbe(current: { lifecycle.isCurrent(stopTicket) })
         XCTAssertNotNil(HTTPPluginOutboundProbe.reply(request: request(), probe: stopped))
-        let stop = lifecycle.stop { }
+        let stop = lifecycle.stop {}
         XCTAssertNil(HTTPPluginOutboundProbe.reply(request: request(), probe: stopped))
         await stop?.value
         XCTAssertNil(HTTPPluginOutboundProbe.reply(request: request(), probe: stopped))

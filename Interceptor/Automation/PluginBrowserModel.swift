@@ -18,7 +18,7 @@ struct PluginBrowserFamilyID: Hashable, Sendable {
     }
 
     init(_ revision: InstalledRevision) {
-        if case .repository(let url, _) = revision.provenance.origin { source = url.canonical }
+        if case let .repository(url, _) = revision.provenance.origin { source = url.canonical }
         else { source = "local" }
         manifestID = revision.package.manifest.id
     }
@@ -89,6 +89,7 @@ final class PluginBrowserModel {
         let family: PluginBrowserFamilyID
         let generation: UUID
     }
+
     @ObservationIgnored private var presentationRevision: UInt64?
     @ObservationIgnored private var catalogPresentations: [CatalogPresentationKey: PluginPackagePresentation] = [:]
     @ObservationIgnored private var presentationOrder: [CatalogPresentationKey] = []
@@ -108,8 +109,7 @@ final class PluginBrowserModel {
     func fetchPackage(entry: IndexEntry, record: RepositoryRecord) async throws -> PluginPackage {
         guard let current = currentRecord(record), current.generation == record.generation,
               let snapshot = current.snapshot, snapshot.index.plugins.contains(entry) else { throw AutomationError.staleSnapshot }
-        guard let database = controller.packageCatalog else { throw PluginBrowserError.catalogUnavailable }
-        guard let bytes = try database.packageBytes(in: current, entry: entry) else { throw PluginBrowserError.catalogUnavailable }
+        guard let database = controller.packageCatalog, let bytes = try database.packageBytes(in: current, entry: entry) else { throw PluginBrowserError.catalogUnavailable }
         try Task.checkCancellation()
         let validation = Task.detached(priority: .userInitiated) { try PluginPackage.validate(bytes, against: entry) }
         let checked = try await withTaskCancellationHandler { try await validation.value } onCancel: { validation.cancel() }
@@ -204,7 +204,8 @@ final class PluginBrowserModel {
         guard record.visible, let snapshot = record.snapshot,
               let entry = snapshot.index.plugins.first(where: { $0.id == package.manifest.id }),
               entry.version == package.manifest.version, entry.name == package.manifest.name,
-              entry.sha256 == package.revision, entry.size == package.bytes.count else {
+              entry.sha256 == package.revision, entry.size == package.bytes.count
+        else {
             queueError = AutomationError.metadataMismatch; return false
         }
         queue.append(.init(id: family, package: package, operation: .get,
@@ -220,7 +221,8 @@ final class PluginBrowserModel {
         guard !queue.contains(where: { $0.id == family }) else { return false }
         guard queue.count < Limits.revisions else { queueError = PluginBrowserError.queueLimit; return false }
         guard selectedRevision(for: family)?.id == revision.id,
-              selectedRevision(for: family)?.package.bytes == revision.package.bytes else {
+              selectedRevision(for: family)?.package.bytes == revision.package.bytes
+        else {
             queueError = PluginBrowserError.staleQueue; return false
         }
         queue.append(.init(id: family, package: revision.package, operation: .reinstall(selectedRevisionID: revision.id),
@@ -264,14 +266,14 @@ final class PluginBrowserModel {
             let current = try await controller.readInstallation()
             for item in batch {
                 switch item.operation {
-                case .get:
-                    guard !current.installed.contains(where: { PluginBrowserFamilyID($0) == item.id }) else {
-                        throw InstallationError.familyAlreadyInstalled
-                    }
-                case .reinstall(let selectedID):
-                    guard current.installed.contains(where: { $0.id == selectedID && $0.package.bytes == item.package.bytes }) else {
-                        throw PluginBrowserError.staleQueue
-                    }
+                    case .get:
+                        guard !current.installed.contains(where: { PluginBrowserFamilyID($0) == item.id }) else {
+                            throw InstallationError.familyAlreadyInstalled
+                        }
+                    case let .reinstall(selectedID):
+                        guard current.installed.contains(where: { $0.id == selectedID && $0.package.bytes == item.package.bytes }) else {
+                            throw PluginBrowserError.staleQueue
+                        }
                 }
             }
             if !requests.isEmpty {
@@ -287,23 +289,24 @@ final class PluginBrowserModel {
         }
     }
 
-    nonisolated private static func validatedRequests(_ entries: [PluginQueuedPackage]) throws -> [InstallationRequest] {
+    private nonisolated static func validatedRequests(_ entries: [PluginQueuedPackage]) throws -> [InstallationRequest] {
         guard !entries.isEmpty, entries.count <= Limits.revisions,
               Set(entries.map(\.id)).count == entries.count else { throw InstallationError.duplicateFamily }
         return try entries.compactMap { item in
             try Task.checkCancellation()
             switch item.operation {
-            case .get:
-                guard let snapshot = item.snapshot, let generation = item.sourceGeneration,
-                      let entry = snapshot.index.plugins.first(where: { $0.id == item.package.manifest.id }) else {
-                    throw AutomationError.metadataMismatch
-                }
-                let checked = try PluginPackage.validate(item.package.bytes, against: entry)
-                guard checked == item.package else { throw AutomationError.metadataMismatch }
-                return InstallationRequest(package: checked, snapshot: snapshot, expectedSourceGeneration: generation, operation: .add)
-            case .reinstall:
-                guard try PluginPackage.validate(item.package.bytes) == item.package else { throw AutomationError.invalidManifest }
-                return nil // Reinstall is validated against the exact selected bytes at the final state read.
+                case .get:
+                    guard let snapshot = item.snapshot, let generation = item.sourceGeneration,
+                          let entry = snapshot.index.plugins.first(where: { $0.id == item.package.manifest.id })
+                    else {
+                        throw AutomationError.metadataMismatch
+                    }
+                    let checked = try PluginPackage.validate(item.package.bytes, against: entry)
+                    guard checked == item.package else { throw AutomationError.metadataMismatch }
+                    return InstallationRequest(package: checked, snapshot: snapshot, expectedSourceGeneration: generation, operation: .add)
+                case .reinstall:
+                    guard try PluginPackage.validate(item.package.bytes) == item.package else { throw AutomationError.invalidManifest }
+                    return nil // Reinstall is validated against the exact selected bytes at the final state read.
             }
         }
     }
@@ -317,7 +320,8 @@ final class PluginBrowserModel {
             guard current.installed.contains(where: { $0.id == revision.id && $0.package.bytes == revision.package.bytes }),
                   let snapshot = record.snapshot,
                   let entry = snapshot.index.plugins.first(where: { $0.id == revision.package.manifest.id }),
-                  case .available = PluginUpdateComparison.compare(installed: revision, published: entry, repository: record.url) else {
+                  case .available = PluginUpdateComparison.compare(installed: revision, published: entry, repository: record.url)
+            else {
                 throw PluginBrowserError.updateUnavailable
             }
             let package = try await fetchPackage(entry: entry, record: record)
@@ -340,7 +344,7 @@ final class PluginBrowserModel {
                       approval.expectedGrantGeneration == candidate.expectedGrantGeneration else { throw InstallationError.approvalRequired }
             }
             _ = try await controller.commitInstallationUpdate(candidate.request, baseRevisionID: candidate.baseRevision.id,
-                                                               expectedSelectionGeneration: candidate.expectedSelectionGeneration, approval: approval)
+                                                              expectedSelectionGeneration: candidate.expectedSelectionGeneration, approval: approval)
             return true
         } catch { updateError = error; return false }
     }
@@ -376,7 +380,7 @@ final class PluginBrowserModel {
 
     func installedPackages(query: String = "") -> [InstalledRevision] {
         controller.scripts.filter { Self.matches(query, name: $0.package.manifest.name,
-                                                author: $0.package.manifest.author, summary: $0.package.manifest.summary) }
+                                                 author: $0.package.manifest.author, summary: $0.package.manifest.summary) }
     }
 
     func selectedRevision(for family: PluginBrowserFamilyID) -> InstalledRevision? {

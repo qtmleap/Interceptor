@@ -165,7 +165,8 @@ final class CatalogDetailModel {
             manifest: .init(id: manifestID, schemaVersion: schemaVersion, name: name, version: version, author: author,
                             summary: summary, category: category, publishedAt: publishedAt, targetHosts: targetHosts),
             source: source, sourceFiles: files, manifestJSON: manifestJSON, rulesByFile: rules,
-            sourceFileNames: sourceFileNames, isComplete: true)
+            sourceFileNames: sourceFileNames, isComplete: true,
+        )
     }
 }
 
@@ -204,22 +205,20 @@ struct PackageCatalogStoredRule: Codable {
     init(_ rule: PackageCatalogRule) {
         hook = rule.hook; hosts = rule.hosts; methods = rule.methods
         switch rule.path {
-        case .exact(let v)?: pathKind = "exact"; pathValue = v
-        case .prefix(let v)?: pathKind = "prefix"; pathValue = v
-        case nil: break
+            case let .exact(v)?: pathKind = "exact"; pathValue = v
+            case let .prefix(v)?: pathKind = "prefix"; pathValue = v
+            case nil: break
         }
         statusLower = rule.status?.lowerBound; statusUpper = rule.status?.upperBound
     }
 
     var rule: PackageCatalogRule {
-        let path: PluginSubscription.PathMatch?
-        switch (pathKind, pathValue) {
-        case ("exact"?, let v?): path = .exact(v)
-        case ("prefix"?, let v?): path = .prefix(v)
-        default: path = nil
+        let path: PluginSubscription.PathMatch? = switch (pathKind, pathValue) {
+            case let ("exact"?, v?): .exact(v)
+            case let ("prefix"?, v?): .prefix(v)
+            default: nil
         }
-        let status: ClosedRange<Int>?
-        if let lo = statusLower, let hi = statusUpper, lo <= hi { status = lo ... hi } else { status = nil }
+        let status: ClosedRange<Int>? = if let lo = statusLower, let hi = statusUpper, lo <= hi { lo ... hi } else { nil }
         return PackageCatalogRule(hook: hook, hosts: hosts, methods: methods, path: path, status: status)
     }
 }
@@ -252,7 +251,7 @@ enum PackageCatalogKeys {
     static func selectedInstalled(_ installed: [InstalledRevision]) -> [String: InstalledRevision] {
         var result: [String: InstalledRevision] = [:]
         for revision in installed {
-            guard case .repository(let url, _) = revision.provenance.origin else { continue }
+            guard case let .repository(url, _) = revision.provenance.origin else { continue }
             let family = family(source: url.canonical, id: revision.package.manifest.id)
             if result[family] == nil { result[family] = revision }
         }
@@ -283,5 +282,4 @@ enum PackageCatalogText {
         guard let manifest = installed?.package.manifest else { return (entry.name, entry.version, entry.author, entry.summary) }
         return (manifest.name, manifest.version, manifest.author, manifest.summary)
     }
-
 }

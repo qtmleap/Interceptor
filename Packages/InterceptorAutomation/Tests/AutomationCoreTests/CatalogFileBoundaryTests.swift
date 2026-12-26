@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class CatalogFileBoundaryTests: XCTestCase {
     private var directory: URL!
@@ -8,6 +8,7 @@ final class CatalogFileBoundaryTests: XCTestCase {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("InterceptorCatalogBoundary-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
+
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
 
     func testCatalogSymlinkIsRejectedAndTargetPreserved() throws {

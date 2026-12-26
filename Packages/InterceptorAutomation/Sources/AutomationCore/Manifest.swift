@@ -7,6 +7,7 @@ public struct PluginSubscription: Equatable, Sendable {
         public var isResponse: Bool { self == .responseHeaders || self == .responseCompleted }
         public var isHeadersPhase: Bool { self == .requestHeaders || self == .responseHeaders }
     }
+
     public enum PathMatch: Equatable, Sendable { case exact(String), prefix(String) }
     public let phase: Phase
     public let hosts: [String]
@@ -54,13 +55,13 @@ public struct PluginManifest: Equatable, Sendable {
 
     init(validating v: JSONValue) throws {
         let bad = AutomationError.invalidManifest
-        guard case .object(let raw) = v, case .integer(let version2)? = raw["schemaVersion"], version2 == 1 || version2 == 2 else { throw bad }
+        guard case let .object(raw) = v, case let .integer(version2)? = raw["schemaVersion"], version2 == 1 || version2 == 2 else { throw bad }
         let isV2 = version2 == 2
         let f = try JSONFields(v, required: isV2
-                               ? ["schemaVersion", "id", "name", "version", "matches", "read", "write", "endpointBindings", "settings"]
-                               : ["schemaVersion", "id", "name", "version", "subscriptions", "read", "endpointBindings", "settings"],
-                               optional: isV2 ? ["author", "summary", "category", "publishedAt", "outbound"]
-                                              : ["author", "summary", "category", "publishedAt"], error: bad)
+            ? ["schemaVersion", "id", "name", "version", "matches", "read", "write", "endpointBindings", "settings"]
+            : ["schemaVersion", "id", "name", "version", "subscriptions", "read", "endpointBindings", "settings"],
+            optional: isV2 ? ["author", "summary", "category", "publishedAt", "outbound"]
+                : ["author", "summary", "category", "publishedAt"], error: bad)
         let name = try f.string("name"), version = try f.string("version")
         guard Text.isDisplayName(name) else { throw bad }
         _ = try SemVer(parsing: version)
@@ -71,17 +72,17 @@ public struct PluginManifest: Equatable, Sendable {
         let read: PluginReadDeclaration
         if isV2 {
             let rawMatches = try f.array("matches")
-            guard (1...16).contains(rawMatches.count) else { throw bad }
+            guard (1 ... 16).contains(rawMatches.count) else { throw bad }
             matches = try rawMatches.map { try PluginMatch(validating: $0) }
-            read = try PluginManifest.readDeclaration(try f.value("read"), allowJSON: true)
-            let w = try JSONFields(try f.value("write"), required: ["requestBody", "responseBody"], error: bad)
+            read = try PluginManifest.readDeclaration(f.value("read"), allowJSON: true)
+            let w = try JSONFields(f.value("write"), required: ["requestBody", "responseBody"], error: bad)
             writeRequest = try w.bool("requestBody")
             writeResponse = try w.bool("responseBody")
         } else {
             let subsRaw = try f.array("subscriptions")
-            guard (1...8).contains(subsRaw.count) else { throw bad }
+            guard (1 ... 8).contains(subsRaw.count) else { throw bad }
             subs = try subsRaw.map(PluginManifest.subscription)
-            read = try PluginManifest.readDeclaration(try f.value("read"), allowJSON: false)
+            read = try PluginManifest.readDeclaration(f.value("read"), allowJSON: false)
             if subs.contains(where: \.phase.isHeadersPhase), read.body != .none { throw bad }
         }
 
@@ -113,7 +114,7 @@ public struct PluginManifest: Equatable, Sendable {
 
         var publishedAt: Date?
         if f.has("publishedAt") {
-            guard let d = DateCodec.parse(try f.string("publishedAt")) else { throw bad }
+            guard let d = try DateCodec.parse(f.string("publishedAt")) else { throw bad }
             publishedAt = d
         }
 
@@ -144,35 +145,35 @@ public struct PluginManifest: Equatable, Sendable {
     private static func subscription(_ v: JSONValue) throws -> PluginSubscription {
         let bad = AutomationError.invalidManifest
         let f = try JSONFields(v, required: ["phase", "match"], error: bad)
-        guard let phase = PluginSubscription.Phase(rawValue: try f.string("phase")) else { throw bad }
-        let m = try JSONFields(try f.value("match"), required: ["hosts"], optional: ["methods", "path", "status"], error: bad)
+        guard let phase = try PluginSubscription.Phase(rawValue: f.string("phase")) else { throw bad }
+        let m = try JSONFields(f.value("match"), required: ["hosts"], optional: ["methods", "path", "status"], error: bad)
         let hosts = try m.strings("hosts")
-        guard (1...32).contains(hosts.count), Set(hosts).count == hosts.count, hosts.allSatisfy(isMatchHost) else { throw bad }
+        guard (1 ... 32).contains(hosts.count), Set(hosts).count == hosts.count, hosts.allSatisfy(isMatchHost) else { throw bad }
         var methods: [String]?
         if m.has("methods") {
             let ms = try m.strings("methods")
-            guard (1...16).contains(ms.count), Set(ms).count == ms.count,
+            guard (1 ... 16).contains(ms.count), Set(ms).count == ms.count,
                   ms.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16 && $0.utf8.allSatisfy { $0 >= 0x41 && $0 <= 0x5A } }) else { throw bad }
             methods = ms
         }
         var path: PluginSubscription.PathMatch?
         if m.has("path") {
-            let p = try JSONFields(try m.value("path"), required: ["kind", "value"], error: bad)
+            let p = try JSONFields(m.value("path"), required: ["kind", "value"], error: bad)
             let value = try p.string("value")
             guard isEncodedPath(value) else { throw bad }
             switch try p.string("kind") {
-            case "exact": path = .exact(value)
-            case "prefix": path = .prefix(value)
-            default: throw bad
+                case "exact": path = .exact(value)
+                case "prefix": path = .prefix(value)
+                default: throw bad
             }
         }
         var status: ClosedRange<Int>?
         if m.has("status") {
             guard phase.isResponse else { throw bad }
-            let s = try JSONFields(try m.value("status"), required: ["min", "max"], error: bad)
+            let s = try JSONFields(m.value("status"), required: ["min", "max"], error: bad)
             let lo = try s.int("min"), hi = try s.int("max")
-            guard (100...599).contains(lo), (100...599).contains(hi), lo <= hi else { throw bad }
-            status = Int(lo)...Int(hi)
+            guard (100 ... 599).contains(lo), (100 ... 599).contains(hi), lo <= hi else { throw bad }
+            status = Int(lo) ... Int(hi)
         }
         return PluginSubscription(phase: phase, hosts: hosts, methods: methods, path: path, status: status)
     }
@@ -188,18 +189,18 @@ public struct PluginManifest: Equatable, Sendable {
         guard keys.count <= 32, Set(keys).count == keys.count,
               keys.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 && !$0.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F } }) else { throw bad }
 
-        let b = try JSONFields(try f.value("body"), required: ["mode"], optional: ["pointers"], error: bad)
+        let b = try JSONFields(f.value("body"), required: ["mode"], optional: ["pointers"], error: bad)
         let body: PluginReadDeclaration.Body
         switch try b.string("mode") {
-        case "none": guard !b.has("pointers") else { throw bad }; body = .none
-        case "raw": guard !allowJSON, !b.has("pointers") else { throw bad }; body = .raw
-        case "json": guard allowJSON, !b.has("pointers") else { throw bad }; body = .json
-        case "jsonPointers":
-            guard !allowJSON else { throw bad }
-            let ps = try b.strings("pointers")
-            guard (1...32).contains(ps.count), Set(ps).count == ps.count, ps.allSatisfy(isJSONPointer) else { throw bad }
-            body = .jsonPointers(ps)
-        default: throw bad
+            case "none": guard !b.has("pointers") else { throw bad }; body = .none
+            case "raw": guard !allowJSON, !b.has("pointers") else { throw bad }; body = .raw
+            case "json": guard allowJSON, !b.has("pointers") else { throw bad }; body = .json
+            case "jsonPointers":
+                guard !allowJSON else { throw bad }
+                let ps = try b.strings("pointers")
+                guard (1 ... 32).contains(ps.count), Set(ps).count == ps.count, ps.allSatisfy(isJSONPointer) else { throw bad }
+                body = .jsonPointers(ps)
+            default: throw bad
         }
         return PluginReadDeclaration(metadata: metadata, headers: headers, queryKeys: keys, body: body)
     }

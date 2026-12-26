@@ -1,6 +1,6 @@
-import XCTest
 import AutomationCore
 @testable import AutomationRuntime
+import XCTest
 
 /// `Interceptor.send` HTTP intent collection through the real shared C runtime (`qjs_run_v2`).
 final class OutboundRuntimeTests: XCTestCase, @unchecked Sendable {
@@ -148,9 +148,11 @@ final class OutboundRuntimeTests: XCTestCase, @unchecked Sendable {
     private func accepts(_ outbound: String, line: UInt = #line) async {
         do { _ = try await run("", manifest: manifest(outbound: outbound)) } catch { XCTFail("rejected \(outbound): \(error)", line: line) }
     }
+
     private func rejects(_ outbound: String, line: UInt = #line) async {
         await expectError(.invalidInput, "", manifest: manifest(outbound: outbound), line: line)
     }
+
     private func decl(url: String = "https://api.example.com/v1/profile", headers: String = #"["authorization"]"#, method: String = "GET", extra: String = "") -> String {
         #"{"profile":{"url":"\#(url)","method":"\#(method)","headers":\#(headers)\#(extra)}}"#
     }
@@ -189,9 +191,9 @@ final class OutboundRuntimeTests: XCTestCase, @unchecked Sendable {
         await rejects("null")
         await rejects(#"{"1bad":{"url":"https://api.example.com/","method":"GET","headers":[]}}"#)
         await rejects(#"{"a-b":{"url":"https://api.example.com/","method":"GET","headers":[]}}"#)
-        let five = (1...5).map { #""b\#($0)":{"url":"https://api.example.com/","method":"GET","headers":[]}"# }.joined(separator: ",")
+        let five = (1 ... 5).map { #""b\#($0)":{"url":"https://api.example.com/","method":"GET","headers":[]}"# }.joined(separator: ",")
         await rejects("{\(five)}")
-        let four = (1...4).map { #""b\#($0)":{"url":"https://api.example.com/","method":"GET","headers":[]}"# }.joined(separator: ",")
+        let four = (1 ... 4).map { #""b\#($0)":{"url":"https://api.example.com/","method":"GET","headers":[]}"# }.joined(separator: ",")
         await accepts("{\(four)}")
         await rejects(decl(url: "https://api.example.com/", headers: #"["a","b","c","d","e","f","g","h","i"]"#))
         await rejects(decl(headers: #"["authorization","authorization"]"#))

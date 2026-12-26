@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import CryptoKit
 import XCTest
-@testable import AutomationCore
 
 final class StoreTests: AutomationTestCase {
     private func accepted(_ st: AutomationStore, _ s: VerifiedSnapshot) async throws -> UUID {
@@ -29,7 +29,7 @@ final class StoreTests: AutomationTestCase {
         do { _ = try await st.accept(snap(indexJSON(sequence: 2), key: k1), acknowledgeUnverified: false, now: now); XCTFail() }
         catch { XCTAssertEqual(error as? AutomationError, .acknowledgmentRequired) }
         let r = try await st.accept(snap(indexJSON(sequence: 2), key: k1), acknowledgeUnverified: true, now: now)
-        XCTAssertEqual(r.trust, .signedUnverified(PublicKeyFingerprint(rawKey: k1.publicKey.rawRepresentation)!))
+        XCTAssertEqual(r.trust, try .signedUnverified(XCTUnwrap(PublicKeyFingerprint(rawKey: k1.publicKey.rawRepresentation))))
         // unsigned refresh stays allowed without ack
         st = AutomationStore(fileURL: tempFile())
         _ = try await accepted(st, snap(indexJSON(sequence: 1)))
@@ -52,7 +52,7 @@ final class StoreTests: AutomationTestCase {
         let fingerprint = Digest.sha256Hex(key.publicKey.rawRepresentation)
         let good = AutomationStore(fileURL: tempFile())
         let record = try await good.acceptAndPin(snapshot, fingerprint: fingerprint, now: now)
-        guard case .pinned(let pinned) = record.trust else { return XCTFail("verified add must persist the pin") }
+        guard case let .pinned(pinned) = record.trust else { return XCTFail("verified add must persist the pin") }
         XCTAssertEqual(pinned.hex, fingerprint)
         let loaded = try await good.load()
         XCTAssertEqual(loaded.record(for: snapshot.url)?.trust, record.trust)
@@ -68,7 +68,7 @@ final class StoreTests: AutomationTestCase {
 
     func testPinnedRefreshPreservesPin() async throws {
         let k = Curve25519.Signing.PrivateKey(), st = AutomationStore(fileURL: tempFile())
-        let fp = PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!
+        let fp = try XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation))
         _ = try await accepted(st, snap(indexJSON(sequence: 1), key: k))
         _ = try await st.pin(url(), fingerprint: fp.hex.uppercased())
         let r = try await st.accept(snap(indexJSON(sequence: 2), key: k), acknowledgeUnverified: false, now: now)
@@ -83,7 +83,7 @@ final class StoreTests: AutomationTestCase {
         let k = Curve25519.Signing.PrivateKey()
         let st2 = AutomationStore(fileURL: tempFile())
         _ = try await accepted(st2, snap(indexJSON(), key: k))
-        let hex = PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!.hex
+        let hex = try XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)?.hex)
         for bad in [String(hex.dropLast()), hex + "0", " " + hex, ""] {
             do { _ = try await st2.pin(url(), fingerprint: bad); XCTFail(bad) }
             catch { XCTAssertEqual(error as? AutomationError, .fingerprintMismatch) }
@@ -101,7 +101,7 @@ final class StoreTests: AutomationTestCase {
 
     func testRemoveThenReaddRequiresAckKeepsPinAndHighWater() async throws {
         let k = Curve25519.Signing.PrivateKey(), st = AutomationStore(fileURL: tempFile())
-        let fp = PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!
+        let fp = try XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation))
         _ = try await accepted(st, snap(indexJSON(sequence: 4), key: k))
         _ = try await st.pin(url(), fingerprint: fp.hex)
         try await st.remove(url())
@@ -147,7 +147,7 @@ final class StoreTests: AutomationTestCase {
 
     func testRepositoryCountCap() async throws {
         let st = AutomationStore(fileURL: tempFile())
-        for i in 0..<Limits.repositories {
+        for i in 0 ..< Limits.repositories {
             let u = try RepositoryURL(parsing: "https://h\(i).example.com/")
             _ = try await st.accept(RepositoryEnvelope.verify(envelope: envelope(indexJSON()), url: u, now: now), acknowledgeUnverified: true, now: now)
         }
@@ -162,7 +162,7 @@ final class StoreTests: AutomationTestCase {
 
     private func setup(_ st: AutomationStore, pkg: Data = packageBytes(), sequence: Int = 1) async throws -> (VerifiedSnapshot, UUID) {
         let s = try snap(indexJSON(sequence: sequence, pkg: pkg))
-        return (s, try await accepted(st, s))
+        return try await (s, accepted(st, s))
     }
 
     func testInstallIdempotentAndDisabled() async throws {
@@ -183,7 +183,7 @@ final class StoreTests: AutomationTestCase {
         let s = try snap(indexJSON(pkg: pkg), key: k)
         let g = try await accepted(st, s)
         let p = try PluginPackage.validate(pkg, against: s.index.plugins[0])
-        _ = try await st.pin(url(), fingerprint: PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!.hex)
+        _ = try await st.pin(url(), fingerprint: XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)?.hex))
         do { _ = try await st.install(p, from: s, expectedGeneration: g, now: now); XCTFail("after pin") }
         catch { XCTAssertEqual(error as? AutomationError, .staleGeneration) }
         let g2 = try await st.accept(s, acknowledgeUnverified: false, now: now).generation
@@ -197,7 +197,7 @@ final class StoreTests: AutomationTestCase {
     func testInstallRejectsSnapshotNotTheAcceptedOne() async throws {
         let pkg = packageBytes(), st = AutomationStore(fileURL: tempFile())
         let (s, g) = try await setup(st, pkg: pkg)
-        let forged = try snap(indexJSON(pkg: pkg, extra: ""), at: now)   // identical content => same snapshot
+        let forged = try snap(indexJSON(pkg: pkg, extra: ""), at: now) // identical content => same snapshot
         XCTAssertEqual(forged, s)
         let other = try snap(indexJSON(sequence: 2, pkg: pkg))
         let p = try PluginPackage.validate(pkg, against: s.index.plugins[0])
@@ -259,11 +259,11 @@ final class StoreTests: AutomationTestCase {
         XCTAssertEqual(edited.package.manifest, parent.package.manifest)
         XCTAssertEqual(edited.provenance.origin, .localEdit(parent: parent.package.revision))
         XCTAssertNil(edited.provenance.trustAtImport)
-        XCTAssertEqual(edited.package.bytes, try JSONValue.object(["manifest": parent.package.manifest.json, "source": .string(try XCTUnwrap(edited.package.source))]).data())
+        XCTAssertEqual(edited.package.bytes, try JSONValue.object(["manifest": parent.package.manifest.json, "source": .string(XCTUnwrap(edited.package.source))]).data())
         XCTAssertNoThrow(try PluginPackage.validate(edited.package.bytes))
         let c = await st.catalog()
         XCTAssertEqual(c.revisions.count, 2)
-        do { _ = try await st.editSource(of: parent.id, to: try XCTUnwrap(parent.package.source)); XCTFail() }
+        do { _ = try await st.editSource(of: parent.id, to: XCTUnwrap(parent.package.source)); XCTFail() }
         catch { XCTAssertEqual(error as? AutomationError, .noChange) }
         do { _ = try await st.editSource(of: "nope", to: "x"); XCTFail() }
         catch { XCTAssertEqual(error as? AutomationError, .unknownRevision) }
@@ -273,7 +273,7 @@ final class StoreTests: AutomationTestCase {
         let k = Curve25519.Signing.PrivateKey(), pkg = packageBytes(), st = AutomationStore(fileURL: tempFile())
         let s = try snap(indexJSON(pkg: pkg), key: k)
         let g = try await accepted(st, s)
-        _ = try await st.pin(url(), fingerprint: PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!.hex)
+        _ = try await st.pin(url(), fingerprint: XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)?.hex))
         let g2 = try await st.accept(s, acknowledgeUnverified: false, now: now).generation
         _ = g
         let rev = try await st.install(PluginPackage.validate(pkg, against: s.index.plugins[0]), from: s, expectedGeneration: g2, now: now)
@@ -296,7 +296,7 @@ final class StoreTests: AutomationTestCase {
 
     func testRevisionCountAndByteCaps() async throws {
         let st = AutomationStore(fileURL: tempFile())
-        for i in 0..<Limits.revisions { _ = try await st.importLocal(packageBytes(source: "// \(i)")) }
+        for i in 0 ..< Limits.revisions { _ = try await st.importLocal(packageBytes(source: "// \(i)")) }
         do { _ = try await st.importLocal(packageBytes(source: "// over")); XCTFail() }
         catch { XCTAssertEqual(error as? AutomationError, .limitExceeded) }
         let c = await st.catalog()
@@ -387,7 +387,7 @@ final class StoreTests: AutomationTestCase {
 
     func testBackupExclusionAfterEachReplace() async throws {
         let f = tempFile(), st = AutomationStore(fileURL: f)
-        for i in 0..<3 {
+        for i in 0 ..< 3 {
             _ = try await st.importLocal(packageBytes(source: "// \(i)"))
             let values = try f.resourceValues(forKeys: [.isExcludedFromBackupKey])
             XCTAssertEqual(values.isExcludedFromBackup, true, "after write \(i)")

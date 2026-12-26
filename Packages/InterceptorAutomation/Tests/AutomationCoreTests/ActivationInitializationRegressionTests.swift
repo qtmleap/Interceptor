@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 /// The independent marker survives loss of the shared document, not simultaneous loss of both
 /// authorities or restoration of an older valid v2 document.
@@ -10,6 +10,7 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
     private func coordinator(_ catalog: URL) -> InstallationCoordinator {
         InstallationCoordinator(catalogURL: catalog, activationURL: shared(catalog))
     }
+
     private func package(_ source: String = "// original") throws -> PluginPackage {
         try PluginPackage.validate(Data("""
         {"manifest":{"schemaVersion":2,"id":"\(pluginID.uuidString)","name":"P","version":"1.0.0",
@@ -18,6 +19,7 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
         "write":{"requestBody":false,"responseBody":false},"endpointBindings":[],"settings":{}},"sourceFiles":{"a.js":"\(source)"}}
         """.utf8))
     }
+
     private func legacy(_ file: URL, enabled: Bool = true) async throws -> (PluginPackage, InstalledRevision) {
         let p = try package(), store = AutomationStore(fileURL: file)
         let revision = try await store.importLocal(p.bytes)
@@ -30,6 +32,7 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
         }
         return (p, revision)
     }
+
     private func assertReadersReject(_ file: URL, store: PluginActivationStore) async {
         XCTAssertThrowsError(try coordinator(file).state())
         XCTAssertThrowsError(try ActivationDocument.read(CatalogFile(url: shared(file))))
@@ -52,13 +55,13 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
         let f = tempFile(), c = coordinator(f), p = try package()
         let installed = try c.importLocal(p.bytes, expectedSelectionGeneration: c.state().selectionGeneration)
         let failing = InstallationCoordinator(catalogURL: f, activationURL: shared(f),
-            catalogWriter: { try $0.replace(with: $1) }, activationWriter: { _, _ in throw AutomationError.saveFailed })
+                                              catalogWriter: { try $0.replace(with: $1) }, activationWriter: { _, _ in throw AutomationError.saveFailed })
         XCTAssertThrowsError(try failing.importLocal(package("// staged").bytes,
-            operation: .reinstall(selectedRevisionID: installed.installed[0].id),
-            expectedSelectionGeneration: installed.selectionGeneration))
+                                                     operation: .reinstall(selectedRevisionID: installed.installed[0].id),
+                                                     expectedSelectionGeneration: installed.selectionGeneration))
         // Use a different family so validation reaches staging rather than rejecting a changed reinstall.
         let second = try PluginPackage.validate(Data(String(decoding: p.bytes, as: UTF8.self)
-            .replacingOccurrences(of: pluginID.uuidString, with: UUID().uuidString).utf8))
+                .replacingOccurrences(of: pluginID.uuidString, with: UUID().uuidString).utf8))
         XCTAssertThrowsError(try failing.importLocal(second.bytes, expectedSelectionGeneration: installed.selectionGeneration))
         XCTAssertEqual(try c.state().catalog.revisions.count, 2)
         XCTAssertEqual(try c.state().installed, installed.installed)
@@ -90,15 +93,15 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
             let m = marker(f)
             if FileManager.default.fileExists(atPath: m.path) { try FileManager.default.removeItem(at: m) }
             switch kind {
-            case "malformed": try Data("{}".utf8).write(to: m)
-            case "unknownField": try Data("{\"version\":1,\"extra\":true}".utf8).write(to: m)
-            case "unknownVersion": try Data("{\"version\":2}".utf8).write(to: m)
-            case "oversized": try Data(repeating: 32, count: 4097).write(to: m)
-            case "directory": try FileManager.default.createDirectory(at: m, withIntermediateDirectories: false)
-            default:
-                let target = m.appendingPathExtension("target")
-                if kind == "symlink" { try Data("{\"version\":1}".utf8).write(to: target) }
-                try FileManager.default.createSymbolicLink(at: m, withDestinationURL: target)
+                case "malformed": try Data("{}".utf8).write(to: m)
+                case "unknownField": try Data("{\"version\":1,\"extra\":true}".utf8).write(to: m)
+                case "unknownVersion": try Data("{\"version\":2}".utf8).write(to: m)
+                case "oversized": try Data(repeating: 32, count: 4097).write(to: m)
+                case "directory": try FileManager.default.createDirectory(at: m, withIntermediateDirectories: false)
+                default:
+                    let target = m.appendingPathExtension("target")
+                    if kind == "symlink" { try Data("{\"version\":1}".utf8).write(to: target) }
+                    try FileManager.default.createSymbolicLink(at: m, withDestinationURL: target)
             }
             await assertReadersReject(f, store: store)
             let after = await store.validationCount
@@ -123,10 +126,10 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
         let f = tempFile(), (p, revision) = try await legacy(f), c = coordinator(f)
         let before = try c.state(), bytes = try Data(contentsOf: shared(f))
         let noWrites = InstallationCoordinator(catalogURL: f, activationURL: shared(f),
-            catalogWriter: { _, _ in XCTFail("Exact reinstall must not stage") },
-            activationWriter: { _, _ in XCTFail("Exact reinstall must not migrate") })
+                                               catalogWriter: { _, _ in XCTFail("Exact reinstall must not stage") },
+                                               activationWriter: { _, _ in XCTFail("Exact reinstall must not migrate") })
         XCTAssertEqual(try noWrites.importLocal(p.bytes, operation: .reinstall(selectedRevisionID: revision.id),
-            expectedSelectionGeneration: before.selectionGeneration), before)
+                                                expectedSelectionGeneration: before.selectionGeneration), before)
         XCTAssertEqual(try Data(contentsOf: shared(f)), bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker(f).path))
     }
@@ -135,14 +138,14 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
         let f = tempFile(), (_, revision) = try await legacy(f), c = coordinator(f)
         let before = try c.state(), catalogBytes = try Data(contentsOf: f), m = marker(f)
         let failing = InstallationCoordinator(catalogURL: f, activationURL: shared(f),
-            catalogWriter: { _, _ in XCTFail("No staging before durable marker"); throw AutomationError.saveFailed },
-            activationWriter: { file, bytes in
-                // Sabotage only marker publication after the unchanged v2 barrier was written.
-                try file.replace(with: bytes)
-                try FileManager.default.createDirectory(at: m, withIntermediateDirectories: false)
-            })
+                                              catalogWriter: { _, _ in XCTFail("No staging before durable marker"); throw AutomationError.saveFailed },
+                                              activationWriter: { file, bytes in
+                                                  // Sabotage only marker publication after the unchanged v2 barrier was written.
+                                                  try file.replace(with: bytes)
+                                                  try FileManager.default.createDirectory(at: m, withIntermediateDirectories: false)
+                                              })
         let other = try PluginPackage.validate(Data(String(decoding: package("// new").bytes, as: UTF8.self)
-            .replacingOccurrences(of: pluginID.uuidString, with: UUID().uuidString).utf8))
+                .replacingOccurrences(of: pluginID.uuidString, with: UUID().uuidString).utf8))
         XCTAssertThrowsError(try failing.importLocal(other.bytes, expectedSelectionGeneration: before.selectionGeneration))
         XCTAssertEqual(try Data(contentsOf: f), catalogBytes)
         let barrier = try ActivationDocument.decode(Data(contentsOf: shared(f)))
@@ -158,13 +161,13 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
             let before = try c.state(), catalogBytes = try Data(contentsOf: f)
             let observed = InitializationWrites()
             let transaction = InstallationCoordinator(catalogURL: f, activationURL: shared(f),
-                catalogWriter: { _, _ in XCTFail("Grant/delete must not stage catalog history") },
-                activationWriter: { file, bytes in try observed.write(file, bytes) })
+                                                      catalogWriter: { _, _ in XCTFail("Grant/delete must not stage catalog history") },
+                                                      activationWriter: { file, bytes in try observed.write(file, bytes) })
             if deleting {
                 _ = try transaction.delete(revisionID: revision.id, expectedSelectionGeneration: before.selectionGeneration)
             } else {
                 _ = try transaction.activate(revisionID: revision.id, expectedSelectionGeneration: before.selectionGeneration,
-                    approval: .init(packageBytes: p.bytes, expectedGrantGeneration: before.activation.generation), captureConsent: { true })
+                                             approval: .init(packageBytes: p.bytes, expectedGrantGeneration: before.activation.generation), captureConsent: { true })
             }
             let writes = observed.bytes
             XCTAssertEqual(writes.count, 2, "Unchanged v2 barrier precedes final logical publication")
@@ -188,9 +191,9 @@ final class ActivationInitializationRegressionTests: AutomationTestCase {
             let store = PluginActivationStore(fileURL: shared(f)), before = try await store.snapshot()
             XCTAssertFalse(FileManager.default.fileExists(atPath: m.path), "A read never repairs the marker")
             switch operation {
-            case "activate": _ = try await store.activate(p, revisionID: state.installed[0].id, expectedGeneration: before.generation)
-            case "revoke": _ = try await store.revoke(revisionID: state.installed[0].id)
-            default: _ = try await store.revokeAll()
+                case "activate": _ = try await store.activate(p, revisionID: state.installed[0].id, expectedGeneration: before.generation)
+                case "revoke": _ = try await store.revoke(revisionID: state.installed[0].id)
+                default: _ = try await store.revokeAll()
             }
             XCTAssertTrue(FileManager.default.fileExists(atPath: m.path))
             try FileManager.default.removeItem(at: shared(f))

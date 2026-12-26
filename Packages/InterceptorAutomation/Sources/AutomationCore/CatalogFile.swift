@@ -36,7 +36,7 @@ struct CatalogFile: Sendable {
 
     /// Checks the open file before allocation, and also caps reads if it grows after fstat.
     func read(maximumBytes: Int = Limits.catalogBytes) throws -> Data? {
-        guard (0...Limits.catalogBytes).contains(maximumBytes) else { throw AutomationError.corruptStore }
+        guard (0 ... Limits.catalogBytes).contains(maximumBytes) else { throw AutomationError.corruptStore }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
