@@ -4,17 +4,30 @@ import SwiftUI
 
 /// Starting and stopping the tunnel: every control goes through here.
 extension Tuberose {
-    func startVPNTunnel() async throws {
+    /// `shouldStart` is asked once the VPN configuration is ready, right before the start.
+    /// Throws `CancellationError` when it says no.
+    func startVPNTunnel(shouldStart: (@MainActor @Sendable () -> Bool)? = nil) async throws {
         try requireConsent()
         guard store.loadError == nil else { throw CaptureHostList.HostError.unavailable }
         // Validate before Mudmouth generates the certificate.
         let targets = try CaptureHostList.enabledTargets(in: options)
         lastDisconnectError = nil
-        if let connect {
-            try await connect()
-        } else {
-            try await mudmouth.startVPNTunnel(options: targets)
+        // A declined start returns like a successful one, so the answer is noted on the way.
+        var isCalledOff = false
+        var decide: (@MainActor @Sendable () -> Bool)?
+        if let shouldStart {
+            decide = {
+                let isAllowed = shouldStart()
+                isCalledOff = !isAllowed
+                return isAllowed
+            }
         }
+        if let connect {
+            try await connect(decide)
+        } else {
+            try await mudmouth.startVPNTunnel(options: targets, shouldStart: decide)
+        }
+        guard !isCalledOff else { throw CancellationError() }
         isExpectingCapture = true
         lastConnectionError = nil
     }
@@ -111,17 +124,25 @@ extension Tuberose {
         defer { isUpdatingConnection = false }
         // Read again: at launch the observed status may not be loaded yet.
         let status = await vpn.current()
-        guard generation == autoConnectGeneration, activateOnForeground, isConsentGranted,
-              !isStorageRecoveryActive(), !status.isCaptureRunning, status != .disconnecting,
-              // Checked last and right before the start. One settled during the wait still calls it off.
-              !reportingPendingRevocation(), revocationStamp == pendingRevocations.recordStamp else { return }
+        guard !status.isCaptureRunning, status != .disconnecting,
+              isAutoConnectAllowed(generation: generation, revocationStamp: revocationStamp) else { return }
         await reportingConnectionFailure {
             if let override {
                 try await override()
             } else {
-                try await self.startVPNTunnel()
+                // The start waits too, so it asks again at the last moment.
+                try await self.startVPNTunnel {
+                    self.isAutoConnectAllowed(generation: generation, revocationStamp: revocationStamp)
+                }
             }
         }
+    }
+
+    /// Whether a start nobody asked for may still go ahead, compared with what was true before the first wait.
+    private func isAutoConnectAllowed(generation: Int, revocationStamp: String?) -> Bool {
+        generation == autoConnectGeneration && activateOnForeground && isConsentGranted && !isStorageRecoveryActive()
+            // Checked last, as it publishes why. One settled during the wait still calls it off.
+            && !reportingPendingRevocation() && revocationStamp == pendingRevocations.recordStamp
     }
 
     /// A plugin the user revoked may still hold its grant, so nothing reconnects on its own.

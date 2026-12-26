@@ -244,6 +244,7 @@ final class TuberoseFixture {
         consentStore: UserDefaults? = nil, observeLifecycle: Bool = false,
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false }, vpnSource: VPNStatusSource? = nil,
+        connect: VPNStart? = nil,
     ) -> Tuberose {
         let history = history
         let tuberose = Tuberose(
@@ -255,7 +256,7 @@ final class TuberoseFixture {
             diagnostics: diagnostics,
             vpn: vpnSource ?? vpn.source,
             stopWaiter: vpn.waiter,
-            connect: { self.vpn.connect() },
+            connect: connect ?? { if $0?() != false { self.vpn.connect() } },
             disconnect: { self.vpn.disconnect() },
             requestStop: requestStop,
             isStorageRecoveryActive: isStorageRecoveryActive,

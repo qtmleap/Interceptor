@@ -134,7 +134,7 @@ public final class Tuberose: ObservableObject {
     let diagnostics: PluginExecutionDiagnosticsStore
     let vpn: VPNStatusSource
     let stopWaiter: VPNStopWaiter
-    let connect: (@MainActor () async throws -> Void)?
+    let connect: VPNStart?
     let disconnect: (@MainActor () -> Void)?
     /// Tests replace the stop that can fail; `nil` falls back to `disconnect`, then to Mudmouth.
     let requestStop: (@MainActor () async throws -> Void)?
@@ -163,7 +163,7 @@ public final class Tuberose: ObservableObject {
         diagnostics: PluginExecutionDiagnosticsStore = .shared,
         vpn: VPNStatusSource? = nil,
         stopWaiter: VPNStopWaiter = VPNStopWaiter(),
-        connect: (@MainActor () async throws -> Void)? = nil,
+        connect: VPNStart? = nil,
         disconnect: (@MainActor () -> Void)? = nil,
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },

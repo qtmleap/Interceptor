@@ -274,6 +274,66 @@ final class PendingRevocationStoreTests: XCTestCase {
     }
 }
 
+/// The start itself waits for the VPN configuration, after the last read of the status.
+extension PendingRevocationStoreTests {
+    /// Runs Auto Connect, applies `change` while the start itself waits, as Mudmouth does for the VPN configuration,
+    /// and checks that the tunnel is started only when `isAllowed`.
+    private func autoConnect(
+        isAllowed: Bool, duringStart change: (Tuberose, TuberoseFixture) throws -> Void,
+    ) async throws -> Tuberose {
+        let fixture = try TuberoseFixture(testCase: self)
+        let gate = MainActorGate()
+        var answers: [Bool] = []
+        let tuberose = fixture.makeTuberose(connect: { shouldStart in
+            await gate.wait()
+            // A start that was given no check counts as allowed.
+            answers.append(shouldStart?() ?? true)
+            if answers.last == true { fixture.vpn.connect() }
+        })
+        tuberose.activateOnForeground = true
+        let connecting = Task { await tuberose.autoConnect() }
+        await gate.entered()
+        defer { gate.open() }
+        try change(tuberose, fixture)
+        gate.open()
+        await connecting.value
+        XCTAssertEqual(answers, [isAllowed])
+        XCTAssertEqual(fixture.vpn.connects, isAllowed ? 1 : 0)
+        XCTAssertEqual(tuberose.isExpectingCapture, isAllowed)
+        XCTAssertFalse(tuberose.isUpdatingConnection)
+        return tuberose
+    }
+
+    func testAutoConnectStartsWhenNothingChangesDuringTheStart() async throws {
+        _ = try await autoConnect(isAllowed: true) { _, _ in }
+    }
+
+    func testAutoConnectIsCalledOffForARevocationRecordedDuringTheStart() async throws {
+        let tuberose = try await autoConnect(isAllowed: false) { _, fixture in
+            try fixture.pendingRevocations.insert("plugin|a")
+        }
+
+        XCTAssertEqual(tuberose.lastConnectionError, String(localized: "AUTO_CONNECT_REVOCATION_PENDING"))
+    }
+
+    func testAutoConnectIsCalledOffForARevocationRecordedAndSettledDuringTheStart() async throws {
+        let tuberose = try await autoConnect(isAllowed: false) { _, fixture in
+            try fixture.pendingRevocations.insert("plugin|a")
+            try fixture.pendingRevocations.remove("plugin|a")
+        }
+
+        XCTAssertNil(tuberose.lastConnectionError, "Nothing is pending any more")
+    }
+
+    func testAutoConnectIsCalledOffWhenTurnedOffDuringTheStart() async throws {
+        let tuberose = try await autoConnect(isAllowed: false) { tuberose, _ in
+            tuberose.activateOnForeground = false
+        }
+
+        XCTAssertNil(tuberose.lastConnectionError)
+    }
+}
+
 /// One installed and approved plugin in its own directory.
 @MainActor
 private struct ActiveGrant {

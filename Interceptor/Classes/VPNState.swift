@@ -26,6 +26,9 @@ extension VPNStatusQueryResult {
     }
 }
 
+/// Stands in for Mudmouth's start in tests. Like it, it starts nothing, without an error, when `shouldStart` says no.
+typealias VPNStart = @MainActor (_ shouldStart: (@MainActor @Sendable () -> Bool)?) async throws -> Void
+
 /// Where the VPN state comes from; tests replace it.
 struct VPNStatusSource: Sendable {
     /// The last known status, for views.
