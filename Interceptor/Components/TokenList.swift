@@ -69,7 +69,7 @@ private struct ServiceTokenList: View {
     }
 
     private func retry() {
-        Task { await client.refreshTokens() }
+        client.scheduleTokenRefresh()
     }
 }
 

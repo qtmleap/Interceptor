@@ -9,6 +9,7 @@ import class Combine.AnyCancellable
 import Mudmouth
 import SwiftData
 import SwiftUI
+import SwiftyLogger
 import UserNotifications
 
 @MainActor
@@ -45,6 +46,9 @@ public final class Tuberose: ObservableObject {
 
     /// Numbers the refreshes, so that one overtaken by a later one does not report how it went.
     private var latestTokenRefresh = 0
+
+    /// The refresh started by the app or a screen, kept so that leaving the foreground ends it.
+    var tokenRefreshTask: Task<Void, Never>?
 
     /// Why capture last failed to start or stop; shown to the user until dismissed.
     @Published
@@ -183,7 +187,7 @@ public final class Tuberose: ObservableObject {
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
         // Neither read the Keychain nor migrate synced tokens before the user agrees.
         if wasConsentGranted {
-            loadStoredTokens()
+            loadStoredTokensReportingFailure()
         }
         guard observeLifecycle else { return }
         reloadRecordingError()
@@ -191,6 +195,9 @@ public final class Tuberose: ObservableObject {
         isExpectingCapture = vpnStatus.isCaptureRunning
         observeVPNStatus()
         NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActiveNotification), name: UIApplication.didBecomeActiveNotification, object: nil)
+        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(cancelTokenRefresh), name: name, object: nil)
+        }
         // Consent is granted by the consent screen, which writes the shared defaults directly.
         consentObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
@@ -207,6 +214,7 @@ public final class Tuberose: ObservableObject {
     func revokeCaptureConsent() {
         CaptureAuthorization.revoke(in: consentStore)
         wasConsentGranted = false
+        cancelTokenRefresh()
         activateOnForeground = false
         lastConnectionError = nil
         lastProcessedRecordDate = [:]
@@ -239,12 +247,10 @@ public final class Tuberose: ObservableObject {
         try requireConsent()
         guard let rawID,
               let recordID = UUID(uuidString: rawID) else { return }
-        var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.id == recordID })
-        descriptor.fetchLimit = 1
         let isRecorded: Bool
         do {
-            isRecorded = try await historyStorage.withHistoryContainer { container, _ in
-                try container.mainContext.fetch(descriptor).first != nil
+            isRecorded = try await historyStorage.withHistoryContainer { [historyLockURL] container, _ in
+                try await detachedCancellable { try TokenRecordScanner.isRecorded(recordID, in: container, lockURL: historyLockURL) }
             }
         } catch {
             noteTokenRefreshFailure(error)
@@ -268,6 +274,8 @@ public final class Tuberose: ObservableObject {
             let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens, historyLockURL] container, generation in
                 try await (scanTokens(context?.container ?? container, since, paths, historyLockURL), generation)
             }
+            // Nothing is stored for a refresh that was given up on while it read.
+            try Task.checkCancellation()
             try applyScanResults(results, from: generation)
             // What was read from a history that is gone by now says nothing about the current one.
             if refresh == latestTokenRefresh, historyStorage.isCurrent(generation) { tokenRefreshError = nil }
@@ -292,32 +300,11 @@ public final class Tuberose: ObservableObject {
             }
             lastProcessedRecordDate[result.host] = result.newest
         }
-        loadStoredTokens()
+        try loadStoredTokens()
     }
 
     func requireConsent() throws {
         guard isConsentGranted else { throw CaptureAuthorization.Failure.consentRequired }
-    }
-
-    private func loadStoredTokens() {
-        // Capture configuration edits must not hide tokens that were already saved.
-        let loaded = SSLProxyingListStore.defaultOptions.map(\.host).compactMap(storedToken)
-        if loaded != tokens { tokens = loaded }
-    }
-
-    private func storedToken(forHost host: String) -> AccessToken? {
-        do {
-            if let local = try storage.token(forHost: host) { return local }
-        } catch {
-            // An unreadable item is not a missing one; do not replace it with older synced data.
-            return nil
-        }
-        // A token deleted here must not come back from iCloud.
-        guard deletionDates[host] == nil,
-              let legacy = try? storage.legacyToken(forHost: host) else { return nil }
-        // Copy previously synced data without deleting the cloud/other-device copy.
-        try? storage.setToken(legacy, forHost: host)
-        return legacy
     }
 
     private func consentMayHaveChanged() {
@@ -325,20 +312,57 @@ public final class Tuberose: ObservableObject {
         guard isGranted != wasConsentGranted else { return }
         wasConsentGranted = isGranted
         guard isGranted else {
+            cancelTokenRefresh()
             tokens = []
             tokenRefreshError = nil
             return
         }
-        loadStoredTokens()
-        Task { await refreshTokens() }
+        loadStoredTokensReportingFailure()
+        scheduleTokenRefresh()
     }
 
     @objc
     private func didBecomeActiveNotification() {
         guard isConsentGranted else { return }
         // Capture remains useful when notification permission is denied or no notification is tapped.
-        Task { await refreshTokens() }
+        scheduleTokenRefresh()
         Task { await autoConnect() }
+    }
+}
+
+private extension Tuberose {
+    /// A host that cannot be read keeps the token it showed, and the others are loaded before this throws.
+    func loadStoredTokens() throws {
+        var isUnreadable = false
+        // Capture configuration edits must not hide tokens that were already saved.
+        let loaded = SSLProxyingListStore.defaultOptions.map(\.host).compactMap { host in
+            do {
+                return try storedToken(forHost: host)
+            } catch {
+                SwiftyLogger.error("Failed to read the token of \(host): \(error)")
+                isUnreadable = true
+                return tokens.first { $0.host == host }
+            }
+        }
+        if loaded != tokens { tokens = loaded }
+        if isUnreadable { throw TokenStorageUnreadable() }
+    }
+
+    /// `loadStoredTokens` outside a refresh, which would otherwise report the failure.
+    func loadStoredTokensReportingFailure() {
+        do { try loadStoredTokens() } catch { noteTokenRefreshFailure(error) }
+    }
+
+    /// `nil` only when no token is stored. An unreadable item is not a missing one, and throws rather than be replaced with
+    /// older synced data.
+    func storedToken(forHost host: String) throws -> AccessToken? {
+        if let local = try storage.token(forHost: host) { return local }
+        // A token deleted here must not come back from iCloud.
+        guard deletionDates[host] == nil,
+              let legacy = try? storage.legacyToken(forHost: host) else { return nil }
+        // Copy previously synced data without deleting the cloud/other-device copy.
+        try? storage.setToken(legacy, forHost: host)
+        return legacy
     }
 }
 

@@ -14,7 +14,7 @@ import XCTest
 
 @MainActor
 final class TokenRefreshFailureTests: XCTestCase {
-    private let splatoon2 = "app.splatoon2.nintendo.net"
+    fileprivate let splatoon2 = "app.splatoon2.nintendo.net"
     private let readFailure = CocoaError(.fileReadCorruptFile)
 
     private func failScans(of tuberose: Tuberose) {
@@ -23,9 +23,9 @@ final class TokenRefreshFailureTests: XCTestCase {
     }
 
     /// A tuberose that has refreshed one token from the history.
-    private func makeRefreshedTuberose(_ fixture: TuberoseFixture) async throws -> Tuberose {
+    fileprivate func makeRefreshedTuberose(_ fixture: TuberoseFixture, observeLifecycle: Bool = false) async throws -> Tuberose {
         try fixture.insertSplatoon2Record(session: "one", capturedAt: .now.addingTimeInterval(-60))
-        let tuberose = fixture.makeTuberose()
+        let tuberose = fixture.makeTuberose(observeLifecycle: observeLifecycle)
         await tuberose.refreshTokens()
         XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["one"])
         XCTAssertNil(tuberose.tokenRefreshError)
@@ -184,5 +184,127 @@ final class TokenRefreshFailureTests: XCTestCase {
         await tuberose.refreshTokens()
 
         XCTAssertNil(tuberose.tokenRefreshError)
+    }
+}
+
+/// Refreshes the app owns and ends, and storage that cannot be read.
+extension TokenRefreshFailureTests {
+    /// Takes the history lock on its own descriptor. Closing it, which the caller must do, releases the lock.
+    private func takeLock(at url: URL) -> Int32 {
+        let descriptor = open(url.path, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        return descriptor
+    }
+
+    /// Starts a refresh that waits for a held lock, ends it with `end`, and expects it to give up at once, silently.
+    private func assertEndsAWaitingRefresh(
+        observeLifecycle: Bool = false,
+        start: (Tuberose, _ recordID: String) -> Void,
+        end: (Tuberose) -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+    ) async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = try await makeRefreshedTuberose(fixture, observeLifecycle: observeLifecycle)
+        try fixture.insertSplatoon2Record(session: "two")
+        var newest = FetchDescriptor<Record>(sortBy: [SortDescriptor(\Record.capturedAt, order: .reverse)])
+        newest.fetchLimit = 1
+        let recordID = try XCTUnwrap(fixture.context.fetch(newest).first?.id.uuidString)
+        let writes = fixture.storage.writeCount
+        let descriptor = takeLock(at: fixture.lockURL)
+        var isHeld = true
+        defer { if isHeld { close(descriptor) } }
+
+        start(tuberose, recordID)
+        let task = try XCTUnwrap(tuberose.tokenRefreshTask, file: file, line: line)
+        try await Task.sleep(for: .milliseconds(200))
+        let ended = ContinuousClock.now
+        end(tuberose)
+        await task.value
+
+        XCTAssertLessThan(ContinuousClock.now - ended, .milliseconds(300), file: file, line: line)
+        // Had anything gone on waiting for the lock, it would read the new record now.
+        close(descriptor)
+        isHeld = false
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(tuberose.tokens.map(\.accessToken).filter { $0 == "two" }, [], file: file, line: line)
+        XCTAssertEqual(fixture.storage.writeCount, writes, file: file, line: line)
+        XCTAssertNil(tuberose.tokenRefreshError, file: file, line: line)
+    }
+
+    func testLeavingTheForegroundEndsTheRefreshStartedByReturningToIt() async throws {
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willResignActiveNotification] {
+            try await assertEndsAWaitingRefresh(observeLifecycle: true) { _, _ in
+                NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+            } end: { tuberose in
+                NotificationCenter.default.post(name: name, object: nil)
+                XCTAssertNil(tuberose.tokenRefreshTask, name.rawValue)
+            }
+        }
+    }
+
+    func testWithdrawingConsentEndsAScheduledRefresh() async throws {
+        try await assertEndsAWaitingRefresh { tuberose, _ in
+            tuberose.scheduleTokenRefresh()
+        } end: {
+            $0.revokeCaptureConsent()
+        }
+    }
+
+    /// The record of the notification is looked up under the lock too.
+    func testATappedNotificationsRefreshIsEndedWhileItLooksUpTheRecord() async throws {
+        try await assertEndsAWaitingRefresh { tuberose, recordID in
+            tuberose.scheduleTokenRefresh(forTappedRecord: recordID)
+        } end: {
+            $0.cancelTokenRefresh()
+        }
+    }
+
+    func testEndingATappedNotificationsRefreshAlsoEndsTheOneItFollows() async throws {
+        try await assertEndsAWaitingRefresh { tuberose, recordID in
+            tuberose.scheduleTokenRefresh()
+            tuberose.scheduleTokenRefresh(forTappedRecord: recordID)
+        } end: {
+            $0.cancelTokenRefresh()
+        }
+    }
+
+    func testATappedNotificationWithoutARecordDoesNotDropTheRunningRefresh() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        try fixture.insertSplatoon2Record(session: "one")
+        let tuberose = fixture.makeTuberose()
+
+        tuberose.scheduleTokenRefresh()
+        await tuberose.scheduleTokenRefresh(forTappedRecord: UUID().uuidString).value
+
+        XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["one"])
+        XCTAssertNil(tuberose.tokenRefreshError)
+    }
+
+    func testAnUnreadableKeychainEntryKeepsTheShownTokenUntilARetryReadsIt() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let tuberose = try await makeRefreshedTuberose(fixture)
+        fixture.storage.readErrorHosts = [splatoon2]
+
+        await tuberose.refreshTokens()
+
+        XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["one"])
+        XCTAssertEqual(tuberose.tokenRefreshError, TokenStorageUnreadable().localizedDescription)
+
+        fixture.storage.readErrorHosts = []
+        await tuberose.refreshTokens()
+
+        XCTAssertEqual(tuberose.tokens.map(\.accessToken), ["one"])
+        XCTAssertNil(tuberose.tokenRefreshError)
+    }
+
+    func testTheUnreadableStorageErrorIsDescribedInBothLanguages() throws {
+        for language in ["en", "ja"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"))
+            let value = try XCTUnwrap(Bundle(path: path))
+                .localizedString(forKey: "TOKEN_STORAGE_UNREADABLE", value: "missing", table: nil)
+            XCTAssertNotEqual(value, "missing", language)
+        }
     }
 }

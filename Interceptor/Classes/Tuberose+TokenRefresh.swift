@@ -1,7 +1,49 @@
+import Foundation
 import SwiftyLogger
 
-/// How a refresh of the tokens went, for the screens.
+/// Saved tokens could not be read, which is not the same as there being none.
+struct TokenStorageUnreadable: LocalizedError {
+    var errorDescription: String? {
+        String(localized: "TOKEN_STORAGE_UNREADABLE")
+    }
+}
+
+/// Starting and ending a refresh of the tokens, and how it went, for the screens.
 extension Tuberose {
+    /// The one way the app and the screens start a refresh. It replaces the one still running.
+    @discardableResult
+    func scheduleTokenRefresh() -> Task<Void, Never> {
+        tokenRefreshTask?.cancel()
+        let task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await self?.refreshTokens()
+        }
+        tokenRefreshTask = task
+        return task
+    }
+
+    /// `scheduleTokenRefresh` for a tapped capture notification. It follows a refresh already running rather than replace
+    /// it, because it refreshes nothing when its record is gone.
+    @discardableResult
+    func scheduleTokenRefresh(forTappedRecord recordID: String?) -> Task<Void, Never> {
+        let running = tokenRefreshTask
+        let task = Task { [weak self] in
+            await withTaskCancellationHandler { await running?.value } onCancel: { running?.cancel() }
+            guard !Task.isCancelled else { return }
+            // A failure is kept in `tokenRefreshError`, which the token list shows.
+            try? await self?.setToken(recordID: recordID)
+        }
+        tokenRefreshTask = task
+        return task
+    }
+
+    /// Ends the scheduled refresh, including its wait for the history lock, without reporting a failure.
+    @objc
+    func cancelTokenRefresh() {
+        tokenRefreshTask?.cancel()
+        tokenRefreshTask = nil
+    }
+
     /// `refreshTokensFromRecords` for callers that have no one to tell: a failure stays in `tokenRefreshError`. Also
     /// retries one.
     func refreshTokens() async {

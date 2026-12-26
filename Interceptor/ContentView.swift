@@ -58,6 +58,8 @@ struct ContentView: View {
                 consentVersion = CaptureAuthorization.defaults.integer(forKey: CaptureAuthorization.key)
                 stopCaptureIfUnauthorized()
                 retryPendingRevocations()
+            } else {
+                client.cancelTokenRefresh()
             }
         }
     }

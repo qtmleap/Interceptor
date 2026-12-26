@@ -1,6 +1,23 @@
 {
   "sourceLanguage": "ja",
   "strings": {
+    "TOKEN_STORAGE_UNREADABLE": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved tokens could not be read."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みのトークンを読み込めませんでした。"
+          }
+        }
+      }
+    },
     "Set Up Capture": {
       "localizations": {
         "en": {

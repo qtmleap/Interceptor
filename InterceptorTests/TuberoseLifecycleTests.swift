@@ -13,8 +13,8 @@ import XCTest
 
 @MainActor
 final class TuberoseLifecycleTests: XCTestCase {
-    private let splatoon2 = "app.splatoon2.nintendo.net"
-    private let splatoon3 = "api.lp1.av5ja.srv.nintendo.net"
+    fileprivate let splatoon2 = "app.splatoon2.nintendo.net"
+    fileprivate let splatoon3 = "api.lp1.av5ja.srv.nintendo.net"
     private let smash = "app.smashbros.nintendo.net"
 
     // MARK: - [UT-P0-1] Default hosts
@@ -83,7 +83,10 @@ final class TuberoseLifecycleTests: XCTestCase {
         fixture.storage.legacy[splatoon2] = try TokenFixture.token(host: splatoon2)
         fixture.storage.readErrorHosts = [splatoon2]
 
-        XCTAssertTrue(fixture.makeTuberose().tokens.isEmpty)
+        let tuberose = fixture.makeTuberose()
+
+        XCTAssertTrue(tuberose.tokens.isEmpty)
+        XCTAssertEqual(tuberose.tokenRefreshError, TokenStorageUnreadable().localizedDescription)
         XCTAssertEqual(fixture.storage.writeCount, 0)
     }
 
@@ -311,5 +314,27 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertTrue(fixture.storage.local.isEmpty)
         XCTAssertTrue(fixture.diagnostics.entries().isEmpty)
         XCTAssertEqual(fixture.failures.clears, 1, "Recent failures go even when the history cannot")
+    }
+}
+
+/// Stored tokens that cannot be read.
+extension TuberoseLifecycleTests {
+    func testAnUnreadableHostDoesNotHideTheOthersAndARetryClearsTheError() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let unreadable = try TokenFixture.token(host: splatoon2)
+        let readable = try TokenFixture.token(host: splatoon3)
+        fixture.storage.local = [splatoon2: unreadable, splatoon3: readable]
+        fixture.storage.readErrorHosts = [splatoon2]
+
+        let tuberose = fixture.makeTuberose()
+
+        XCTAssertEqual(tuberose.tokens, [readable])
+        XCTAssertNotNil(tuberose.tokenRefreshError)
+
+        fixture.storage.readErrorHosts = []
+        await tuberose.refreshTokens()
+
+        XCTAssertEqual(tuberose.tokens, [readable, unreadable])
+        XCTAssertNil(tuberose.tokenRefreshError)
     }
 }

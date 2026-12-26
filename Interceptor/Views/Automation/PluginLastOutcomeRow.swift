@@ -49,9 +49,17 @@ struct PluginLastOutcomeRow: View {
 
     private func reload() async {
         guard scenePhase == .active else { return }
-        // Only cancellation is thrown, which says nothing about the outcomes, so what is shown stays.
-        guard let entries = try? await detachedCancellable({ try PluginExecutionDiagnosticsStore.shared.loadEntries() }),
-              !Task.isCancelled else { return }
+        let entries: [PluginDiagnosticEntry]
+        do {
+            entries = try await detachedCancellable { try PluginExecutionDiagnosticsStore.shared.loadEntries() }
+        } catch is CancellationError {
+            // Says nothing about the outcomes, so what is shown stays.
+            return
+        } catch {
+            // Damaged storage shows nothing until the diagnostics are deleted.
+            entries = []
+        }
+        guard !Task.isCancelled else { return }
         latest = PluginDiagnosticEntry.latest(in: entries, revisionID: revision.id, hosts: hosts)
     }
 }

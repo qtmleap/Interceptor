@@ -57,6 +57,12 @@ enum TokenRecordScanner {
         }
     }
 
+    /// Whether the history still has the record `id`, asked under the lock the history is changed under.
+    static func isRecorded(_ id: UUID, in container: ModelContainer, lockURL: URL?) throws -> Bool {
+        let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: nil)
+        return try !history.candidates(matching: #Predicate<Record> { $0.id == id }).isEmpty
+    }
+
     static func token(from record: Record) throws -> AccessToken? {
         let host = record.request.host
         let headers = record.request.headers.values
