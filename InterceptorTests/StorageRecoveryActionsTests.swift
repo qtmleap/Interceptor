@@ -8,12 +8,14 @@
 @testable import Interceptor
 @testable import Mudmouth
 import NetworkExtension
+import os
 import SwiftData
 import XCTest
 
 @MainActor
 final class StorageRecoveryActionsTests: XCTestCase {
     private struct StopFailure: Error {}
+    private struct OpenFailure: Error {}
 
     private func recordOutcome(in fixture: TuberoseFixture) {
         fixture.diagnostics.record(PluginDiagnosticSubject(host: "a.example.com", pluginID: nil), .executed)
@@ -113,6 +115,69 @@ final class StorageRecoveryActionsTests: XCTestCase {
 
         XCTAssertTrue(result.isComplete)
         XCTAssertTrue(tuberose.isUpdatingConnection)
+    }
+
+    func testATokenDeletionThatFailsAfterRecoveryCompletedIsKeptUntilAcknowledged() async throws {
+        let failsToOpen = OSAllocatedUnfairLock(initialState: true)
+        let fixture = try TuberoseFixture(testCase: self)
+        let storage = HistoryStorage(open: { [container = fixture.container] in
+            if failsToOpen.withLock({ $0 }) { throw OpenFailure() }
+            return container
+        })
+        await storage.waitForOpen()
+        let tuberose = fixture.makeTuberose(isStorageRecoveryActive: { storage.state != .ready })
+        await tuberose.storedTokenLoad?.value
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        fixture.storage.deleteErrorHosts = Set(SSLProxyingListStore.defaultOptions.map(\.host))
+        // Held until released, which each delete then passes on to the next one. Bounded, so that a failure cannot hang.
+        fixture.storage.onDelete = { _ in
+            _ = release.wait(timeout: .now() + 5)
+            release.signal()
+        }
+
+        let deletion = Task { await tuberose.deleteStoredTokens() }
+        let deadline = Date.now.addingTimeInterval(5)
+        while !tuberose.isDeletingStoredTokens, Date.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(tuberose.isDeletingStoredTokens)
+        let duplicate = await tuberose.deleteStoredTokens()
+        XCTAssertFalse(duplicate)
+
+        failsToOpen.withLock { $0 = false }
+        storage.retry()
+        await storage.waitForOpen()
+        XCTAssertEqual(storage.state, .ready)
+        XCTAssertTrue(tuberose.isDeletingStoredTokens, "Still in flight when the recovery screen goes away")
+        XCTAssertNil(tuberose.nextPendingError, "The refused duplicate reports nothing")
+
+        release.signal()
+        let succeeded = await deletion.value
+
+        XCTAssertFalse(succeeded)
+        XCTAssertFalse(tuberose.isDeletingStoredTokens)
+        let error = try XCTUnwrap(tuberose.nextPendingError)
+        XCTAssertEqual(error.source, .tokenErasure)
+        let expected = "\(DataErasureFailure.Part.tokens.title): \(MockTokenStorage.Failure.delete.localizedDescription)"
+        XCTAssertEqual(error.message, expected)
+        tuberose.acknowledgePendingError(id: error.id)
+        XCTAssertNil(tuberose.nextPendingError)
+    }
+
+    func testATokenDeletionThatSucceedsRaisesNoFailure() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let host = "app.splatoon2.nintendo.net"
+        fixture.storage.local[host] = try TokenFixture.token(host: host)
+        let tuberose = await fixture.makeLoadedTuberose()
+
+        let succeeded = await tuberose.deleteStoredTokens()
+
+        XCTAssertTrue(succeeded)
+        XCTAssertFalse(tuberose.isDeletingStoredTokens)
+        XCTAssertNil(tuberose.nextPendingError)
+        XCTAssertNil(fixture.storage.local[host])
+        XCTAssertTrue(tuberose.tokens.isEmpty)
     }
 
     func testRecoveryStringsExistInBothLanguages() throws {

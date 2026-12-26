@@ -93,6 +93,7 @@ struct StorageRecoveryView: View {
 
     private var deleteTokensButton: some View {
         Button("Delete Saved Tokens", role: .destructive) { isConfirmingTokenDeletion = true }
+            .disabled(client.isDeletingStoredTokens)
             .accessibilityIdentifier("storage.deleteTokens")
             .confirmationDialog("Delete Saved Tokens?", isPresented: $isConfirmingTokenDeletion, titleVisibility: .visible) {
                 Button("Delete", role: .destructive, action: deleteTokens)
@@ -130,12 +131,8 @@ struct StorageRecoveryView: View {
 
     private func deleteTokens() {
         Task {
-            do {
-                try await client.clearAllStoredTokens()
-                toast = FeedbackToast("Saved Tokens Deleted")
-            } catch {
-                report = Report(title: "Unable to Delete", message: line(DataErasureFailure.Part.tokens.title, error))
-            }
+            // A failure is kept and shown by `pendingErrorAlert`: a retry may replace this screen meanwhile.
+            if await client.deleteStoredTokens() { toast = FeedbackToast("Saved Tokens Deleted") }
         }
     }
 
@@ -163,9 +160,5 @@ struct StorageRecoveryView: View {
                 report = Report(title: "Unable to Delete", message: message)
             }
         }
-    }
-
-    private func line(_ category: String, _ error: any Error) -> String {
-        "\(category): \(error.localizedDescription)"
     }
 }

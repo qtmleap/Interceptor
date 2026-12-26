@@ -1,4 +1,5 @@
 import Foundation
+import Mudmouth
 
 /// The published file and the clear marker beside it.
 extension PluginExecutionDiagnosticsStore {
@@ -42,6 +43,20 @@ extension PluginExecutionDiagnosticsStore {
         let marker: ClearMarker?
         let clear: ClearMarker
         let entries: [PluginDiagnosticEntry]
+    }
+
+    /// Never removed: a new file would not exclude the holders of the old one.
+    static func lockURL(of fileURL: URL) -> URL {
+        fileURL.appendingPathExtension("lock")
+    }
+
+    /// Runs `body` while no other store, in this process or another, changes the files. Not re-entrant.
+    func locked<T>(
+        _ fileURL: URL, timeout: TimeInterval, shouldCancel: (() -> Bool)? = nil, _ body: () throws -> T,
+    ) throws -> T {
+        let lockURL = Self.lockURL(of: fileURL)
+        try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, shouldCancel: shouldCancel, body)
     }
 
     /// Needs the lock. Throws while the marker is damaged, or either file cannot be read, so that a publication never

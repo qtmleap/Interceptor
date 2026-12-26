@@ -8,6 +8,7 @@
 import Foundation
 @testable import Interceptor
 import Mudmouth
+import os
 import XCTest
 
 extension PluginExecutionDiagnosticsStoreTests {
@@ -130,6 +131,56 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         release()
         // The deadline ended with its flush, so what stayed buffered is published.
+        store.flush()
+        XCTAssertNil(store.publicationError)
+        XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])
+    }
+
+    func testAFlushWithATimeoutReturnsWhileTheQueueIsStalled() throws {
+        let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStoreTests.stalled")
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, queue: queue)
+        store.record(subject("a.example.com"), .executed)
+        store.waitForBufferedRecords()
+        let stall = DispatchSemaphore(value: 0)
+        defer { stall.signal() }
+        // Bounded, so that a flush which waits for the queue fails rather than hangs.
+        queue.async { _ = stall.wait(timeout: .now() + 5) }
+
+        let started = ContinuousClock.now
+        store.flush(timeout: .milliseconds(200))
+
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        stall.signal()
+        store.flush()
+        XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])
+    }
+
+    func testAFlushWithATimeoutReturnsWhileTheFilesystemIsSlow() throws {
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let stall = DispatchSemaphore(value: 0)
+        defer { stall.signal() }
+        // Only the first publication is slow: it takes 2 seconds under the lock.
+        let isSlow = OSAllocatedUnfairLock(initialState: true)
+        store.willPublish.withLock {
+            $0 = {
+                let wasSlow = isSlow.withLock { slow in
+                    defer { slow = false }
+                    return slow
+                }
+                if wasSlow { _ = stall.wait(timeout: .now() + 2) }
+            }
+        }
+        store.record(subject("a.example.com"), .executed)
+        store.waitForBufferedRecords()
+
+        let started = ContinuousClock.now
+        store.flush(timeout: .milliseconds(200))
+
+        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(600))
+        XCTAssertFalse(isSlow.withLock { $0 }, "The publication was under way")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        // Waits for the slow publication, which loses nothing by having outlasted its flush.
         store.flush()
         XCTAssertNil(store.publicationError)
         XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])

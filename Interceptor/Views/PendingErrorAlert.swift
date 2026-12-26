@@ -20,7 +20,7 @@ struct PendingErrorSurface: Equatable {
 /// A failure waiting to be acknowledged. Every one raised has its own identity, even with the same message.
 struct PendingError: Identifiable, Equatable {
     enum Source: Equatable {
-        case withdrawal, dataErasure, diagnosticsErasure
+        case withdrawal, dataErasure, tokenErasure, diagnosticsErasure
     }
 
     let id = UUID()
@@ -46,9 +46,9 @@ extension Tuberose {
     }
 
     /// The failure to present when none is on display: a withdrawal's first, then a deletion's, the full one before
-    /// that of the diagnostics alone.
+    /// that of the tokens or the diagnostics alone.
     var nextPendingError: PendingError? {
-        pendingWithdrawal ?? pendingDataErasure ?? pendingDiagnosticsErasure
+        pendingWithdrawal ?? pendingDataErasure ?? pendingTokenErasure ?? pendingDiagnosticsErasure
     }
 
     /// Acknowledges that one failure only. One raised since is kept, so that it is shown too.
@@ -57,6 +57,8 @@ extension Tuberose {
             pendingWithdrawal = nil
         } else if pendingDataErasure?.id == id {
             pendingDataErasure = nil
+        } else if pendingTokenErasure?.id == id {
+            pendingTokenErasure = nil
         } else if pendingDiagnosticsErasure?.id == id {
             pendingDiagnosticsErasure = nil
         }

@@ -60,6 +60,23 @@ extension Tuberose {
         }
     }
 
+    /// Deletes the saved tokens only, one request at a time, with the failure kept until acknowledged.
+    /// `true` when they were deleted; `false` also when a deletion was already running.
+    @discardableResult
+    func deleteStoredTokens() async -> Bool {
+        guard !isDeletingStoredTokens else { return false }
+        isDeletingStoredTokens = true
+        defer { isDeletingStoredTokens = false }
+        do {
+            try await clearAllStoredTokens()
+            return true
+        } catch {
+            let message = "\(DataErasureFailure.Part.tokens.title): \(error.localizedDescription)"
+            pendingTokenErasure = PendingError(source: .tokenErasure, message: message)
+            return false
+        }
+    }
+
     /// Deletes the plugin diagnostics only, one request at a time, with the failure kept until acknowledged.
     /// `true` when they were deleted; `false` also when a deletion was already running.
     @discardableResult

@@ -22,6 +22,7 @@ final class MockTokenStorage: TokenStorage, @unchecked Sendable {
         var writeErrorHosts: Set<String> = []
         var onRead: (@Sendable (_ host: String) -> Void)?
         var onWrite: (@Sendable (_ host: String) -> Void)?
+        var onDelete: (@Sendable (_ host: String) -> Void)?
         var readCount = 0
         var mainThreadAccessCount = 0
         var legacyReadCount = 0
@@ -71,6 +72,12 @@ final class MockTokenStorage: TokenStorage, @unchecked Sendable {
     var onRead: (@Sendable (_ host: String) -> Void)? {
         get { self[\.onRead] }
         set { self[\.onRead] = newValue }
+    }
+
+    /// Called by every delete, before it takes effect.
+    var onDelete: (@Sendable (_ host: String) -> Void)? {
+        get { self[\.onDelete] }
+        set { self[\.onDelete] = newValue }
     }
 
     var readCount: Int {
@@ -131,6 +138,7 @@ final class MockTokenStorage: TokenStorage, @unchecked Sendable {
 
     func deleteToken(forHost host: String) throws {
         noteThread()
+        onDelete?(host)
         try state.withLockUnchecked {
             $0.deleteCount += 1
             if $0.deleteErrorHosts.contains(host) { throw Failure.delete }

@@ -82,6 +82,14 @@ public final class Tuberose: ObservableObject {
     @Published
     var pendingDataErasure: PendingError?
 
+    /// Deleting the saved tokens alone, which storage recovery offers and may be replaced during.
+    @Published
+    var isDeletingStoredTokens = false
+
+    /// Why they could not be deleted; kept apart, so that it never takes the place of another failure.
+    @Published
+    var pendingTokenErasure: PendingError?
+
     /// Deleting the plugin diagnostics alone, which storage recovery offers and may be replaced during.
     @Published
     var isDeletingPluginDiagnostics = false
