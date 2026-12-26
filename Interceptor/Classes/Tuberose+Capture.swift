@@ -149,9 +149,14 @@ extension Tuberose {
         await reportingConnectionFailure(isStopping: !enabled) { try await self.updateCapture(enabled: enabled) }
     }
 
-    /// Starts capture on foreground when the user asked for it. `connect` exists for tests.
-    func autoConnect(connect override: (@MainActor () async throws -> Void)? = nil) async {
-        guard activateOnForeground, isConsentGranted, !isAutoConnectSuppressedByManualStop else { return }
+    /// Starts capture on foreground when the user asked for it. `session` is the `foregroundSession` of the activation
+    /// that asked; leaving for the background calls the start off. `connect` exists for tests.
+    func autoConnect(
+        requestedIn session: UInt64? = nil, connect override: (@MainActor () async throws -> Void)? = nil,
+    ) async {
+        let session = session ?? foregroundSession
+        guard isInForegroundSession(session), activateOnForeground, isConsentGranted, !isAutoConnectSuppressedByManualStop
+        else { return }
         // Taken before the waits below, to notice a withdrawal or a revocation made during them.
         let generation = consentGeneration
         let revocationStamp = pendingRevocations.recordStamp
@@ -159,31 +164,37 @@ extension Tuberose {
         await historyStorage.waitForInitialOpen()
         await waitForStops()
         // Nothing may write to a history that is being recovered.
-        guard !isUpdatingConnection, !isStorageRecoveryActive(), !reportingPendingRevocation() else { return }
+        guard isInForegroundSession(session), !isUpdatingConnection, !isStorageRecoveryActive(),
+              !reportingPendingRevocation() else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
         // Read again: at launch the observed status may not be loaded yet.
         let status = await vpn.current()
         guard !status.isCaptureRunning, status != .disconnecting,
-              isAutoConnectAllowed(generation: generation, revocationStamp: revocationStamp) else { return }
+              isAutoConnectAllowed(session: session, generation: generation, revocationStamp: revocationStamp) else { return }
         await reportingConnectionFailure {
             if let override {
                 try await override()
             } else {
                 // The start waits too, so it asks again at the last moment.
                 try await self.startVPNTunnel {
-                    self.isAutoConnectAllowed(generation: generation, revocationStamp: revocationStamp)
+                    self.isAutoConnectAllowed(session: session, generation: generation, revocationStamp: revocationStamp)
                 }
             }
         }
     }
 
     /// Whether a start nobody asked for may still go ahead, compared with what was true before the first wait.
-    private func isAutoConnectAllowed(generation: Int, revocationStamp: String?) -> Bool {
-        generation == consentGeneration && activateOnForeground && isConsentGranted && !isStorageRecoveryActive()
+    private func isAutoConnectAllowed(session: UInt64, generation: Int, revocationStamp: String?) -> Bool {
+        isInForegroundSession(session) && generation == consentGeneration && activateOnForeground && isConsentGranted
+            && !isStorageRecoveryActive()
             && !isAutoConnectSuppressedByManualStop
             // Checked last, as it publishes why. One settled during the wait still calls it off.
             && !reportingPendingRevocation() && revocationStamp == pendingRevocations.recordStamp
+    }
+
+    private func isInForegroundSession(_ session: UInt64) -> Bool {
+        isForegroundActive && session == foregroundSession && !Task.isCancelled
     }
 
     /// A plugin the user revoked may still hold its grant, so nothing reconnects on its own.

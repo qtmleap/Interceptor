@@ -25,7 +25,8 @@ enum TokenRecordScanner {
     /// Seconds each hold of the lock is waited for at most.
     static let lockTimeout: TimeInterval = 5
 
-    /// Hosts without a capture newer than their `after` date are omitted.
+    /// Hosts without a capture newer than their `after` date are omitted. The records in `excluding` are not looked at,
+    /// whatever their date.
     ///
     /// The history may be cleared or pruned meanwhile, here or by the tunnel, and SwiftData aborts the process when a
     /// deleted model is read. So models are only touched under the lock the history is changed under, and none outlives
@@ -33,21 +34,26 @@ enum TokenRecordScanner {
     /// the calling task is cancelled or `shouldCancel` returns `true` while the lock is wanted. `lockURL` and `afterPage`
     /// exist for tests.
     static func scan(
-        _ hosts: [String], in container: ModelContainer, after: [String: Date], paths: [String: [String]],
+        _ hosts: [String], in container: ModelContainer, after: [String: Date],
+        paths: [String: [String]], excluding: [String: Set<UUID>] = [:],
         lockURL: URL? = nil, lockTimeout: TimeInterval = lockTimeout, shouldCancel: (() -> Bool)? = nil,
         afterPage: () throws -> Void = {},
     ) throws -> [Result] {
         let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: shouldCancel)
         return try hosts.compactMap { host in
             let since = after[host] ?? .distantPast
-            let recent = #Predicate<Record> { $0.request.host == host && $0.capturedAt > since }
+            let excluded = Array(excluding[host] ?? [])
+            // Left out before the window is cut, so that they neither fill it nor count as the newest.
+            let recent = #Predicate<Record> {
+                $0.request.host == host && $0.capturedAt > since && !excluded.contains($0.id)
+            }
             let candidates = try history.candidates(matching: recent)
             guard let newest = candidates.first?.capturedAt else { return nil }
             var match = try history.firstMatch(among: candidates.map(\.id), afterPage: afterPage)
             // Every request to a host is recorded, so newer API calls can push the token response out of the window.
             for path in paths[host] ?? [] where match == nil && path != "/" {
                 let tokenPath = #Predicate<Record> {
-                    $0.request.host == host && $0.capturedAt > since && $0.path.starts(with: path)
+                    $0.request.host == host && $0.capturedAt > since && !excluded.contains($0.id) && $0.path.starts(with: path)
                 }
                 match = try history.firstMatch(
                     among: history.candidates(matching: tokenPath).map(\.id), afterPage: afterPage,
@@ -61,6 +67,13 @@ enum TokenRecordScanner {
     static func isRecorded(_ id: UUID, in container: ModelContainer, lockURL: URL?) throws -> Bool {
         let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: nil)
         return try !history.candidates(matching: #Predicate<Record> { $0.id == id }).isEmpty
+    }
+
+    /// The IDs of every record of `host`, or, given `ids`, those of them that are still recorded.
+    static func recordIDs(of host: String, among ids: [UUID]?, in container: ModelContainer, lockURL: URL?) throws -> [UUID] {
+        let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: nil)
+        guard let ids else { return try history.ids(matching: #Predicate<Record> { $0.request.host == host }) }
+        return try history.ids(matching: #Predicate<Record> { ids.contains($0.id) })
     }
 
     static func token(from record: Record) throws -> AccessToken? {
@@ -105,6 +118,15 @@ enum TokenRecordScanner {
                 newest.fetchLimit = TokenRecordScanner.maxRecords
                 newest.propertiesToFetch = [\.id, \.capturedAt]
                 return try context.fetch(newest).map { (id: $0.id, capturedAt: $0.capturedAt) }
+            }
+        }
+
+        /// The ID of every record matching `predicate`, however many.
+        func ids(matching predicate: Predicate<Record>) throws -> [UUID] {
+            try read { context in
+                var all = FetchDescriptor<Record>(predicate: predicate)
+                all.propertiesToFetch = [\.id]
+                return try context.fetch(all).map(\.id)
             }
         }
 

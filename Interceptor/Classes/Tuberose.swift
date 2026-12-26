@@ -21,11 +21,10 @@ public final class Tuberose: ObservableObject {
         "app.smashbros.nintendo.net",
     ]
 
-    /// Takes the history, the dates each host was examined up to and the token paths.
-    typealias TokenScan = @Sendable (ModelContainer, [String: Date], [String: [String]], _ lockURL: URL?) async throws
-        -> [TokenRecordScanner.Result]
-
-    private static let deletionDatesKey = "TokenDeletionDates"
+    /// Takes the history, the dates each host was examined up to, the token paths and the records to leave out.
+    typealias TokenScan = @Sendable (
+        ModelContainer, [String: Date], [String: [String]], _ excluded: [String: Set<UUID>], _ lockURL: URL?,
+    ) async throws -> [TokenRecordScanner.Result]
 
     @AppStorage var activateOnForeground: Bool
 
@@ -38,7 +37,7 @@ public final class Tuberose: ObservableObject {
 
     /// アクセストークン一覧
     @Published
-    private(set) var tokens: [AccessToken] = []
+    var tokens: [AccessToken] = []
 
     /// Why `tokens` may be behind what was captured; shown with a retry until a refresh succeeds.
     @Published
@@ -105,15 +104,24 @@ public final class Tuberose: ObservableObject {
     var withdrawal: Task<ConsentWithdrawalResult, Never>?
 
     /// Newest capture already examined per token host, so it is not parsed again.
-    private(set) var lastProcessedRecordDate: [String: Date] = [:]
+    var lastProcessedRecordDate: [String: Date] = [:]
+    /// Advanced by every token deletion, so that a scan under way across one is not applied.
+    var tokenDeletionGeneration = 0
+
+    /// Advanced by every return to the app and every trip to the background; an automatic start belongs to one.
+    var foregroundSession: UInt64 = 0
+    var isForegroundActive = true
+    var autoConnectTask: Task<Void, Never>?
 
     let mudmouth: Mudmouth
     /// Resolved on use, so that neither shared instance builds the other while being built.
     private let historyProvider: @MainActor () -> HistoryStorage
     /// Reads the records for tokens off the main actor; tests delay it.
-    var scanTokens: TokenScan = { container, since, paths, lockURL in
+    var scanTokens: TokenScan = { container, since, paths, excluded, lockURL in
         try await detachedCancellable {
-            try TokenRecordScanner.scan(Tuberose.tokenHosts, in: container, after: since, paths: paths, lockURL: lockURL)
+            try TokenRecordScanner.scan(
+                Tuberose.tokenHosts, in: container, after: since, paths: paths, excluding: excluded, lockURL: lockURL,
+            )
         }
     }
 
@@ -127,8 +135,8 @@ public final class Tuberose: ObservableObject {
     var backgroundTasks = BackgroundTaskSource.live
     var historyObservation: AnyCancellable?
     let pendingRevocations: PendingRevocationStore
-    private let storage: any TokenStorage
-    private let consentStore: UserDefaults
+    let storage: any TokenStorage
+    let consentStore: UserDefaults
     private var wasConsentGranted: Bool
     /// Advanced by every withdrawal, so that a start waiting across one does not go on.
     private(set) var consentGeneration = 0
@@ -263,18 +271,22 @@ public final class Tuberose: ObservableObject {
     /// `tokenRefreshError`, and `tokens` stay as they were last loaded.
     func refreshTokensFromRecords(in context: ModelContext? = nil) async throws {
         try requireConsent()
-        let since = lastProcessedRecordDate.merging(deletionDates) { max($0, $1) }
+        let since = lastProcessedRecordDate
+        // Taken before the reads, so that a deletion made during them discards what they find.
+        let deletions = tokenDeletionGeneration
         // The defaults are used because the user may have removed or renamed a host since the capture.
         let paths = Dictionary(uniqueKeysWithValues: SSLProxyingListStore.defaultOptions.map { ($0.host, $0.paths.map(\.path)) })
         latestTokenRefresh += 1
         let refresh = latestTokenRefresh
         do {
             let (results, generation) = try await historyStorage.withHistoryContainer { [scanTokens, historyLockURL] container, generation in
-                try await (scanTokens(context?.container ?? container, since, paths, historyLockURL), generation)
+                let container = context?.container ?? container
+                let excluded = try await updateTokenDeletionBoundaries(in: container)
+                return try await (scanTokens(container, since, paths, excluded, historyLockURL), generation)
             }
             // Nothing is stored for a refresh that was given up on while it read.
             try Task.checkCancellation()
-            try applyScanResults(results, from: generation)
+            try applyScanResults(results, from: generation, deletions: deletions)
             // What was read from a history that is gone by now says nothing about the current one.
             if refresh == latestTokenRefresh, historyStorage.isCurrent(generation) { tokenRefreshError = nil }
         } catch {
@@ -283,17 +295,17 @@ public final class Tuberose: ObservableObject {
         }
     }
 
-    /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile.
-    func applyScanResults(_ results: [TokenRecordScanner.Result], from generation: Int) throws {
+    /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile, or a token
+    /// was deleted since `deletions`, the `tokenDeletionGeneration` of when it started.
+    func applyScanResults(_ results: [TokenRecordScanner.Result], from generation: Int, deletions: Int? = nil) throws {
         // Consent and deletions may have changed while parsing.
         try requireConsent()
-        guard historyStorage.isCurrent(generation) else { return }
+        guard historyStorage.isCurrent(generation), deletions == nil || deletions == tokenDeletionGeneration else { return }
         for result in results {
             // An overlapping refresh already handled something at least as new.
             guard result.newest > (lastProcessedRecordDate[result.host] ?? .distantPast) else { continue }
-            if let match = result.match, match.capturedAt > (deletionDates[result.host] ?? .distantPast),
-               (try? storage.token(forHost: result.host)) != match.token
-            {
+            // The scan left out the records from before a deletion, whenever their clock says they were captured.
+            if let match = result.match, (try? storage.token(forHost: result.host)) != match.token {
                 try storage.setToken(match.token, forHost: result.host)
             }
             lastProcessedRecordDate[result.host] = result.newest
@@ -315,83 +327,6 @@ public final class Tuberose: ObservableObject {
         }
         loadStoredTokensReportingFailure()
         scheduleTokenRefresh()
-    }
-
-    @objc
-    private func didBecomeActiveNotification() {
-        guard isConsentGranted else { return }
-        // Capture remains useful when notification permission is denied or no notification is tapped.
-        scheduleTokenRefresh()
-        Task { await autoConnect() }
-    }
-
-    /// Unlike Control Center or an alert, this is leaving the app, so the next return may connect again.
-    @objc
-    private func didEnterBackgroundNotification() {
-        setAutoConnectSuppressed(false)
-    }
-}
-
-private extension Tuberose {
-    /// A host that cannot be read keeps the token it showed, and the others are loaded before this throws.
-    func loadStoredTokens() throws {
-        var isUnreadable = false
-        // Capture configuration edits must not hide tokens that were already saved.
-        let loaded = SSLProxyingListStore.defaultOptions.map(\.host).compactMap { host in
-            do {
-                return try storedToken(forHost: host)
-            } catch {
-                SwiftyLogger.error("Failed to read the token of \(host): \(error)")
-                isUnreadable = true
-                return tokens.first { $0.host == host }
-            }
-        }
-        if loaded != tokens { tokens = loaded }
-        if isUnreadable { throw TokenStorageUnreadable() }
-    }
-
-    /// `loadStoredTokens` outside a refresh, which would otherwise report the failure.
-    func loadStoredTokensReportingFailure() {
-        do { try loadStoredTokens() } catch { noteTokenRefreshFailure(error) }
-    }
-
-    /// `nil` only when no token is stored. An unreadable item is not a missing one, and throws rather than be replaced with
-    /// older synced data.
-    func storedToken(forHost host: String) throws -> AccessToken? {
-        if let local = try storage.token(forHost: host) { return local }
-        // A token deleted here must not come back from iCloud.
-        guard deletionDates[host] == nil,
-              let legacy = try? storage.legacyToken(forHost: host) else { return nil }
-        // Copy previously synced data without deleting the cloud/other-device copy.
-        try? storage.setToken(legacy, forHost: host)
-        return legacy
-    }
-}
-
-/// Deletion never requires consent: a user who has withdrawn must still be able to erase their data.
-extension Tuberose {
-    /// When each host's token was deleted. Older records and synced copies must not restore it.
-    private var deletionDates: [String: Date] {
-        consentStore.dictionary(forKey: Self.deletionDatesKey) as? [String: Date] ?? [:]
-    }
-
-    /// Deletes this device's token for one host. Copies already in iCloud Keychain are kept but ignored.
-    func deleteToken(forHost host: String) throws {
-        try storage.deleteToken(forHost: host)
-        consentStore.set(deletionDates.merging([host: .now]) { $1 }, forKey: Self.deletionDatesKey)
-        tokens.removeAll { $0.host == host }
-    }
-
-    /// Attempts every host before reporting the first failure.
-    func clearAllStoredTokens() throws {
-        var firstError: (any Error)?
-        // Hosts the user removed from the list may still have a token, so include the defaults.
-        var seen = Set<String>()
-        let hosts = (SSLProxyingListStore.defaultOptions + options).map(\.host).filter { seen.insert($0).inserted }
-        for host in hosts {
-            do { try deleteToken(forHost: host) } catch { firstError = firstError ?? error }
-        }
-        if let firstError { throw firstError }
     }
 }
 

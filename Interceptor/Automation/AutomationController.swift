@@ -942,18 +942,12 @@ final class AutomationController {
 
     static func live() -> AutomationController {
         let catalogURL = defaultStoreURL()
-        let database: PackageCatalogDatabase?
-        let databaseError: Error?
-        do {
-            database = try PackageCatalogDatabase(url: catalogURL.deletingLastPathComponent().appendingPathComponent("PackageCatalog"))
-            databaseError = nil
-        } catch {
-            database = nil
-            databaseError = error
-        }
+        let packageCatalogURL = catalogURL.deletingLastPathComponent().appendingPathComponent("PackageCatalog")
+        // Opened in the background, so that a migration does not hold up the launch.
+        let packageCatalog = DeferredPackageCatalog { try await PackageCatalogDatabase.open(url: packageCatalogURL) }
         return AutomationController(store: AutomationStore(fileURL: catalogURL), client: RepositoryClient(), executor: JavaScriptExecutor(),
                                     defaultRepository: testStoreName == nil ? .official : nil,
-                                    packageCatalog: database, packageCatalogError: databaseError,
+                                    packageCatalog: packageCatalog,
                                     installationCoordinator: InstallationCoordinator(catalogURL: catalogURL, activationURL: nil),
                                     installationAvailable: false,
                                     pendingRevocationStore: .shared,

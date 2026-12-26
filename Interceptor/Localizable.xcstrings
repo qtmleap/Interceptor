@@ -6910,6 +6910,23 @@
         }
       }
     },
+    "PLUGIN_RESULT_UNREADABLE": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t Load Result"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "結果を読み込めませんでした"
+          }
+        }
+      }
+    },
     "PLUGIN_RESULT_HOST_WIDE": {
       "localizations": {
         "en": {
@@ -7496,6 +7513,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "同意は取り消しましたが、キャプチャの停止を確認できませんでした。「設定」アプリでVPNの状態を確認し、必要に応じてオフにしてください。"
+          }
+        }
+      }
+    },
+    "PLUGIN_DIAGNOSTICS_DAMAGED": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The plugin diagnostics are damaged. Delete them to record new results."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プラグインの実行記録が破損しています。削除すると新しい結果が記録されます。"
           }
         }
       }

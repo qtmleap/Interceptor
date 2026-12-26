@@ -19,7 +19,7 @@ final class TokenRefreshFailureTests: XCTestCase {
 
     private func failScans(of tuberose: Tuberose) {
         let error = readFailure
-        tuberose.scanTokens = { _, _, _, _ in throw error }
+        tuberose.scanTokens = { _, _, _, _, _ in throw error }
     }
 
     /// A tuberose that has refreshed one token from the history.
@@ -37,7 +37,7 @@ final class TokenRefreshFailureTests: XCTestCase {
         let tuberose = try await makeRefreshedTuberose(fixture)
         let scan = tuberose.scanTokens
         // The real scan, with a short wait for a lock that another holder keeps.
-        tuberose.scanTokens = { container, since, paths, lockURL in
+        tuberose.scanTokens = { container, since, paths, _, lockURL in
             try TokenRecordScanner.scan(
                 Tuberose.tokenHosts, in: container, after: since, paths: paths, lockURL: lockURL, lockTimeout: 0.2,
             )
@@ -143,7 +143,7 @@ final class TokenRefreshFailureTests: XCTestCase {
         let gate = MainActorGate()
         let scans = OSAllocatedUnfairLock(initialState: 0)
         let error = readFailure
-        tuberose.scanTokens = { _, _, _, _ in
+        tuberose.scanTokens = { _, _, _, _, _ in
             let number = scans.withLock { count in
                 count += 1
                 return count

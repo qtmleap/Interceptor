@@ -118,6 +118,38 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertEqual(try generation(in: markerURL), 3)
     }
 
+    private func overwriteGeneration(in url: URL, with generation: Int) throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        object["clearGeneration"] = generation
+        try JSONSerialization.data(withJSONObject: object).write(to: url)
+    }
+
+    func testAClearRecoversFromACountThatCannotBeRight() throws {
+        for (count, next) in [(Int.max, 1), (Int.max - 1, Int.max), (-1, 1), (Int.min, 1)] {
+            for (isInMarker, isInFile) in [(true, false), (false, true), (true, true)] {
+                let name = "\(count) marker: \(isInMarker) file: \(isInFile)"
+                try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+                let (tunnel, app) = try makeStoresWithAStaleBuffer()
+                let previous = try XCTUnwrap(epoch(in: markerURL))
+                if isInMarker { try overwriteGeneration(in: markerURL, with: count) }
+                if isInFile { try overwriteGeneration(in: fileURL, with: count) }
+
+                try app.clear()
+
+                // A count of one file only loses to a greater one of the other.
+                let expected = count < 0 && !(isInMarker && isInFile) ? 2 : next
+                XCTAssertEqual(try generation(in: markerURL), expected, name)
+                XCTAssertEqual(try generation(in: fileURL), expected, name)
+                XCTAssertNotEqual(try epoch(in: markerURL), previous, name)
+                tunnel.flush()
+                XCTAssertEqual(try app.loadEntries(), [], name)
+                tunnel.record(subject("later.example.com"), .executed)
+                XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"], name)
+                XCTAssertEqual(app.entries().map(\.host), ["later.example.com"], name)
+            }
+        }
+    }
+
     private func epoch(in url: URL) throws -> String? {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         return object["clearEpoch"] as? String

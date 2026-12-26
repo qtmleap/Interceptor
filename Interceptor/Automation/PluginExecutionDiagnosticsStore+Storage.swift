@@ -10,6 +10,12 @@ extension PluginExecutionDiagnosticsStore {
         let clearGeneration: Int
         /// A random value that no other clear has. `nil` when there was none yet, or only ones of earlier versions.
         let clearEpoch: String?
+
+        /// The next clear. The count starts over instead of overflowing: only the epoch has to be new.
+        static func after(_ clearGeneration: Int) -> Self {
+            let next = clearGeneration >= .max ? 1 : max(0, clearGeneration) + 1
+            return Self(clearGeneration: next, clearEpoch: UUID().uuidString)
+        }
     }
 
     /// The published file. Entries of another clear than the latest one were written before it.
@@ -71,8 +77,19 @@ extension PluginExecutionDiagnosticsStore {
     /// `nil` when there is no file, or nothing in it worth keeping. Throws when it cannot be read.
     static func envelope(at fileURL: URL) throws -> Envelope? {
         do {
-            guard let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxFileBytes else { return nil }
-            return try decodeEnvelope(Data(contentsOf: fileURL))
+            return try intactEnvelope(at: fileURL)
+        } catch PluginExecutionDiagnosticsError.damagedFile {
+            return nil
+        }
+    }
+
+    /// `nil` only when there is no file.
+    static func intactEnvelope(at fileURL: URL) throws -> Envelope? {
+        do {
+            guard let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxFileBytes,
+                  let envelope = try decodeEnvelope(Data(contentsOf: fileURL))
+            else { throw PluginExecutionDiagnosticsError.damagedFile }
+            return envelope
         } catch CocoaError.fileReadNoSuchFile {
             return nil
         }
@@ -120,5 +137,23 @@ extension PluginExecutionDiagnosticsStore {
         options.insert(.completeFileProtectionUntilFirstUserAuthentication)
         #endif
         return options
+    }
+}
+
+/// A count that cannot be right is read as none, by both files alike.
+extension PluginExecutionDiagnosticsStore.ClearMarker {
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        clearGeneration = try max(0, container.decode(Int.self, forKey: .clearGeneration))
+        clearEpoch = try container.decodeIfPresent(String.self, forKey: .clearEpoch)
+    }
+}
+
+extension PluginExecutionDiagnosticsStore.Envelope {
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        clearGeneration = try max(0, container.decode(Int.self, forKey: .clearGeneration))
+        clearEpoch = try container.decodeIfPresent(String.self, forKey: .clearEpoch)
+        entries = try container.decode([PluginDiagnosticEntry].self, forKey: .entries)
     }
 }

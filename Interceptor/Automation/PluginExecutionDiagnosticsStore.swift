@@ -48,9 +48,14 @@ struct PluginDiagnosticEntry: Codable, Equatable, Sendable {
 
 enum PluginExecutionDiagnosticsError: LocalizedError, Equatable {
     case storageUnavailable
+    /// The published file is there, but holds nothing that can be read.
+    case damagedFile
 
     var errorDescription: String? {
-        String(localized: "PLUGIN_DIAGNOSTICS_STORAGE_UNAVAILABLE")
+        switch self {
+            case .storageUnavailable: String(localized: "PLUGIN_DIAGNOSTICS_STORAGE_UNAVAILABLE")
+            case .damagedFile: String(localized: "PLUGIN_DIAGNOSTICS_DAMAGED")
+        }
     }
 }
 
@@ -189,10 +194,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             // nothing recorded before comes back when the count starts over.
             chmod(Self.markerURL(of: fileURL).path, 0o600)
             let marked = (try? marker(of: fileURL))?.clearGeneration ?? 0
-            let clear = ClearMarker(
-                clearGeneration: max(marked, (try? Self.envelope(at: fileURL))?.clearGeneration ?? 0) + 1,
-                clearEpoch: UUID().uuidString,
-            )
+            let clear = ClearMarker.after(max(marked, (try? Self.envelope(at: fileURL))?.clearGeneration ?? 0))
             // Written before the removal, so what survives a failed removal is no longer read.
             try writeMarker(clear, of: fileURL)
             do {
@@ -246,30 +248,32 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         queue.sync { write() }
     }
 
-    /// Newest first. Empty when the files cannot be read, which includes a damaged clear marker and a wait for the lock that
-    /// was given up on.
+    /// Newest first. Empty also when the outcomes cannot be read; whoever has to tell the two apart uses `loadEntries`.
     func entries(shouldCancel: (() -> Bool)? = nil) -> [PluginDiagnosticEntry] {
         (try? loadEntries(shouldCancel: shouldCancel)) ?? []
     }
 
-    /// `entries`, but throws `CancellationError` rather than report nothing once the calling task is cancelled or
-    /// `shouldCancel` returns `true` while the lock is wanted, and throws while the clear marker is damaged or cannot be
-    /// read. Outcomes still buffered then stay so.
+    /// Newest first, and empty only when nothing is recorded. Throws `PluginExecutionDiagnosticsError` when the storage is
+    /// unreachable or the file is damaged, `SharedStoreLockError.lockTimeout` when the files stay locked, what reading or
+    /// decoding the clear marker throws, and `CancellationError` once the calling task is cancelled or `shouldCancel`
+    /// returns `true` while the lock is wanted. Outcomes still buffered then stay so.
     func loadEntries(shouldCancel: (() -> Bool)? = nil) throws -> [PluginDiagnosticEntry] {
         // Asked of the calling task by name: the block on `queue` is not promised to run as part of it.
         try withUnsafeCurrentTask { task in
             let isCancelled = { shouldCancel?() == true || task?.isCancelled == true }
             return try queue.sync {
                 write(shouldCancel: isCancelled)
-                guard let fileURL else { return [] }
+                let storage = resolveStorage()
+                guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
+                guard case let .file(fileURL) = storage else { return [] }
                 do {
                     return try locked(fileURL, timeout: lockTimeout, shouldCancel: isCancelled) {
-                        try published(at: fileURL).entries
+                        // Only a reader minds a damaged file: a publication replaces it.
+                        _ = try Self.intactEnvelope(at: fileURL)
+                        return try published(at: fileURL).entries
                     }
                 } catch SharedStoreLockError.cancelled {
                     throw CancellationError()
-                } catch is SharedStoreLockError {
-                    return []
                 }
             }
         }

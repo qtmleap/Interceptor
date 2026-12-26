@@ -135,7 +135,7 @@ final class TokenRecordScannerTests: XCTestCase {
         let fixture = try TuberoseFixture(testCase: self)
         let tuberose = fixture.makeTuberose()
         let lockURLs = OSAllocatedUnfairLock<[URL?]>(initialState: [])
-        tuberose.scanTokens = { _, _, _, lockURL in
+        tuberose.scanTokens = { _, _, _, _, lockURL in
             lockURLs.withLock { $0.append(lockURL) }
             return []
         }
