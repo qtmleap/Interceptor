@@ -39,6 +39,58 @@ final class HistoryLockContentionTests: XCTestCase {
         XCTAssertEqual(try count(Record.self, in: fixture), recorded)
     }
 
+    /// A reset waits for the same lock, and that wait must not be on the main actor.
+    func testAResetWaitingForTheLockLeavesTheMainActorFree() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let directory = URL.temporaryDirectory.appending(path: "reset-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        // Stands in for a store that cannot be opened until it is erased.
+        let storeURL = directory.appending(path: "Mudmouth.sqlite")
+        try Data("damaged".utf8).write(to: storeURL)
+        let lockURL = try SharedStoreLock.defaultURL(findDirectory: { directory })
+        let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        defer { close(descriptor) }
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        let entered = expectation(description: "The store is being erased")
+        let failures = fixture.failures.source
+        let storage = HistoryStorage(
+            open: { [container = fixture.container] in
+                if FileManager.default.fileExists(atPath: storeURL.path) { throw CocoaError(.fileReadCorruptFile) }
+                return container
+            },
+            reset: {
+                try await HistoryStorage.erasePersistedHistory(store: {
+                    XCTAssertFalse(Thread.isMainThread)
+                    entered.fulfill()
+                    try ModelContainer.resetSharedStore(in: SharedContainerCache(), directory: directory)
+                }, failures: failures)
+            },
+            stopCapture: {},
+            checkVPNStatus: { .status(.disconnected) },
+        )
+        let began = ContinuousClock.now
+
+        let resetting = Task { await storage.reset() }
+        await fulfillment(of: [entered], timeout: 10)
+        // Into the wait for the lock, which lasts 5 seconds.
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertLessThan(ContinuousClock.now - began, .seconds(2), "The main actor is not held up by the wait")
+        XCTAssertEqual(storage.state, .resetting)
+        let second = await storage.reset()
+        XCTAssertEqual(second, .refused)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path), "Nothing is deleted without the lock")
+        XCTAssertEqual(fixture.failures.clears, 0)
+
+        flock(descriptor, LOCK_UN)
+        let result = await resetting.value
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeURL.path))
+        XCTAssertEqual(fixture.failures.clears, 1)
+    }
+
     func testADeletionOfSavedDataEndsAndUnblocksConsentWhileTheLockStaysTaken() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         try fixture.insertSplatoon2Record(session: "one")

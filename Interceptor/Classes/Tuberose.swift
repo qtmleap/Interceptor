@@ -128,8 +128,8 @@ public final class Tuberose: ObservableObject {
     private let storage: any TokenStorage
     private let consentStore: UserDefaults
     private var wasConsentGranted: Bool
-    /// Advanced by every withdrawal, so that an Auto Connect waiting across one does not go on.
-    private(set) var autoConnectGeneration = 0
+    /// Advanced by every withdrawal, so that a start waiting across one does not go on.
+    private(set) var consentGeneration = 0
     private var consentObservation: AnyCancellable?
     let diagnostics: PluginExecutionDiagnosticsStore
     let vpn: VPNStatusSource
@@ -216,7 +216,7 @@ public final class Tuberose: ObservableObject {
     func revokeCaptureConsent() {
         CaptureAuthorization.revoke(in: consentStore)
         wasConsentGranted = false
-        autoConnectGeneration += 1
+        consentGeneration += 1
         cancelTokenRefresh()
         activateOnForeground = false
         lastConnectionError = nil
@@ -311,7 +311,7 @@ public final class Tuberose: ObservableObject {
         guard isGranted != wasConsentGranted else { return }
         wasConsentGranted = isGranted
         guard isGranted else {
-            autoConnectGeneration += 1
+            consentGeneration += 1
             cancelTokenRefresh()
             tokens = []
             tokenRefreshError = nil

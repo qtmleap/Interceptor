@@ -169,3 +169,81 @@ final class ConsentAndErasureStateTests: XCTestCase {
         }
     }
 }
+
+/// A start waits for the VPN configuration, and a restart first for the stop. Consent withdrawn and granted again
+/// meanwhile does not revive the request.
+extension ConsentAndErasureStateTests {
+    private enum Wait { case stop, start }
+
+    /// Holds `request` at `wait`, withdraws and grants consent there when `isWithdrawn`, and checks whether the tunnel
+    /// is started.
+    private func perform(
+        _ request: @escaping @MainActor (Tuberose) async -> Void,
+        heldAt wait: Wait,
+        isWithdrawn: Bool,
+    ) async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let gate = MainActorGate()
+        var answers: [Bool] = []
+        let tuberose = fixture.makeTuberose(
+            requestStop: {
+                if wait == .stop { await gate.wait() }
+                fixture.vpn.status = .disconnected
+            },
+            connect: { shouldStart in
+                if wait == .start { await gate.wait() }
+                // A start that was given no check counts as allowed.
+                answers.append(shouldStart?() ?? true)
+                if answers.last == true { fixture.vpn.connect() }
+            },
+        )
+        let running = Task { await request(tuberose) }
+        await gate.entered()
+        if isWithdrawn {
+            tuberose.revokeCaptureConsent()
+            CaptureAuthorization.grant(in: fixture.consentStore)
+        }
+        gate.open()
+        await running.value
+
+        XCTAssertEqual(answers, [!isWithdrawn])
+        XCTAssertEqual(fixture.vpn.connects, isWithdrawn ? 0 : 1)
+        XCTAssertEqual(tuberose.isExpectingCapture, !isWithdrawn)
+        XCTAssertNil(tuberose.lastConnectionError)
+        XCTAssertFalse(tuberose.isUpdatingConnection)
+    }
+
+    private func manualStart(isWithdrawn: Bool) async throws {
+        let request: @MainActor (Tuberose) async -> Void = { tuberose in
+            do {
+                try await tuberose.startVPNTunnel()
+                XCTAssertFalse(isWithdrawn, "A start that was called off says so")
+            } catch {
+                XCTAssertTrue(isWithdrawn && error is CancellationError, "\(error)")
+            }
+        }
+        try await perform(request, heldAt: .start, isWithdrawn: isWithdrawn)
+    }
+
+    func testAManualStartGoesAheadWhileConsentStands() async throws {
+        try await manualStart(isWithdrawn: false)
+    }
+
+    func testAManualStartIsCalledOffForAConsentWithdrawnAndGrantedAgainDuringIt() async throws {
+        try await manualStart(isWithdrawn: true)
+    }
+
+    func testARestartGoesAheadWhileConsentStands() async throws {
+        for wait in [Wait.stop, .start] {
+            try await perform({ await $0.restartCapture() }, heldAt: wait, isWithdrawn: false)
+        }
+    }
+
+    func testARestartIsCalledOffForAConsentWithdrawnAndGrantedAgainDuringTheStop() async throws {
+        try await perform({ await $0.restartCapture() }, heldAt: .stop, isWithdrawn: true)
+    }
+
+    func testARestartIsCalledOffForAConsentWithdrawnAndGrantedAgainDuringTheStart() async throws {
+        try await perform({ await $0.restartCapture() }, heldAt: .start, isWithdrawn: true)
+    }
+}

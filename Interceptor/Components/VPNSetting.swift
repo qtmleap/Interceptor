@@ -26,6 +26,8 @@ struct VPNSetting: View {
                     Task {
                         do {
                             try await client.updateCapture(enabled: enabled)
+                        } catch is CancellationError {
+                            // Called off by a withdrawal of consent, which is nothing to report.
                         } catch {
                             connectionErrorKind = enabled ? ConnectionErrorKind(startFailure: error) : .stop
                             connectionError = error.localizedDescription

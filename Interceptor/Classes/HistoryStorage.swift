@@ -61,11 +61,7 @@ final class HistoryStorage {
 
     init(
         open: @escaping @MainActor () throws -> ModelContainer = { try ModelContainer.openShared() },
-        reset: @escaping @MainActor () async throws -> Void = {
-            try ModelContainer.resetSharedStore()
-            // Kept apart from the store, but part of the history all the same.
-            try await CaptureFailureSource.live.clearAsync()
-        },
+        reset: @escaping @MainActor () async throws -> Void = { try await HistoryStorage.erasePersistedHistory() },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
         checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { await Mudmouth.default.queryVPNStatus() },
@@ -77,6 +73,17 @@ final class HistoryStorage {
         self.checkVPNStatus = checkVPNStatus
         self.waiter = waiter
         retry()
+    }
+
+    /// What a reset erases. Erasing the store waits for the lock shared with the tunnel, so it runs off the main actor.
+    /// Tests replace both steps.
+    static func erasePersistedHistory(
+        store: @escaping @Sendable () throws -> Void = { try ModelContainer.resetSharedStore() },
+        failures: CaptureFailureSource = .live,
+    ) async throws {
+        try await detachedCancellable(store)
+        // Kept apart from the store, but part of the history all the same.
+        try await failures.clearAsync()
     }
 
     /// Lends the open store to `body`, along with the generation it belongs to. The container must not outlive the call,

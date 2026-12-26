@@ -4,9 +4,13 @@ import SwiftUI
 
 /// Starting and stopping the tunnel: every control goes through here.
 extension Tuberose {
-    /// `shouldStart` is asked once the VPN configuration is ready, right before the start.
-    /// Throws `CancellationError` when it says no.
-    func startVPNTunnel(shouldStart: (@MainActor @Sendable () -> Bool)? = nil) async throws {
+    /// Once the VPN configuration is ready, right before the start, asks whether the consent given when the user asked
+    /// still stands, and then `shouldStart`. Throws `CancellationError` when either says no.
+    /// `generation` is the `consentGeneration` of that request, for a caller that waited before getting here.
+    func startVPNTunnel(
+        requestedIn generation: Int? = nil, shouldStart: (@MainActor @Sendable () -> Bool)? = nil,
+    ) async throws {
+        let expectedGeneration = generation ?? consentGeneration
         try requireConsent()
         guard store.loadError == nil else { throw CaptureHostList.HostError.unavailable }
         // Validate before Mudmouth generates the certificate.
@@ -14,13 +18,11 @@ extension Tuberose {
         lastDisconnectError = nil
         // A declined start returns like a successful one, so the answer is noted on the way.
         var isCalledOff = false
-        var decide: (@MainActor @Sendable () -> Bool)?
-        if let shouldStart {
-            decide = {
-                let isAllowed = shouldStart()
-                isCalledOff = !isAllowed
-                return isAllowed
-            }
+        let decide: @MainActor @Sendable () -> Bool = {
+            // Consent withdrawn and granted again since the request does not revive it.
+            let isAllowed = self.consentGeneration == expectedGeneration && self.isConsentGranted && shouldStart?() != false
+            isCalledOff = !isAllowed
+            return isAllowed
         }
         if let connect {
             try await connect(decide)
@@ -95,8 +97,10 @@ extension Tuberose {
         guard !isCaptureControlDisabled else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        // Taken before the stop, which a withdrawal may overlap.
+        let generation = consentGeneration
         guard await reportingConnectionFailure(isStopping: true, { try await self.stopVPNTunnelAndWait() }) else { return }
-        await reportingConnectionFailure { try await self.startVPNTunnel() }
+        await reportingConnectionFailure { try await self.startVPNTunnel(requestedIn: generation) }
     }
 
     /// The recovery screen's stop. It also works while the tunnel is still connecting, which other controls wait out.
@@ -117,7 +121,7 @@ extension Tuberose {
         // Nothing may write to a history that is being recovered.
         guard activateOnForeground, isConsentGranted, !isUpdatingConnection, !isStorageRecoveryActive() else { return }
         // Taken before the wait below, to notice a withdrawal or a revocation made during it.
-        let generation = autoConnectGeneration
+        let generation = consentGeneration
         let revocationStamp = pendingRevocations.recordStamp
         guard !reportingPendingRevocation() else { return }
         isUpdatingConnection = true
@@ -140,7 +144,7 @@ extension Tuberose {
 
     /// Whether a start nobody asked for may still go ahead, compared with what was true before the first wait.
     private func isAutoConnectAllowed(generation: Int, revocationStamp: String?) -> Bool {
-        generation == autoConnectGeneration && activateOnForeground && isConsentGranted && !isStorageRecoveryActive()
+        generation == consentGeneration && activateOnForeground && isConsentGranted && !isStorageRecoveryActive()
             // Checked last, as it publishes why. One settled during the wait still calls it off.
             && !reportingPendingRevocation() && revocationStamp == pendingRevocations.recordStamp
     }
