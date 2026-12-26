@@ -335,6 +335,42 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path), "A publication puts the marker back")
     }
 
+    private func overwriteMarkerWithAnOlderGeneration() throws {
+        try Data(#"{"clearGeneration":0}"#.utf8).write(to: markerURL)
+    }
+
+    private func generation(in url: URL) throws -> Int? {
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return object["clearGeneration"] as? Int
+    }
+
+    func testAMarkerBehindTheFileDoesNotBringBackWhatWasCleared() throws {
+        let (tunnel, app) = try makeStoresWithAStaleBuffer()
+        try overwriteMarkerWithAnOlderGeneration()
+
+        tunnel.flush()
+
+        XCTAssertEqual(try publishedHosts(), [])
+        XCTAssertTrue(app.entries().isEmpty)
+        XCTAssertEqual(try generation(in: markerURL), 1, "A publication repairs the marker")
+        XCTAssertEqual(try generation(in: fileURL), 1)
+        tunnel.record(subject("later.example.com"), .executed)
+        XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"])
+    }
+
+    func testAMarkerBehindTheFileNeitherHidesNorReplacesWhatWasPublishedSince() throws {
+        let (tunnel, app) = try makeStoresWithAStaleBuffer()
+        app.record(subject("newer.example.com"), .executed)
+        app.flush()
+        try overwriteMarkerWithAnOlderGeneration()
+
+        XCTAssertEqual(try PluginExecutionDiagnosticsStore(fileURL: fileURL).loadEntries().map(\.host), ["newer.example.com"])
+        tunnel.flush()
+
+        XCTAssertEqual(try publishedHosts(), ["newer.example.com"])
+        XCTAssertEqual(try generation(in: fileURL), 1)
+    }
+
     func testAClearCountsPastTheFileWhenTheMarkerIsDamaged() throws {
         let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
         try store.clear()

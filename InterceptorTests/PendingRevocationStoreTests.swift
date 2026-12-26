@@ -8,6 +8,8 @@
 @testable import AutomationCore
 import Foundation
 @testable import Interceptor
+import Mudmouth
+import NetworkExtension
 import XCTest
 
 @MainActor
@@ -83,6 +85,68 @@ final class PendingRevocationStoreTests: XCTestCase {
         await tuberose.autoConnect { attempts += 1 }
         XCTAssertEqual(attempts, 1)
         XCTAssertNil(tuberose.lastConnectionError)
+    }
+
+    /// Runs Auto Connect and applies `change` while it waits for the VPN status.
+    private func autoConnectAttempts(
+        duringStatusRead change: (Tuberose, TuberoseFixture) throws -> Void,
+    ) async throws -> (attempts: Int, tuberose: Tuberose) {
+        let fixture = try TuberoseFixture(testCase: self)
+        let gate = MainActorGate()
+        var source = fixture.vpn.source
+        source.current = {
+            await gate.wait()
+            return .disconnected
+        }
+        let tuberose = fixture.makeTuberose(vpnSource: source)
+        tuberose.activateOnForeground = true
+        var attempts = 0
+        let connecting = Task { await tuberose.autoConnect { attempts += 1 } }
+        await gate.entered()
+        // Opened even when the change throws, so the task never outlives the test.
+        defer { gate.open() }
+        try change(tuberose, fixture)
+        gate.open()
+        await connecting.value
+        return (attempts, tuberose)
+    }
+
+    func testAutoConnectStartsWhenNothingChangesWhileTheStatusIsRead() async throws {
+        let result = try await autoConnectAttempts { _, _ in }
+
+        XCTAssertEqual(result.attempts, 1)
+    }
+
+    func testAutoConnectIsRefusedForARevocationRecordedWhileTheStatusIsRead() async throws {
+        let result = try await autoConnectAttempts { _, fixture in
+            try fixture.pendingRevocations.insert("plugin|a")
+        }
+
+        XCTAssertEqual(result.attempts, 0)
+        XCTAssertEqual(result.tuberose.lastConnectionError, String(localized: "AUTO_CONNECT_REVOCATION_PENDING"))
+        XCTAssertFalse(result.tuberose.isUpdatingConnection)
+    }
+
+    func testAutoConnectIsRefusedForARevocationRecordedAndSettledWhileTheStatusIsRead() async throws {
+        let result = try await autoConnectAttempts { _, fixture in
+            try fixture.pendingRevocations.insert("plugin|a")
+            try fixture.pendingRevocations.remove("plugin|a")
+        }
+
+        XCTAssertEqual(result.attempts, 0)
+        XCTAssertNil(result.tuberose.lastConnectionError, "Nothing is pending any more")
+    }
+
+    func testAutoConnectIsRefusedForAConsentWithdrawnWhileTheStatusIsRead() async throws {
+        let result = try await autoConnectAttempts { tuberose, fixture in
+            tuberose.revokeCaptureConsent()
+            // Granted and switched on again, so only the withdrawal itself can stop the start.
+            CaptureAuthorization.grant(in: fixture.consentStore)
+            tuberose.activateOnForeground = true
+        }
+
+        XCTAssertEqual(result.attempts, 0)
+        XCTAssertNil(result.tuberose.lastConnectionError)
     }
 
     func testFailedWritesBlockEverythingUntilTheFlagIsCleared() throws {

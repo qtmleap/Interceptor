@@ -10,6 +10,7 @@ enum PendingRevocationStoreError: Error, Equatable {
 struct PendingRevocationStore: Sendable {
     /// Set when the list itself could not be written. The list is then not trustworthy, so everything is blocked.
     static let writeFailedKey = "pendingRevocationWriteFailed"
+    private static let recordStampKey = "pendingRevocationRecordStamp"
 
     /// `nil` without an App Group container, where nothing can be read or written. Asked on every use, because the
     /// container can become reachable after launch.
@@ -40,6 +41,16 @@ struct PendingRevocationStore: Sendable {
     /// Only for a caller that has settled every revocation and persisted the result.
     func clearWriteFailure() {
         defaults.removeObject(forKey: Self.writeFailedKey)
+    }
+
+    /// Changes whenever a revocation is recorded or a write fails, and stays changed once that is settled. Compared
+    /// across a suspension to notice one that came and went.
+    var recordStamp: String? {
+        defaults.string(forKey: Self.recordStampKey)
+    }
+
+    private func noteRecord() {
+        defaults.set(UUID().uuidString, forKey: Self.recordStampKey)
     }
 
     static var shared: PendingRevocationStore {
@@ -74,6 +85,7 @@ struct PendingRevocationStore: Sendable {
     }
 
     func insert(_ id: String) throws {
+        noteRecord()
         try flaggingFailure {
             // Read and written at one location, so a list that just became reachable is never overwritten unread.
             let url = fileURL
@@ -94,6 +106,7 @@ struct PendingRevocationStore: Sendable {
     }
 
     func replace(_ ids: Set<String>) throws {
+        if !ids.isEmpty { noteRecord() }
         try flaggingFailure { try write(ids, to: fileURL) }
     }
 
@@ -101,6 +114,7 @@ struct PendingRevocationStore: Sendable {
         do {
             try operation()
         } catch {
+            noteRecord()
             defaults.set(true, forKey: Self.writeFailedKey)
             throw error
         }

@@ -21,6 +21,10 @@ struct ConsentWithdrawalResult {
 }
 
 extension Tuberose {
+    func requireConsent() throws {
+        guard isConsentGranted else { throw CaptureAuthorization.Failure.consentRequired }
+    }
+
     /// Granting consent again has to wait for these.
     var isConsentGrantBlocked: Bool {
         isDeletingSavedData || isWithdrawingConsent

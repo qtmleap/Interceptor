@@ -103,16 +103,18 @@ extension Tuberose {
     func autoConnect(connect override: (@MainActor () async throws -> Void)? = nil) async {
         // Nothing may write to a history that is being recovered.
         guard activateOnForeground, isConsentGranted, !isUpdatingConnection, !isStorageRecoveryActive() else { return }
-        // A plugin the user revoked may still hold its grant, so nothing reconnects on its own.
-        guard !pendingRevocations.hasPending else {
-            lastConnectionError = String(localized: "AUTO_CONNECT_REVOCATION_PENDING")
-            return
-        }
+        // Taken before the wait below, to notice a withdrawal or a revocation made during it.
+        let generation = autoConnectGeneration
+        let revocationStamp = pendingRevocations.recordStamp
+        guard !reportingPendingRevocation() else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
         // Read again: at launch the observed status may not be loaded yet.
         let status = await vpn.current()
-        guard !isStorageRecoveryActive(), !status.isCaptureRunning, status != .disconnecting else { return }
+        guard generation == autoConnectGeneration, activateOnForeground, isConsentGranted,
+              !isStorageRecoveryActive(), !status.isCaptureRunning, status != .disconnecting,
+              // Checked last and right before the start. One settled during the wait still calls it off.
+              !reportingPendingRevocation(), revocationStamp == pendingRevocations.recordStamp else { return }
         await reportingConnectionFailure {
             if let override {
                 try await override()
@@ -120,6 +122,13 @@ extension Tuberose {
                 try await self.startVPNTunnel()
             }
         }
+    }
+
+    /// A plugin the user revoked may still hold its grant, so nothing reconnects on its own.
+    private func reportingPendingRevocation() -> Bool {
+        guard pendingRevocations.hasPending else { return false }
+        lastConnectionError = String(localized: "AUTO_CONNECT_REVOCATION_PENDING")
+        return true
     }
 
     /// `false` when the operation did not succeed.

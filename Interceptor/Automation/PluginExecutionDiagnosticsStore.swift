@@ -61,7 +61,6 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     static let maxEntries = 64
     /// Seconds a locked operation waits for another holder of the lock, which may be a suspended or stuck process.
     static let defaultLockTimeout: TimeInterval = 5
-    private static let maxFileBytes = 256 * 1_024
 
     /// Where the outcomes are kept.
     enum StorageBacking: Equatable, Sendable {
@@ -93,16 +92,6 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private struct Buffered {
         let generation: Int
         var entry: PluginDiagnosticEntry
-    }
-
-    private struct ClearMarker: Codable {
-        let clearGeneration: Int
-    }
-
-    /// The published file. Entries of another generation than the marker's were written before a clear.
-    private struct Envelope: Codable {
-        let clearGeneration: Int
-        let entries: [PluginDiagnosticEntry]
     }
 
     // Both are confined to `queue`.
@@ -217,7 +206,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             host: String(subject.host.prefix(253)),
             pluginID: subject.pluginID.map(Self.key(forRevision:)),
         )
-        guard let fileURL, let generation = try? readGeneration(of: fileURL) else { return }
+        guard let fileURL, let generation = try? recordingGeneration(of: fileURL) else { return }
         queue.async { [self] in
             let entry = PluginDiagnosticEntry(
                 host: subject.host, pluginID: subject.pluginID,
@@ -268,7 +257,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
                 guard let fileURL else { return [] }
                 do {
                     return try locked(fileURL, timeout: lockTimeout, shouldCancel: isCancelled) {
-                        try stored(at: fileURL, in: readGeneration(of: fileURL))
+                        try published(at: fileURL).entries
                     }
                 } catch SharedStoreLockError.cancelled {
                     throw CancellationError()
@@ -277,34 +266,6 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
                 }
             }
         }
-    }
-
-    /// Only the entries published in `generation`. Needs the lock.
-    private func stored(at fileURL: URL, in generation: Int) -> [PluginDiagnosticEntry] {
-        guard let envelope = try? Self.envelope(at: fileURL), envelope.clearGeneration == generation else { return [] }
-        return envelope.entries
-    }
-
-    /// `nil` when there is no file, or nothing in it worth keeping. Throws when it cannot be read.
-    private static func envelope(at fileURL: URL) throws -> Envelope? {
-        do {
-            guard let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxFileBytes else { return nil }
-            return try decodeEnvelope(Data(contentsOf: fileURL))
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
-        }
-    }
-
-    /// Files of earlier versions are a bare list of entries, which counts as generation 0.
-    private static func decodeEnvelope(_ data: Data) -> Envelope? {
-        let decoder = JSONDecoder()
-        if let envelope = try? decoder.decode(Envelope.self, from: data) { return envelope }
-        guard let entries = try? decoder.decode([PluginDiagnosticEntry].self, from: data) else { return nil }
-        return Envelope(clearGeneration: 0, entries: entries)
-    }
-
-    private static func markerURL(of fileURL: URL) -> URL {
-        fileURL.appendingPathExtension("cleared")
     }
 
     /// Never removed: a new file would not exclude the holders of the old one.
@@ -339,13 +300,14 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// Merges the buffered outcomes into the file. Needs the lock.
     private func publish(to fileURL: URL) throws {
-        let generation = try readGeneration(of: fileURL)
-        // Put back while it is missing, so that `record` need not read the whole file.
-        if try markedGeneration(of: fileURL) == nil { try writeMarker(generation, of: fileURL) }
+        let published = try published(at: fileURL)
+        let generation = published.generation
+        // Puts back a missing marker, so that `record` need not read the whole file, and repairs one that is behind.
+        if published.markedGeneration != generation { try writeMarker(generation, of: fileURL) }
         let current = pending.values.filter { $0.generation == generation }.map(\.entry)
         pending = [:]
         guard !current.isEmpty else { return }
-        var merged = Dictionary(stored(at: fileURL, in: generation).map { ($0.subject, $0) }) { first, _ in first }
+        var merged = Dictionary(published.entries.map { ($0.subject, $0) }) { first, _ in first }
         for entry in current {
             let subject = entry.subject
             if merged[subject] != nil {
@@ -356,44 +318,5 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         }
         let newest = Array(merged.values.sorted { $0.lastAt > $1.lastAt }.prefix(Self.maxEntries))
         try write(Envelope(clearGeneration: generation, entries: newest), to: fileURL)
-    }
-}
-
-private extension PluginExecutionDiagnosticsStore {
-    /// Advanced by every `clear`, in whichever process ran it. Throws while the marker is damaged or cannot be read. While
-    /// there is no marker it is the count the file was published with, so a lost one brings nothing back.
-    func readGeneration(of fileURL: URL) throws -> Int {
-        try markedGeneration(of: fileURL) ?? max(0, Self.envelope(at: fileURL)?.clearGeneration ?? 0)
-    }
-
-    /// `nil` only when there is no marker file. A damaged one is not a count of 0: that would bring back what was erased.
-    func markedGeneration(of fileURL: URL) throws -> Int? {
-        let data: Data
-        do {
-            data = try Data(contentsOf: Self.markerURL(of: fileURL))
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
-        }
-        return try JSONDecoder().decode(ClearMarker.self, from: data).clearGeneration
-    }
-
-    /// Needs the lock. An atomic replacement keeps the permissions of the old file, so they are set on both sides of it.
-    func writeMarker(_ generation: Int, of fileURL: URL) throws {
-        let markerURL = Self.markerURL(of: fileURL)
-        chmod(markerURL.path, 0o600)
-        try write(ClearMarker(clearGeneration: generation), to: markerURL)
-        chmod(markerURL.path, 0o600)
-    }
-
-    func write(_ value: some Encodable, to url: URL) throws {
-        try JSONEncoder().encode(value).write(to: url, options: writingOptions)
-    }
-
-    var writingOptions: Data.WritingOptions {
-        var options: Data.WritingOptions = [.atomic]
-        #if os(iOS)
-        options.insert(.completeFileProtectionUntilFirstUserAuthentication)
-        #endif
-        return options
     }
 }

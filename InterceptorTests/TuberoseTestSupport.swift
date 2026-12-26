@@ -243,7 +243,7 @@ final class TuberoseFixture {
     func makeTuberose(
         consentStore: UserDefaults? = nil, observeLifecycle: Bool = false,
         requestStop: (@MainActor () async throws -> Void)? = nil,
-        isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },
+        isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false }, vpnSource: VPNStatusSource? = nil,
     ) -> Tuberose {
         let history = history
         let tuberose = Tuberose(
@@ -253,7 +253,7 @@ final class TuberoseFixture {
             preferences: preferences,
             pendingRevocations: pendingRevocations,
             diagnostics: diagnostics,
-            vpn: vpn.source,
+            vpn: vpnSource ?? vpn.source,
             stopWaiter: vpn.waiter,
             connect: { self.vpn.connect() },
             disconnect: { self.vpn.disconnect() },

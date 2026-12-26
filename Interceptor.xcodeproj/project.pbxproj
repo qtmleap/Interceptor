@@ -107,6 +107,7 @@
 				Automation/HTTPPluginProcessor.swift,
 				Automation/PendingRevocationStore.swift,
 				Automation/PluginExecutionDiagnosticsStore.swift,
+				"Automation/PluginExecutionDiagnosticsStore+Storage.swift",
 				Automation/HTTPPluginOutboundDispatcher.swift,
 				Automation/HTTPPluginFetchDispatcher.swift,
 				Automation/HTTPPluginOutboundTransport.swift,
