@@ -44,6 +44,41 @@ jobs:
         with:
           command: 'ruby -c fastlane/Fastfile; ruby fastlane/test/run_all.rb; bash -n scripts/ci-release.sh scripts/ci-release-cleanup.sh scripts/verify-toolchain.sh'
 
+  swiftlint:
+    name: SwiftLint
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ubuntu-latest, docker]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: SwiftLint check
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/work:ro" -w /work \
+            ghcr.io/realm/swiftlint:0.65.1@sha256:f47e083201e47a136cda5ae847595bfe00226c444ca226fa74fa5dc648a9b057 \
+            swiftlint lint --strict --no-cache --reporter github-actions-logging
+
+  swiftformat:
+    # Existing files do not pass yet. The release verifier requires this whole workflow run to
+    # succeed, so keep the job non-blocking until the sources are formatted, then drop continue-on-error.
+    name: SwiftFormat (advisory)
+    continue-on-error: true
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ubuntu-latest, docker]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: SwiftFormat check
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/work:ro" -w /work \
+            ghcr.io/nicklockwood/swiftformat:0.64.8@sha256:92c0604a382324aa0df61abb3fbc006cc629c6da85580ae9eb5f1fe883cac3b8 \
+            --lint --cache ignore .
+
   simulator:
     needs: ["ci-change-scope"]
     name: Build and test (Xcode 27)
