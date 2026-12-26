@@ -15,6 +15,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  policy:
+    name: Workflow & Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows (actionlint)
+        run: |
+          docker run --rm \
+            --volume "$PWD:/work:ro" \
+            --workdir /work \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -verbose
+
+      - name: Validate Fastlane Ruby syntax
+        run: |
+          set -euo pipefail
+          for f in fastlane/Fastfile fastlane/Appfile fastlane/Matchfile; do
+            [ -f "$f" ] && ruby -c "$f"
+          done
+
+      - name: Validate plists & AppIcon alpha channel
+        run: |
+          python3 - <<'PY'
+          import pathlib, plistlib, sys
+
+          failed = False
+          root = pathlib.Path(".")
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts or not p.is_file():
+                  continue
+              if p.name == "Info.plist" or p.suffix in {".xcprivacy", ".entitlements"}:
+                  try:
+                      with p.open("rb") as f:
+                          plistlib.load(f)
+                  except Exception as exc:
+                      print(f"::error file={p}::Invalid plist: {exc}")
+                      failed = True
+              elif "AppIcon.appiconset" in p.parts and p.suffix == ".png":
+                  data = p.read_bytes()
+                  if len(data) < 26 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                      print(f"::error file={p}::Not a valid PNG file")
+                      failed = True
+                      continue
+                  color_type = data[25]
+                  has_trns = b"tRNS" in data[:4096]
+                  if color_type in (4, 6) or has_trns:
+                      print(f"::error file={p}::AppIcon contains an alpha channel (App Store rejects it)")
+                      failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
   simulator:
     name: Unit Tests (Xcode 27)
     runs-on: xcode-27
