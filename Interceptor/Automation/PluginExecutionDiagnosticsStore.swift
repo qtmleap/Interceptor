@@ -110,6 +110,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private var isFlushScheduled = false
     private var retryCount = 0
     private let publicationFailure = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+    /// Set while `flush(timeout:)` runs. No publication waits for the lock past it.
+    private let flushDeadline = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
 
     /// Why the latest publication failed, whose outcomes are still buffered. `nil` once they are published or discarded.
     var publicationError: (any Error)? {
@@ -257,6 +259,15 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         queue.sync { write() }
     }
 
+    /// `flush` for a process being stopped. The lock is waited for only until `timeout` from now, also by a publication
+    /// queued ahead and already waiting. What is not written by then stays buffered.
+    func flush(timeout: Duration) {
+        let deadline = ContinuousClock.now + timeout
+        flushDeadline.withLock { $0 = deadline }
+        defer { flushDeadline.withLock { if $0 == deadline { $0 = nil } } }
+        flush()
+    }
+
     /// Newest first. Empty also when the outcomes cannot be read; whoever has to tell the two apart uses `loadEntries`.
     func entries(shouldCancel: (() -> Bool)? = nil) -> [PluginDiagnosticEntry] {
         (try? loadEntries(shouldCancel: shouldCancel)) ?? []
@@ -325,12 +336,15 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         guard isRecordingAllowed() else { return discardPending() }
         // What cannot be located, locked or written stays buffered, under the clear it was recorded after.
         guard let fileURL else { return }
+        let isGivenUp = { [flushDeadline] in
+            shouldCancel?() == true || flushDeadline.withLock { $0.map { $0 <= .now } == true }
+        }
         do {
-            try locked(fileURL, timeout: lockTimeout, shouldCancel: shouldCancel) { try publish(to: fileURL) }
+            try locked(fileURL, timeout: lockTimeout, shouldCancel: isGivenUp) { try publish(to: fileURL) }
             // Nothing was added meanwhile: `pending` changes only on `queue`, which this is on.
             discardPending()
         } catch SharedStoreLockError.cancelled {
-            // Only the reader that asked for this write gave up.
+            // The reader that asked for this write gave up, or a stop ran out of time.
             scheduleFlush(after: flushDelay)
         } catch {
             publicationFailure.withLock { $0 = error }

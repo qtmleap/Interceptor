@@ -112,6 +112,29 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])
     }
 
+    /// A stop cannot wait out the lock, not even behind a publication that is already waiting for it.
+    func testAFlushWithATimeoutCutsShortAQueuedPublicationsWaitForTheLock() throws {
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 0.05)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let release = try holdReleasableLock(of: store)
+        store.record(subject("a.example.com"), .executed)
+        store.waitForBufferedRecords()
+        // Long enough for the scheduled publication to be waiting for the lock, for up to 5 seconds.
+        usleep(500_000)
+
+        let started = ContinuousClock.now
+        store.flush(timeout: .milliseconds(300))
+
+        // Well short of the two waits of 5 seconds each.
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        release()
+        // The deadline ended with its flush, so what stayed buffered is published.
+        store.flush()
+        XCTAssertNil(store.publicationError)
+        XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])
+    }
+
     func testAMissingFileReadsAsNoOutcomes() throws {
         XCTAssertEqual(try PluginExecutionDiagnosticsStore(fileURL: fileURL).loadEntries(), [])
         XCTAssertEqual(try PluginExecutionDiagnosticsStore(storage: .disabled).loadEntries(), [])

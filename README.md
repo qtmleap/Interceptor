@@ -44,7 +44,7 @@ From the Interceptor directory, clone Mudmouth if it does not already exist:
 
 ```bash
 git clone https://github.com/qtmleap/Mudmouth.git ../Mudmouth
-git -C ../Mudmouth checkout 5bc2a868fc1fd260432c27cb3f5bc7f68757e868
+git -C ../Mudmouth checkout bc5c674b4312b76f543dec4caf7cb5955408d50c
 xcodebuild -resolvePackageDependencies -project Interceptor.xcodeproj -scheme Interceptor
 open Interceptor.xcodeproj
 ```

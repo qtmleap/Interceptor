@@ -20,6 +20,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     @MainActor private var outboundProbe: HTTPPluginOutboundProbe?
     #endif
     private let lifecycle = TunnelLifecycle()
+    private static let diagnosticsFlushTimeout = Duration.milliseconds(1_500)
 
     /// どういうときに呼ばれるの、これ
     /// NOTE: startVPNTunnelが実行されたときのオプションがここで渡される
@@ -196,7 +197,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         await MITM.stopTunnel()
         let drained = await processor?.waitUntilStopped() ?? true
-        PluginExecutionDiagnosticsStore.shared.flush()
+        // A stop is waited for only so long, and the lock of the diagnostics may be held by a suspended app.
+        PluginExecutionDiagnosticsStore.shared.flush(timeout: Self.diagnosticsFlushTimeout)
         #if DEBUG
         _ = await probe?.finish(drained: drained)
         #else

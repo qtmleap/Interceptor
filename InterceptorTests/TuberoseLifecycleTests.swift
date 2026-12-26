@@ -57,7 +57,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.writeCount, 0)
     }
 
-    func testConsentedInitLoadsLocalAndMigratesLegacyWithoutDeletingIt() throws {
+    func testConsentedInitLoadsLocalAndMigratesLegacyWithoutDeletingIt() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let local = try TokenFixture.token(host: splatoon2, accessToken: "local")
         let staleLegacy = try TokenFixture.token(host: splatoon2, accessToken: "stale-legacy")
@@ -65,7 +65,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         fixture.storage.local[splatoon2] = local
         fixture.storage.legacy = [splatoon2: staleLegacy, splatoon3: legacy]
 
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
 
         XCTAssertEqual(tuberose.tokens, [legacy, local], "Tokens follow the default host order")
         XCTAssertEqual(fixture.storage.local, [splatoon2: local, splatoon3: legacy])
@@ -74,16 +74,17 @@ final class TuberoseLifecycleTests: XCTestCase {
         XCTAssertEqual(fixture.storage.deleteCount, 0)
 
         // The migrated copy is now local, so a relaunch must not write again.
-        XCTAssertEqual(fixture.makeTuberose().tokens, [legacy, local])
+        let relaunched = await fixture.makeLoadedTuberose()
+        XCTAssertEqual(relaunched.tokens, [legacy, local])
         XCTAssertEqual(fixture.storage.writeCount, 1)
     }
 
-    func testUnreadableLocalTokenIsNotReplacedByLegacyData() throws {
+    func testUnreadableLocalTokenIsNotReplacedByLegacyData() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.storage.legacy[splatoon2] = try TokenFixture.token(host: splatoon2)
         fixture.storage.readErrorHosts = [splatoon2]
 
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
 
         XCTAssertTrue(tuberose.tokens.isEmpty)
         XCTAssertEqual(tuberose.tokenRefreshError, TokenStorageUnreadable().localizedDescription)
@@ -109,7 +110,7 @@ final class TuberoseLifecycleTests: XCTestCase {
     func testWithdrawRevokesInjectedConsentAndClearsState() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         fixture.storage.local[splatoon2] = try TokenFixture.token(host: splatoon2)
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
         tuberose.activateOnForeground = true
         XCTAssertEqual(tuberose.tokens.count, 1)
         XCTAssertTrue(fixture.preferences.bool(forKey: "ACTIVATE_ON_FOREGROUND"))
@@ -176,7 +177,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         fixture.storage.local = [splatoon3: kept, splatoon2: deleted]
         fixture.storage.legacy = [splatoon2: deleted]
         try fixture.insertSplatoon2Record(session: "before-deletion", capturedAt: .now.addingTimeInterval(-60))
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
 
         try tuberose.deleteToken(forHost: splatoon2)
 
@@ -186,7 +187,8 @@ final class TuberoseLifecycleTests: XCTestCase {
         // Neither an older record nor the synced copy may bring it back.
         try await tuberose.refreshTokensFromRecords(in: fixture.context)
         XCTAssertEqual(tuberose.tokens, [kept])
-        XCTAssertEqual(fixture.makeTuberose().tokens, [kept])
+        let relaunched = await fixture.makeLoadedTuberose()
+        XCTAssertEqual(relaunched.tokens, [kept])
         XCTAssertEqual(fixture.storage.legacy, [splatoon2: deleted])
     }
 
@@ -249,7 +251,7 @@ final class TuberoseLifecycleTests: XCTestCase {
         let stored = try TokenFixture.token(host: splatoon2)
         fixture.storage.local[splatoon2] = stored
         try fixture.insertSplatoon2Record(session: "one")
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
 
         try await tuberose.clearAllHistory(in: fixture.context)
 
@@ -275,7 +277,7 @@ final class TuberoseLifecycleTests: XCTestCase {
             smash: TokenFixture.token(host: smash),
         ]
         fixture.storage.deleteErrorHosts = [splatoon3]
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
 
         XCTAssertThrowsError(try tuberose.deleteToken(forHost: splatoon3)) {
             XCTAssertEqual($0 as? MockTokenStorage.Failure, .delete)
@@ -326,7 +328,7 @@ extension TuberoseLifecycleTests {
         fixture.storage.local = [splatoon2: unreadable, splatoon3: readable]
         fixture.storage.readErrorHosts = [splatoon2]
 
-        let tuberose = fixture.makeTuberose()
+        let tuberose = await fixture.makeLoadedTuberose()
 
         XCTAssertEqual(tuberose.tokens, [readable])
         XCTAssertNotNil(tuberose.tokenRefreshError)

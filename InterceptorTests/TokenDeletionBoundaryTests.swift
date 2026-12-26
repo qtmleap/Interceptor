@@ -173,7 +173,7 @@ final class TokenDeletionBoundaryTests: XCTestCase {
         try tuberose.deleteToken(forHost: splatoon2)
         try await tuberose.refreshTokensFromRecords()
         XCTAssertEqual(listedIDs(fixture)?.count, 1)
-        XCTAssertEqual(digests(fixture), [TokenRecordScanner.digest(of: "deleted")])
+        XCTAssertEqual(digests(fixture), try [digest(of: "deleted")])
 
         // Captured before the deletion, and only now written by the tunnel.
         try fixture.insertSplatoon2Record(session: "deleted", capturedAt: .now.addingTimeInterval(10))
@@ -256,6 +256,53 @@ final class TokenDeletionBoundaryTests: XCTestCase {
             try tuberose.deleteToken(forHost: splatoon2)
         }
 
-        XCTAssertEqual(digests(fixture), (5 ..< count).map { TokenRecordScanner.digest(of: "\($0)") })
+        XCTAssertEqual(digests(fixture), try (5 ..< count).map { try digest(of: "\($0)") })
+    }
+
+    /// The server lets a session cookie be used again, so only the `X-GameWebToken` sent with it is new.
+    func testAReusedSessionCookieIsTakenAgainOnlyWithANewGameWebToken() async throws {
+        let sessions = [
+            (host: splatoon2, cookie: "iksm_session=reused"),
+            (host: "app.smashbros.nintendo.net", cookie: "super_smash_session=reused"),
+        ]
+        for (host, cookie) in sessions {
+            let fixture = try TuberoseFixture(testCase: self)
+            try fixture.insertSessionRecord(host: host, cookie: cookie)
+            let tuberose = fixture.makeTuberose()
+            try await tuberose.refreshTokensFromRecords()
+            try tuberose.deleteToken(forHost: host)
+            try await tuberose.refreshTokensFromRecords()
+
+            // Captured before the deletion, and only now written by the tunnel.
+            try fixture.insertSessionRecord(host: host, cookie: cookie, capturedAt: .now.addingTimeInterval(10))
+            try await tuberose.refreshTokensFromRecords()
+
+            XCTAssertEqual(accessTokens(tuberose), [], host)
+            XCTAssertNil(fixture.storage.local[host], host)
+
+            try fixture.insertSessionRecord(host: host, cookie: cookie, signature: "ZGVm", capturedAt: .now.addingTimeInterval(20))
+            let relaunched = fixture.makeTuberose()
+            try await relaunched.refreshTokensFromRecords()
+
+            XCTAssertEqual(accessTokens(relaunched), ["reused"], host)
+            XCTAssertEqual(fixture.storage.local[host]?.gtoken.signature, "ZGVm", host)
+        }
+    }
+
+    /// Digests of bullet tokens remembered by an earlier build keep matching.
+    func testABulletTokenIsDigestedOnItsOwn() throws {
+        let digests = try ["YWJj", "ZGVm"].map { signature in
+            try TokenRecordScanner.digest(of: AccessToken(
+                contentId: .SP3, host: "api.lp1.av5ja.srv.nintendo.net",
+                gtoken: TokenFixture.gameWebToken(signature: signature), accessToken: "abc",
+            ))
+        }
+
+        // SHA-256 of "abc".
+        XCTAssertEqual(digests, Array(repeating: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", count: 2))
+    }
+
+    private func digest(of accessToken: String) throws -> String {
+        try TokenRecordScanner.digest(of: TokenFixture.token(host: splatoon2, accessToken: accessToken))
     }
 }

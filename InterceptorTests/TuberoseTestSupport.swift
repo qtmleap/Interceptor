@@ -12,51 +12,16 @@ import NetworkExtension
 import SwiftData
 import XCTest
 
-/// In-memory token store that counts every access and can fail for chosen hosts.
-final class MockTokenStorage: TokenStorage {
-    enum Failure: Error { case read, delete }
-
-    var local: [String: AccessToken] = [:]
-    var legacy: [String: AccessToken] = [:]
-    var readErrorHosts: Set<String> = []
-    var deleteErrorHosts: Set<String> = []
-    private(set) var readCount = 0
-    private(set) var legacyReadCount = 0
-    private(set) var writeCount = 0
-    private(set) var deleteCount = 0
-
-    func token(forHost host: String) throws -> AccessToken? {
-        readCount += 1
-        if readErrorHosts.contains(host) { throw Failure.read }
-        return local[host]
-    }
-
-    func legacyToken(forHost host: String) throws -> AccessToken? {
-        legacyReadCount += 1
-        return legacy[host]
-    }
-
-    func setToken(_ token: AccessToken, forHost host: String) throws {
-        writeCount += 1
-        local[host] = token
-    }
-
-    func deleteToken(forHost host: String) throws {
-        deleteCount += 1
-        if deleteErrorHosts.contains(host) { throw Failure.delete }
-        local[host] = nil
-    }
-}
-
 enum TokenFixture {
-    static func gameWebToken() throws -> String {
+    /// Another `signature` stands for a `X-GameWebToken` issued anew.
+    static func gameWebToken(signature: String = "YWJj") throws -> String {
         let header: [String: Any] = ["alg": "RS256", "jku": "https://example.invalid/keys", "kid": "fixture", "typ": "JWT"]
         let payload: [String: Any] = [
             "isChildRestricted": false, "aud": "fixture-audience", "exp": 4_102_444_800, "iat": 1_700_000_000,
             "iss": "fixture-issuer", "sub": 123, "jti": "00000000-0000-0000-0000-000000000001", "typ": "JWT",
             "links": ["networkServiceAccount": ["id": "fixture-account"]], "membership": ["active": true],
         ]
-        return try [header, payload].map(encode).joined(separator: ".") + ".YWJj"
+        return try [header, payload].map(encode).joined(separator: ".") + ".\(signature)"
     }
 
     static func encode(_ object: [String: Any]) throws -> String {
@@ -272,6 +237,13 @@ final class TuberoseFixture {
         return tuberose
     }
 
+    /// `makeTuberose` once the tokens stored before it are shown.
+    func makeLoadedTuberose() async -> Tuberose {
+        let tuberose = makeTuberose()
+        await tuberose.initialTokenLoad?.value
+        return tuberose
+    }
+
     /// A history over `container` that never touches the shared store.
     func makeHistory(
         reset: @escaping @MainActor () throws -> Void = {},
@@ -298,12 +270,17 @@ final class TuberoseFixture {
     }
 
     func insertSplatoon2Record(session: String, capturedAt: Date = .now) throws {
+        try insertSessionRecord(host: "app.splatoon2.nintendo.net", cookie: "iksm_session=\(session)", capturedAt: capturedAt)
+    }
+
+    /// A request that carries a session cookie and the `X-GameWebToken` signed with `signature`.
+    func insertSessionRecord(host: String, cookie: String, signature: String = "YWJj", capturedAt: Date = .now) throws {
         try insertGroup { records in
             let record = try XCTUnwrap(records.first)
             record.capturedAt = capturedAt
-            record.request.host = "app.splatoon2.nintendo.net"
+            record.request.host = host
             record.request.header = try JSONSerialization.data(withJSONObject: [
-                "Cookie": "iksm_session=\(session)", "X-GameWebToken": TokenFixture.gameWebToken(),
+                "Cookie": cookie, "X-GameWebToken": TokenFixture.gameWebToken(signature: signature),
             ])
         }
     }

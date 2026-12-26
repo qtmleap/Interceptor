@@ -9,7 +9,7 @@ import Foundation
 import KeychainAccess
 
 /// Persists extracted tokens. Production uses the Keychain; tests inject an in-memory store.
-protocol TokenStorage {
+protocol TokenStorage: Sendable {
     /// Returns nil only when no token is stored.
     func token(forHost host: String) throws -> AccessToken?
     func setToken(_ token: AccessToken, forHost host: String) throws

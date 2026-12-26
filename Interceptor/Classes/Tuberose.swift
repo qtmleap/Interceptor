@@ -107,6 +107,10 @@ public final class Tuberose: ObservableObject {
     var lastProcessedRecordDate: [String: Date] = [:]
     /// Advanced by every token deletion, so that a scan under way across one is not applied.
     var tokenDeletionGeneration = 0
+    /// Advanced before the main actor reads or writes the stored tokens, so that an earlier read is not shown over that.
+    var tokenLoadGeneration = 0
+    /// The read of the stored tokens at launch; tests wait for it.
+    private(set) var initialTokenLoad: Task<Void, Never>?
 
     /// Advanced by every return to the app and every trip to the background; an automatic start belongs to one.
     var foregroundSession: UInt64 = 0
@@ -202,9 +206,9 @@ public final class Tuberose: ObservableObject {
         historyProvider = historyStorage
         self.captureFailures = captureFailures
         wasConsentGranted = CaptureAuthorization.isGranted(in: consentStore)
-        // Neither read the Keychain nor migrate synced tokens before the user agrees.
+        // Neither read the Keychain nor migrate synced tokens before the user agrees. The launch does not wait for it.
         if wasConsentGranted {
-            loadStoredTokensReportingFailure()
+            initialTokenLoad = Task { [weak self] in await self?.loadStoredTokensOffMain() }
         }
         guard observeLifecycle else { return }
         reloadRecordingError()
@@ -301,6 +305,8 @@ public final class Tuberose: ObservableObject {
         // Consent and deletions may have changed while parsing.
         try requireConsent()
         guard historyStorage.isCurrent(generation), deletions == nil || deletions == tokenDeletionGeneration else { return }
+        // Also when a later write fails, so that the launch's read does not overwrite what this one stored.
+        tokenLoadGeneration += 1
         for result in results {
             // An overlapping refresh already handled something at least as new.
             guard result.newest > (lastProcessedRecordDate[result.host] ?? .distantPast) else { continue }

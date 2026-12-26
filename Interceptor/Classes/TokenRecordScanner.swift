@@ -24,13 +24,19 @@ enum TokenRecordScanner {
     struct Exclusions: Sendable {
         /// Per host, records that are not looked at.
         var records: [String: Set<UUID>] = [:]
-        /// Per host, `digest(of:)` of the access tokens that are passed over, whichever record holds one.
+        /// Per host, `digest(of:)` of the tokens that are passed over, whichever record holds one.
         var tokenDigests: [String: Set<String>] = [:]
     }
 
-    /// What is remembered of a deleted access token in place of the token itself.
-    static func digest(of accessToken: String) -> String {
-        SHA256.hash(data: Data(accessToken.utf8)).map { String(format: "%02x", $0) }.joined()
+    /// What is remembered of a deleted token in place of the token itself. The session cookies of Splatoon 2 and Smash
+    /// are used again for later requests, so the `X-GameWebToken` sent along tells a new capture from the deleted one.
+    /// The bullet token of Splatoon 3 is issued anew each time and is enough on its own.
+    static func digest(of token: AccessToken) -> String {
+        let value = switch token.contentId {
+            case .SP2, .SMSP: "\(token.accessToken)\0\(token.gtoken.signature)"
+            default: token.accessToken
+        }
+        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Records looked at for one search, newest first, and how many of them are read per hold of the lock.
@@ -156,7 +162,7 @@ enum TokenRecordScanner {
                     for record in try context.fetch(records) {
                         // Bad or unrelated responses are ignored; they must not erase saved tokens.
                         guard let found = try? TokenRecordScanner.token(from: record),
-                              !deleted.contains(TokenRecordScanner.digest(of: found.accessToken)) else { continue }
+                              !deleted.contains(TokenRecordScanner.digest(of: found)) else { continue }
                         return Match(token: found, capturedAt: record.capturedAt)
                     }
                     return nil

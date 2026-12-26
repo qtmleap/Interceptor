@@ -3,23 +3,38 @@ import Mudmouth
 import SwiftData
 import SwiftyLogger
 
+/// What one read of the stored tokens found. Reading writes nothing, so it can be made off the main actor and thrown away.
+private struct StoredTokenRead: Sendable {
+    let hosts: [String]
+    var local: [String: AccessToken] = [:]
+    /// Synced by an old version, for hosts with no token on this device and none deleted here.
+    var legacy: [String: AccessToken] = [:]
+    var unreadable: Set<String> = []
+
+    /// An unreadable item is not a missing one, and is not to be replaced with older synced data.
+    init(hosts: [String], deleted: Set<String>, from storage: any TokenStorage) {
+        self.hosts = hosts
+        for host in hosts {
+            do {
+                if let token = try storage.token(forHost: host) {
+                    local[host] = token
+                } else if !deleted.contains(host), let token = try? storage.legacyToken(forHost: host) {
+                    legacy[host] = token
+                }
+            } catch {
+                SwiftyLogger.error("Failed to read the token of \(host): \(error)")
+                unreadable.insert(host)
+            }
+        }
+    }
+}
+
 /// The saved tokens: reading them, deleting them, and keeping deleted ones from coming back.
 extension Tuberose {
     /// A host that cannot be read keeps the token it showed, and the others are loaded before this throws.
     func loadStoredTokens() throws {
-        var isUnreadable = false
-        // Capture configuration edits must not hide tokens that were already saved.
-        let loaded = SSLProxyingListStore.defaultOptions.map(\.host).compactMap { host in
-            do {
-                return try storedToken(forHost: host)
-            } catch {
-                SwiftyLogger.error("Failed to read the token of \(host): \(error)")
-                isUnreadable = true
-                return tokens.first { $0.host == host }
-            }
-        }
-        if loaded != tokens { tokens = loaded }
-        if isUnreadable { throw TokenStorageUnreadable() }
+        tokenLoadGeneration += 1
+        try show(storedTokenReader()())
     }
 
     /// `loadStoredTokens` outside a refresh, which would otherwise report the failure.
@@ -27,16 +42,43 @@ extension Tuberose {
         do { try loadStoredTokens() } catch { noteTokenRefreshFailure(error) }
     }
 
-    /// `nil` only when no token is stored. An unreadable item is not a missing one, and throws rather than be replaced with
-    /// older synced data.
-    private func storedToken(forHost host: String) throws -> AccessToken? {
-        if let local = try storage.token(forHost: host) { return local }
+    /// `loadStoredTokensReportingFailure` for the launch, with the Keychain read off the main actor. What was read is thrown
+    /// away if consent was withdrawn or the tokens were loaded again meanwhile, and read again if one was deleted.
+    func loadStoredTokensOffMain() async {
+        let consent = consentGeneration
+        let loads = tokenLoadGeneration
+        var isWanted: Bool { isConsentGranted && consent == consentGeneration && loads == tokenLoadGeneration }
+        while isWanted {
+            let deletions = tokenDeletionGeneration
+            let read = await Task.detached(priority: .userInitiated, operation: storedTokenReader()).value
+            guard isWanted else { return }
+            // It may hold the deleted one, but the others are still to be shown.
+            guard deletions == tokenDeletionGeneration else { continue }
+            do { try show(read) } catch { noteTokenRefreshFailure(error) }
+            return
+        }
+    }
+
+    /// A read with what it needs from the main actor already taken.
+    private func storedTokenReader() -> @Sendable () -> StoredTokenRead {
+        // Capture configuration edits must not hide tokens that were already saved.
+        let hosts = SSLProxyingListStore.defaultOptions.map(\.host)
         // A token deleted here must not come back from iCloud.
-        guard deletionDates[host] == nil,
-              let legacy = try? storage.legacyToken(forHost: host) else { return nil }
-        // Copy previously synced data without deleting the cloud/other-device copy.
-        try? storage.setToken(legacy, forHost: host)
-        return legacy
+        let deleted = Set(deletionDates.keys)
+        return { [storage] in StoredTokenRead(hosts: hosts, deleted: deleted, from: storage) }
+    }
+
+    private func show(_ read: StoredTokenRead) throws {
+        let loaded = read.hosts.compactMap { host -> AccessToken? in
+            if read.unreadable.contains(host) { return tokens.first { $0.host == host } }
+            if let token = read.local[host] { return token }
+            guard let legacy = read.legacy[host] else { return nil }
+            // Copy previously synced data without deleting the cloud/other-device copy.
+            try? storage.setToken(legacy, forHost: host)
+            return legacy
+        }
+        if loaded != tokens { tokens = loaded }
+        if !read.unreadable.isEmpty { throw TokenStorageUnreadable() }
     }
 }
 
@@ -59,7 +101,7 @@ extension Tuberose {
         set { consentStore.set(newValue, forKey: Self.excludedRecordIDsKey) }
     }
 
-    /// Per host, digests of the latest access tokens deleted, oldest first. An exchange may be recorded after its token
+    /// Per host, digests of the latest tokens deleted, oldest first. An exchange may be recorded after its token
     /// was deleted, when no list of records could have held it.
     private var deletedTokenDigests: [String: [String]] {
         get { consentStore.dictionary(forKey: Self.deletedDigestsKey) as? [String: [String]] ?? [:] }
@@ -67,11 +109,11 @@ extension Tuberose {
     }
 
     func isDeletedToken(_ token: AccessToken, forHost host: String) -> Bool {
-        deletedTokenDigests[host]?.contains(TokenRecordScanner.digest(of: token.accessToken)) == true
+        deletedTokenDigests[host]?.contains(TokenRecordScanner.digest(of: token)) == true
     }
 
     private func rememberDeletedTokens(_ deleted: [AccessToken], forHost host: String) {
-        let digests = Set(deleted.map { TokenRecordScanner.digest(of: $0.accessToken) })
+        let digests = Set(deleted.map { TokenRecordScanner.digest(of: $0) })
         guard !digests.isEmpty else { return }
         let kept = (deletedTokenDigests[host] ?? []).filter { !digests.contains($0) }
         deletedTokenDigests[host] = Array((kept + digests).suffix(Self.maxDeletedDigestsPerHost))
