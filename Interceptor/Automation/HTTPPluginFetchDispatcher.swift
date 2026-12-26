@@ -1,3 +1,4 @@
+import AutomationRuntime
 import Foundation
 
 /// Tracked background runner for fetch-capable hooks. At most one job is active per processor;
@@ -13,16 +14,25 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
 
     /// Test-only visibility; never receives bodies, tokens or secret-bearing errors.
     typealias Observer = @Sendable (Completion) -> Void
+    /// A running job reports each subject it finished; `nil` is success. Ignored once the job is cancelled or shut down.
+    typealias Reporter = @Sendable (PluginDiagnosticSubject, (any Error)?) -> Void
 
     private let lock = NSLock()
     private let observer: Observer?
+    private let diagnostics: PluginDiagnosticsRecorder?
     private var active: UUID?
     private var task: Task<Void, Never>?
     private var invalidated = false
     private var drainWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
-    init(observer: Observer? = nil) {
+    convenience init(observer: Observer? = nil) {
+        self.init(observer: observer, diagnostics: nil)
+    }
+
+    /// No defaults, so a trailing closure can only ever be the observer of the initializer above.
+    init(observer: Observer?, diagnostics: PluginDiagnosticsRecorder?) {
         self.observer = observer
+        self.diagnostics = diagnostics
     }
 
     var isActive: Bool {
@@ -33,20 +43,38 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
     /// It must stop its own non-Task resources (the fetch executor) when its Task is cancelled.
     @discardableResult
     func submit(_ work: @escaping @Sendable () async throws -> Void) -> Bool {
+        submit(subjects: []) { _ in try await work() }
+    }
+
+    /// `subjects` are only what a rejection is recorded against. An admitted job reports outcomes itself, because
+    /// only it knows which of them ran.
+    @discardableResult
+    func submit(subjects: [PluginDiagnosticSubject], reporting work: @escaping @Sendable (Reporter) async throws -> Void) -> Bool {
+        // A cancelled caller's work is discarded, not rejected.
+        guard !Task.isCancelled else { return false }
         let id = UUID()
-        let admitted = lock.withLock {
-            guard !invalidated, active == nil else { return false }
+        let (admitted, isBusy) = lock.withLock {
+            guard !invalidated, active == nil else { return (false, !invalidated) }
             active = id
-            return true
+            return (true, false)
         }
         guard admitted else {
+            if isBusy {
+                for subject in subjects {
+                    diagnostics?(subject, .rejectedBusy)
+                }
+            }
             observer?(.rejected)
             return false
         }
         let job = Task { [self] in
+            let report: Reporter = { [self] subject, error in
+                guard !Task.isCancelled, isLive(id), !(error is CancellationError) else { return }
+                diagnostics?(subject, error.map(Self.outcome(for:)) ?? .executed)
+            }
             let completion: Completion
             do {
-                try await work()
+                try await work(report)
                 completion = Task.isCancelled || !isLive(id) ? .cancelled : .completed
             } catch is CancellationError {
                 completion = .cancelled
@@ -73,6 +101,14 @@ final class HTTPPluginFetchDispatcher: @unchecked Sendable {
             return task
         }
         job?.cancel()
+    }
+
+    private static func outcome(for error: any Error) -> PluginExecutionOutcome {
+        switch error as? JavaScriptExecutionError {
+            case .timeout: .timedOut
+            case .busy: .rejectedBusy
+            default: .failed
+        }
     }
 
     private func isLive(_ id: UUID) -> Bool {

@@ -2,11 +2,10 @@
 //  CodeView.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/17.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
-import Runestone
+@preconcurrency import Runestone
 import SwiftUI
 import TreeSitter
 import TreeSitterJavaScript
@@ -114,24 +113,58 @@ final class ScaledCodeTheme: Runestone.Theme {
     }
 }
 
+/// A `CodeView` with actions to copy and share its text.
+struct CodeInspectorView: View {
+    let text: String
+    let language: TreeSitterLanguage?
+    @State private var toast: FeedbackToast?
+
+    var body: some View {
+        CodeView(text: text, language: language)
+            .feedbackToast($toast)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(content: {
+                ToolbarItemGroup(placement: .topBarTrailing, content: {
+                    Button(action: copyText, label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    })
+                    ShareLink(item: text)
+                })
+            })
+    }
+
+    private func copyText() {
+        // Bodies can carry credentials: keep them off Universal Clipboard and let them expire.
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: text]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)],
+        )
+        toast = FeedbackToast("Copied")
+    }
+}
+
 struct CodeView: UIViewControllerRepresentable {
     let text: String
-    let language: TreeSitterLanguage
+    /// `nil` shows the text without syntax highlighting.
+    let language: TreeSitterLanguage?
 
     func makeUIViewController(context: Context) -> TextViewController {
         .init(text: text, language: language)
     }
 
-    func updateUIViewController(_ uiViewController: TextViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: TextViewController, context: Context) {
+        uiViewController.update(text: text, language: language)
+    }
 }
 
 class TextViewController: UIViewController {
-    private let text: String
-    private var language: TreeSitterLanguage
-    private weak var textView: TextView?
+    private var text: String
+    private var language: TreeSitterLanguage?
+    private let textView: TextView = .init()
     private var appliedTheme: ScaledCodeTheme?
+    private var renderTask: Task<Void, Never>?
 
-    init(text: String, language: TreeSitterLanguage) {
+    init(text: String, language: TreeSitterLanguage?) {
         self.text = text
         self.language = language
         super.init(nibName: nil, bundle: nil)
@@ -142,13 +175,16 @@ class TextViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        renderTask?.cancel()
+    }
+
     private func makeTheme() -> ScaledCodeTheme {
         .init(contentSizeCategory: traitCollection.preferredContentSizeCategory)
     }
 
     /// Single UIKit path for Dynamic Type changes. Also used after `setState`, which replaces the theme with the state's.
     private func applyLatestTheme() {
-        guard let textView else { return }
         let latest = makeTheme()
         if let appliedTheme, appliedTheme.contentSizeCategory == latest.contentSizeCategory,
            textView.theme === appliedTheme
@@ -161,10 +197,10 @@ class TextViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let textView: TextView = .init()
         textView.accessibilityIdentifier = "CapturedBodyText"
         textView.isEditable = false
-        textView.isSelectable = true
+        // Keep selection disabled so Runestone's internal TextInputView cannot bypass expiring local-only Copy.
+        textView.isSelectable = false
         textView.showLineNumbers = true
         textView.lineSelectionDisplayType = .disabled
         textView.showPageGuide = true
@@ -174,25 +210,11 @@ class TextViewController: UIViewController {
         textView.showSoftLineBreaks = false
         textView.lineHeightMultiplier = 1.3
         textView.backgroundColor = .systemBackground
-        self.textView = textView
-        // Read traits on the main thread; the background closure only receives values.
-        let initialTheme = makeTheme()
-        appliedTheme = initialTheme
-        textView.theme = initialTheme
+        applyLatestTheme()
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: TextViewController, _) in
             controller.applyLatestTheme()
         }
-        let text = text
-        let language = language
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let state = TextViewState(text: text, theme: initialTheme, language: language)
-            DispatchQueue.main.async {
-                guard let self, let textView = self.textView else { return }
-                textView.setState(state)
-                // setState adopts the state's (possibly stale) theme; reapply the latest.
-                self.applyLatestTheme()
-            }
-        }
+        render()
         view.addSubview(textView)
         textView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -202,17 +224,58 @@ class TextViewController: UIViewController {
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
     }
+
+    func update(text: String, language: TreeSitterLanguage?) {
+        // `.json` returns a new instance on every access, so compare the underlying grammar.
+        guard text != self.text || language?.languagePointer != self.language?.languagePointer else {
+            return
+        }
+        self.text = text
+        self.language = language
+        if isViewLoaded { render() }
+    }
+
+    private func render() {
+        renderTask?.cancel()
+        // Read traits on the main actor; parsing only receives values.
+        let theme = appliedTheme ?? makeTheme()
+        renderTask = Task(priority: .userInitiated) { [weak self, text, language] in
+            let state = await TextViewController.makeState(text: text, theme: theme, language: language)
+            // A newer update may have superseded this one while it was parsing.
+            guard let state, !Task.isCancelled, let self else {
+                return
+            }
+            textView.setState(state)
+            // setState adopts the state's (possibly stale) theme; reapply the latest.
+            applyLatestTheme()
+        }
+    }
+
+    /// Parses off the main actor.
+    private nonisolated static func makeState(
+        text: String,
+        theme: ScaledCodeTheme,
+        language: TreeSitterLanguage?,
+    ) async -> TextViewState? {
+        guard !Task.isCancelled else {
+            return nil
+        }
+        guard let language else {
+            return TextViewState(text: text, theme: theme)
+        }
+        return TextViewState(text: text, theme: theme, language: language)
+    }
 }
 
 #Preview {
     CodeView(
-        text: String(data: try! JSONSerialization.data(withJSONObject: [
-            "key": "value",
-            "array": [1, 2, 3],
-            "nested": [
-                "key": "nestedValue",
-            ],
-        ], options: .prettyPrinted), encoding: .utf8)!,
+        text: """
+        {
+          "array" : [1, 2, 3],
+          "key" : "value",
+          "nested" : { "key" : "nestedValue" }
+        }
+        """,
         language: .json,
     )
 }

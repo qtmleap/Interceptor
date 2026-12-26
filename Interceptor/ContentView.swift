@@ -2,7 +2,6 @@
 //  ContentView.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/11.
 //  Copyright © 2025 QuantumLeap, Corporation. All rights reserved.
 //
 
@@ -14,6 +13,8 @@ import SwiftyLogger
 struct ContentView: View {
     @Environment(\.isFirstLaunch) private var isFirstLaunch: Binding<Bool>
     @EnvironmentObject private var client: Tuberose
+    /// Optional so previews without the plugin controller still render.
+    @Environment(AutomationController.self) private var automation: AutomationController?
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
     @StateObject private var tabNavigationAlignment = TabNavigationAlignment()
@@ -31,21 +32,51 @@ struct ContentView: View {
                 }
             } else {
                 mainTabs
+                    .pendingErrorAlert(.root)
             }
         }
         .onAppear { stopCaptureIfUnauthorized() }
+        // Above the tabs, so a dropped tunnel is reported wherever the user is.
+        .alert("Capture Stopped", isPresented: Binding(
+            get: { client.lastDisconnectError != nil },
+            set: { if !$0 { client.lastDisconnectError = nil } },
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: client.lastDisconnectError ?? "")
+        }
+        // Plugin startup syncs remote catalogs, so it waits for consent: now, or when consent is granted.
+        .task(id: consentVersion) {
+            guard CaptureAuthorization.isGranted else { return }
+            // These tabs reappear once the history has recovered, which may be when the container became reachable.
+            await automation?.refreshSharedStorageAvailability()
+            await automation?.start()
+        }
         .onChange(of: consentVersion) { stopCaptureIfUnauthorized() }
         .onChange(of: scenePhase) {
             if scenePhase == .active {
                 consentVersion = CaptureAuthorization.defaults.integer(forKey: CaptureAuthorization.key)
                 stopCaptureIfUnauthorized()
+                retryPendingRevocations()
+            } else {
+                client.cancelTokenRefresh()
             }
+        }
+    }
+
+    /// Auto Connect stays off until these succeed, so each return to the app tries again.
+    private func retryPendingRevocations() {
+        guard CaptureAuthorization.isGranted, let automation else { return }
+        Task {
+            await automation.refreshSharedStorageAvailability()
+            await automation.retryPendingRevocations()
         }
     }
 
     private func stopCaptureIfUnauthorized() {
         if !CaptureAuthorization.isGranted {
             client.stopVPNTunnel()
+            automation?.cancelStartup()
         }
     }
 

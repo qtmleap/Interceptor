@@ -144,6 +144,7 @@ struct ScriptDetailView: View {
                 .disabled(session.isDirty || !session.activationAvailable)
                 .accessibilityIdentifier("script.activate")
             }
+            PluginLastOutcomeRow(revision: session.revision)
         } header: { Text("AUTO_LIVE") } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("AUTO_ACTIVATION_CONNECTION")
@@ -181,7 +182,9 @@ struct ScriptDetailView: View {
                         Text(LocalizedStringKey(manifest.writeResponseBody ? "AUTO_APPROVAL_CAN_CHANGE" : "AUTO_APPROVAL_CANNOT_CHANGE"))
                     }
                 } footer: {
-                    Text("AUTO_ALERT_WEBHOOK")
+                    if manifest.outbound.isEmpty {
+                        Text("AUTO_ALERT_WEBHOOK")
+                    }
                 }
                 Section {
                     if fields.isEmpty {
@@ -191,6 +194,7 @@ struct ScriptDetailView: View {
                         HashText(value: field, identifier: "script.approvalRead.\(index)")
                     }
                 } header: { Text("AUTO_APPROVAL_READ_DATA") }
+                ScriptOutboundSection(manifest: manifest, identifierPrefix: "script.approvalOutbound")
                 Section {
                     HashText(value: package.revision, identifier: "script.approvalRevision")
                 } header: { Text("AUTO_ALERT_REVISION") }

@@ -164,6 +164,13 @@ final class OutboundRuntimeTests: XCTestCase, @unchecked Sendable {
         await accepts("{}")
     }
 
+    /// `Interceptor.send` is dispatched as GET, so POST and PUT declarations only authorize `fetch`.
+    func testSendIsRejectedForNonGetDeclarations() async {
+        for method in ["POST", "PUT"] {
+            await expectError(.scriptError, "Interceptor.send('profile',{headers:{}});", manifest: manifest(outbound: decl(method: method)))
+        }
+    }
+
     func testManifestDeclarationGrammar() async {
         await accepts(decl())
         await accepts(decl(headers: "[]"))
@@ -171,7 +178,9 @@ final class OutboundRuntimeTests: XCTestCase, @unchecked Sendable {
         await accepts(decl(headers: #"["x-api-key","a1","!#$%&'*+-.^_`|~"]"#))
         await accepts(decl(headers: #"["a","b","c","d","e","f","g","h"]"#))
         await rejects(decl(extra: #","body":""#))
-        await rejects(decl(method: "POST"))
+        await accepts(decl(method: "POST"))
+        await accepts(decl(method: "PUT"))
+        await rejects(decl(method: "DELETE"))
         await rejects(decl(method: "get"))
         await rejects(#"{"profile":{"url":"https://api.example.com/","method":"GET"}}"#)
         await rejects(#"{"profile":{"url":"https://api.example.com/","headers":[]}}"#)

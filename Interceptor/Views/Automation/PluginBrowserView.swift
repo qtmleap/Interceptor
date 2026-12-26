@@ -174,7 +174,7 @@ struct PluginBrowserView: View {
 }
 
 /// One `.searchable` owner for the regular-width Packages/Search roots.
-private struct PluginStableSearch: ViewModifier {
+struct PluginStableSearch: ViewModifier {
     let isEnabled: Bool
     let text: Binding<String>
 
@@ -349,88 +349,6 @@ struct PluginRepositoryCategoriesView: View {
     }
 }
 
-struct PluginCatalogPackagesView: View {
-    let model: PluginBrowserModel
-    let sourceURL: RepositoryURL
-    let category: PluginBrowserCategory
-    @State private var query = ""
-    private var current: RepositoryRecord? {
-        model.controller.repositories.first { $0.url == sourceURL }
-    }
-
-    var body: some View {
-        let rows = current.map { model.catalogPackages(in: $0, category: category, query: query) } ?? []
-        List {
-            PluginBrowserErrors(controller: model.controller, queryError: model.catalogReadError)
-            if current != nil {
-                ForEach(rows, id: \.id) { item in
-                    PluginCatalogPackageLink(model: model, item: item, identifier: "plugins.catalog.package." + item.id.manifestID.uuidString)
-                }
-                if rows.isEmpty {
-                    PluginPackagesEmpty(query: query, installed: false)
-                }
-            } else {
-                Text("AUTO_BROWSER_SOURCE_UNAVAILABLE")
-            }
-        }
-        .listStyle(.plain)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("AUTO_BROWSER_SEARCH"))
-        .navigationTitle(category.name.map { Text(verbatim: $0) } ?? Text("AUTO_BROWSER_UNCATEGORIZED"))
-        .navigationBarTitleDisplayMode(.inline)
-        .accessibilityIdentifier("plugins.catalog")
-    }
-}
-
-/// One cached catalog row: source-qualified identity, detail navigation, installed check and source hint.
-struct PluginCatalogPackageLink: View {
-    let model: PluginBrowserModel
-    let item: PluginBrowserCatalogPackage
-    let identifier: String
-
-    var body: some View {
-        NavigationLink {
-            PluginPackageDetailView(model: model, family: item.id, sourceURL: item.record?.url)
-        } label: {
-            PluginPackageRow(name: item.name, author: item.author, version: item.version,
-                             summary: item.summary ?? "", isInstalled: item.installed != nil)
-                .accessibilityHint(Text(verbatim: item.record?.displayName ?? item.id.source))
-        }
-        .accessibilityIdentifier(identifier)
-    }
-}
-
-/// Global search over the cached catalogs. Never fetches, queues, installs or enables.
-struct PluginPackageSearchView: View {
-    let model: PluginBrowserModel
-    @Binding var query: String
-    var includesSearchField = true
-
-    var body: some View {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let results = trimmed.isEmpty ? [] : model.catalogPackages(query: trimmed)
-        let loaded = model.controller.isLoaded
-        List {
-            PluginBrowserErrors(controller: model.controller, queryError: model.catalogReadError)
-            if !loaded {
-                ProgressView("AUTO_BROWSER_LOADING").accessibilityIdentifier("plugins.loading")
-            }
-            if model.isRefreshing {
-                ProgressView("AUTO_BROWSER_REFRESHING").accessibilityIdentifier("plugins.refreshing")
-            } else if !model.refreshErrors.isEmpty {
-                Text("AUTO_BROWSER_REFRESH_FAILED").foregroundStyle(AutomationStatusColor.error)
-            }
-            ForEach(results) { item in
-                PluginCatalogPackageLink(model: model, item: item, identifier: "plugins.search.package." + item.id.source + "|" + item.id.manifestID.uuidString)
-            }
-        }
-        .listStyle(.plain)
-        .navigationTitle("AUTO_BROWSER_SEARCH_TAB")
-        .navigationBarTitleDisplayMode(.large)
-        .modifier(PluginStableSearch(isEnabled: includesSearchField, text: $query))
-        .accessibilityIdentifier("plugins.search")
-    }
-}
-
 struct PluginInstalledPackagesView: View {
     let model: PluginBrowserModel
     @Binding var query: String
@@ -438,6 +356,7 @@ struct PluginInstalledPackagesView: View {
     var includesSearchField = true
     @State private var ascending = true
     @State private var pendingDelete: InstalledRevision?
+    @State private var listed = PluginBrowserCatalogQuery()
     private var packages: [InstalledRevision] {
         let values = model.installedPackages(query: query).filter {
             if case .repository = $0.provenance.origin {
@@ -448,14 +367,13 @@ struct PluginInstalledPackagesView: View {
     }
 
     private var catalog: [PluginBrowserCatalogPackage] {
-        let values = model.catalogPackages(query: query)
-        return ascending ? values : Array(values.reversed())
+        ascending ? listed.rows : Array(listed.rows.reversed())
     }
 
     var body: some View {
         let catalogRows = localOnly ? [] : catalog
         List {
-            PluginBrowserErrors(controller: model.controller, queryError: model.catalogReadError)
+            PluginBrowserErrors(controller: model.controller, queryError: listed.readError)
             HStack {
                 Spacer()
                 Picker("AUTO_BROWSER_SORT", selection: $ascending) {
@@ -467,7 +385,7 @@ struct PluginInstalledPackagesView: View {
             }
             .listRowSeparator(.hidden)
             if !localOnly {
-                if !model.controller.isLoaded {
+                if !model.controller.isLoaded || listed.answered == nil {
                     ProgressView("AUTO_BROWSER_LOADING").accessibilityIdentifier("plugins.loading")
                 }
                 ForEach(catalogRows) { item in
@@ -479,8 +397,8 @@ struct PluginInstalledPackagesView: View {
                             }
                         }
                 }
-                if catalog.isEmpty && model.controller.isLoaded {
-                    PluginPackagesEmpty(query: query, installed: true)
+                if catalogRows.isEmpty && model.controller.isLoaded, let answered = listed.answered {
+                    PluginPackagesEmpty(query: answered.query, installed: true)
                 }
             }
             ForEach(localOnly ? packages : [], id: \.id) { revision in
@@ -506,6 +424,7 @@ struct PluginInstalledPackagesView: View {
         .navigationBarTitleDisplayMode(.large)
         .modifier(PluginStableSearch(isEnabled: includesSearchField, text: $query))
         .accessibilityIdentifier("plugins.packages")
+        .catalogRows(listed, localOnly ? nil : model.catalogRequest(query: query), from: model)
         .alert("AUTO_BROWSER_DELETE_QUESTION \(pendingDelete?.package.manifest.name ?? "")",
                isPresented: Binding(get: { pendingDelete != nil }, set: {
                    if !$0 {
@@ -574,17 +493,6 @@ struct PluginPackagesEmpty: View {
             if query.isEmpty && installed {
                 Text("AUTO_BROWSER_ADD_FROM_SOURCES")
             }
-        }
-    }
-}
-
-struct PluginBrowserErrors: View {
-    let controller: AutomationController
-    var queryError: Error?
-    var body: some View {
-        if let error = controller.storeError ?? controller.installationError ?? controller.packageCatalogError ?? controller.actionError ?? queryError {
-            Section { Text(LocalizedStringKey(PluginBrowserMessage.key(for: error))).foregroundStyle(AutomationStatusColor.error) }
-                .accessibilityIdentifier("plugins.error")
         }
     }
 }

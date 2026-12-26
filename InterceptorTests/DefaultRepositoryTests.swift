@@ -24,9 +24,14 @@ final class DefaultRepositoryTests: XCTestCase {
 
     private func makeClient() -> FakeRepositoryClient { FakeRepositoryClient(snapshot: snapshot, packages: [package]) }
 
-    private func controller(_ client: FakeRepositoryClient, default repo: DefaultRepository?) -> AutomationController {
+    private func controller(
+        _ client: FakeRepositoryClient,
+        default repo: DefaultRepository?,
+        hasCaptureConsent: @escaping @Sendable () -> Bool = { true }
+    ) -> AutomationController {
         AutomationController(store: AutomationStore(fileURL: storeURL), client: client, executor: FakeScriptRunner(),
-                             clock: { AutomationFixtures.now }, defaultRepository: repo)
+                             clock: { AutomationFixtures.now }, defaultRepository: repo,
+                             hasCaptureConsent: hasCaptureConsent)
     }
 
     func testNoDefaultMeansNoFetch() async {
@@ -149,6 +154,31 @@ final class DefaultRepositoryTests: XCTestCase {
         XCTAssertNil(c.actionError)
     }
 
+    func testWithoutConsentStartSkipsRemoteFetch() async {
+        let client = makeClient()
+        let c = controller(client, default: descriptor, hasCaptureConsent: { false })
+        await c.start()
+        XCTAssertEqual(client.previewCount, 0)
+        XCTAssertTrue(c.repositories.isEmpty)
+        XCTAssertFalse(c.isLoaded)
+    }
+
+    func testConsentWithdrawalCancelsStartupBeforeSeeding() async {
+        let client = makeClient()
+        client.delayNanoseconds = 200_000_000
+        let consent = ConsentFlag(true)
+        let c = controller(client, default: descriptor, hasCaptureConsent: { consent.value })
+        let startTask = Task { await c.start() }
+        let started = await waitUntil { client.previewCount == 1 }
+        XCTAssertTrue(started)
+        consent.value = false
+        c.cancelStartup()
+        await startTask.value
+        XCTAssertTrue(c.repositories.isEmpty)
+        XCTAssertNil(c.storeError)
+        XCTAssertNil(c.actionError)
+    }
+
     #if DEBUG
     func testLiveControllerWithIsolatedTestStoreDoesNotFetchOfficialFeed() async {
         let name = "INTERCEPTOR_TEST_AUTOMATION_STORE"
@@ -170,4 +200,16 @@ final class DefaultRepositoryTests: XCTestCase {
         XCTAssertNil(c.actionError)
     }
     #endif
+}
+
+private final class ConsentFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Bool
+
+    init(_ initial: Bool) { storage = initial }
+
+    var value: Bool {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
 }

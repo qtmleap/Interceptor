@@ -28,9 +28,12 @@ struct PackageCatalogCategory: Equatable, Sendable {
 }
 
 /// Persistent display/content projection of accepted repository snapshots. Never fetches, validates packages or installs.
-/// Reads are synchronous and use a fresh context on the main actor. Writes run on a serialized background writer.
+/// Writes, and the reads that can take long, run on a serialized background writer. The synchronous reads, which views
+/// make while they are drawn, use a fresh context on the main actor.
 @MainActor
 protocol PackageCatalogStoring: AnyObject {
+    /// Returns once the store can be read and written, and throws when it cannot be opened.
+    func waitUntilReady() async throws
     /// Stages one snapshot's validated packages under a lease, before the authoritative accept/refresh commit.
     func stage(_ snapshot: VerifiedSnapshot, packages: [PluginPackage], leaseID: UUID) async throws
     /// Seeds index-only rows for visible sources offline, materializes effective display fields and installed orphans.
@@ -38,6 +41,18 @@ protocol PackageCatalogStoring: AnyObject {
     func synchronize(visible: [RepositoryRecord], installed: [InstalledRevision], receipt: UInt64) async throws
     /// Releases the lease and prunes content unreferenced by `visible` and other unexpired leases.
     func finish(leaseID: UUID, visible: [RepositoryRecord]) async throws
+    /// Why the store cannot be used, while the latest open of it failed. Observable where it can change.
+    var openError: (any Error)? { get }
+    /// Opens the store again after a failed open, leaving what is stored as it is.
+    func retryOpen() async throws
+
+    /// `rows`, read away from the main actor.
+    func loadRows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?,
+                  category: PackageCatalogCategoryFilter) async throws -> [PackageCatalogRow]
+    /// The snapshots whose packages are not all stored.
+    func incompleteSnapshots(_ snapshots: [VerifiedSnapshot]) async throws -> [VerifiedSnapshot]
+    /// The stored bytes by digest, leaving out those that are not stored.
+    func loadReusableBytes(sha256s: [String]) async throws -> [String: Data]
 
     func rows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?,
               category: PackageCatalogCategoryFilter) throws -> [PackageCatalogRow]
@@ -46,6 +61,31 @@ protocol PackageCatalogStoring: AnyObject {
     func packageBytes(in record: RepositoryRecord, entry: IndexEntry) throws -> Data?
     func reusableBytes(sha256: String) throws -> Data?
     func isComplete(_ snapshot: VerifiedSnapshot) throws -> Bool
+}
+
+/// For stores that are open from the start and have nowhere else to read.
+extension PackageCatalogStoring {
+    var openError: (any Error)? { nil }
+    func waitUntilReady() async throws {}
+    func retryOpen() async throws {}
+
+    func loadRows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?,
+                  category: PackageCatalogCategoryFilter) async throws -> [PackageCatalogRow]
+    {
+        try rows(visible: visible, installed: installed, query: query, source: source, category: category)
+    }
+
+    func incompleteSnapshots(_ snapshots: [VerifiedSnapshot]) async throws -> [VerifiedSnapshot] {
+        try snapshots.filter { try !isComplete($0) }
+    }
+
+    func loadReusableBytes(sha256s: [String]) async throws -> [String: Data] {
+        try sha256s.reduce(into: [:]) { result, sha256 in result[sha256] = try reusableBytes(sha256: sha256) }
+    }
+
+    func isStoredCompletely(_ snapshot: VerifiedSnapshot) async throws -> Bool {
+        try await incompleteSnapshots([snapshot]).isEmpty
+    }
 }
 
 /// SwiftData-backed `PackageCatalogStoring`, separate from the traffic database.
@@ -58,40 +98,69 @@ final class PackageCatalogDatabase: PackageCatalogStoring {
     nonisolated var storeURL: URL { url.appendingPathComponent(Self.storeName) }
     private let container: ModelContainer
     private let writer: PackageCatalogWriter
-    private let inMemory: Bool
 
-    init(url: URL, inMemory: Bool = false, now: @escaping @Sendable () -> Date = { Date() },
-         leaseDuration: TimeInterval = 1800) throws
+    /// Opens on the calling thread, which for a migration or a large store takes long. The app uses `open` instead.
+    convenience init(url: URL, inMemory: Bool = false, now: @escaping @Sendable () -> Date = { Date() },
+                     leaseDuration: TimeInterval = 1800) throws
     {
+        try self.init(url: url, store: Self.openStore(url: url, inMemory: inMemory, now: now, leaseDuration: leaseDuration))
+    }
+
+    private init(url: URL, store: Store) {
         self.url = url
-        self.inMemory = inMemory
+        container = store.container
+        writer = store.writer
+    }
+
+    /// Prepares the directory, opens and migrates the store and protects its files away from the main actor.
+    /// `willOpen` runs where that happens, and `willRead` where an asynchronous read does. Both exist for tests.
+    nonisolated static func open(url: URL, inMemory: Bool = false, now: @escaping @Sendable () -> Date = { Date() },
+                                 leaseDuration: TimeInterval = 1800,
+                                 willOpen: @escaping @Sendable () -> Void = {},
+                                 willRead: @escaping @Sendable () -> Void = {}) async throws -> PackageCatalogDatabase
+    {
+        let store = try await detachedCancellable {
+            willOpen()
+            return try openStore(url: url, inMemory: inMemory, now: now, leaseDuration: leaseDuration, willRead: willRead)
+        }
+        return await PackageCatalogDatabase(url: url, store: store)
+    }
+
+    private struct Store: Sendable {
+        let container: ModelContainer
+        let writer: PackageCatalogWriter
+    }
+
+    private nonisolated static func openStore(url: URL, inMemory: Bool, now: @escaping @Sendable () -> Date,
+                                              leaseDuration: TimeInterval,
+                                              willRead: @escaping @Sendable () -> Void = {}) throws -> Store
+    {
         let schema = Schema(versionedSchema: PackageCatalogSchemaV1.self)
         let configuration: ModelConfiguration
         if inMemory {
             configuration = ModelConfiguration("PackageCatalog-\(UUID().uuidString)", schema: schema, isStoredInMemoryOnly: true,
                                                cloudKitDatabase: .none)
         } else {
-            try Self.prepareDirectory(url)
-            configuration = ModelConfiguration("PackageCatalog", schema: schema, url: url.appendingPathComponent(Self.storeName),
+            try PackageCatalogFileProtection.prepareDirectory(url)
+            configuration = ModelConfiguration("PackageCatalog", schema: schema, url: url.appendingPathComponent(storeName),
                                                allowsSave: true, cloudKitDatabase: .none)
         }
         // Errors propagate untouched: a failing store is never deleted, reset or recreated here.
         let container = try ModelContainer(for: schema, migrationPlan: PackageCatalogMigrationPlan.self, configurations: configuration)
-        self.container = container
-        writer = PackageCatalogWriter(container: container, now: now, leaseDuration: leaseDuration)
-        if !inMemory { try Self.protectContents(of: url) }
+        let writer = PackageCatalogWriter(container: container, now: now, leaseDuration: leaseDuration,
+                                          protectedDirectory: inMemory ? nil : url, willRead: willRead)
+        if !inMemory { try PackageCatalogFileProtection.protectContents(of: url) }
+        return Store(container: container, writer: writer)
     }
 
     // MARK: Writes
 
     func stage(_ snapshot: VerifiedSnapshot, packages: [PluginPackage], leaseID: UUID) async throws {
         try await writer.stage(snapshot, packages: packages, leaseID: leaseID)
-        if !inMemory { try Self.protectContents(of: url) }
     }
 
     func synchronize(visible: [RepositoryRecord], installed: [InstalledRevision], receipt: UInt64) async throws {
         try await writer.synchronize(visible: visible, installed: installed, receipt: receipt)
-        if !inMemory { try Self.protectContents(of: url) }
     }
 
     func finish(leaseID: UUID, visible: [RepositoryRecord]) async throws {
@@ -109,41 +178,22 @@ final class PackageCatalogDatabase: PackageCatalogStoring {
     func rows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?,
               category: PackageCatalogCategoryFilter) throws -> [PackageCatalogRow]
     {
-        let keys = visible.compactMap(PackageCatalogKeys.snapshot)
-        let selected = PackageCatalogKeys.selectedInstalled(installed)
-        let visibleFamilies = Set(visible.flatMap { record in
-            (record.snapshot?.index.plugins ?? []).map { PackageCatalogKeys.family(source: record.url.canonical, id: $0.id) }
-        })
-        let normalized = PackageCatalogText.normalizedQuery(query).replacingOccurrences(of: PackageCatalogText.separator, with: "")
-        let hasQuery = !normalized.isEmpty
-        let filterSource = source != nil, sourceValue = source ?? ""
-        var filterCategory = false, categoryValue = ""
-        if case .category(let name) = category { filterCategory = true; categoryValue = name ?? "" }
-        let includeOrphans = source == nil
-        let orphanKey = PackageCatalogKeys.orphan
+        try PackageCatalogQueries.rows(in: readContext(), visible: visible, installed: installed, query: query,
+                                       source: source, category: category)
+    }
 
-        let predicate = #Predicate<CatalogEntryModel> { entry in
-            (keys.contains(entry.snapshotKey) || (includeOrphans && entry.snapshotKey == orphanKey))
-                && (!filterSource || entry.sourceURL == sourceValue)
-                && (!filterCategory || entry.categoryKey == categoryValue)
-                && (!hasQuery || entry.searchKey.contains(normalized))
-        }
-        let descriptor = FetchDescriptor<CatalogEntryModel>(
-            predicate: predicate,
-            sortBy: [SortDescriptor(\.displayName, comparator: .localizedStandard), SortDescriptor(\.sourceURL), SortDescriptor(\.key)])
-        let models = try readContext().fetch(descriptor)
+    func loadRows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?,
+                  category: PackageCatalogCategoryFilter) async throws -> [PackageCatalogRow]
+    {
+        try await writer.rows(visible: visible, installed: installed, query: query, source: source, category: category)
+    }
 
-        return models.compactMap { model in
-            let family = PackageCatalogKeys.family(source: model.sourceURL, id: model.entryID)
-            let expected = selected[family]
-            // Queries never repair or search a stale installed projection in memory.
-            // The controller synchronizes it before publishing a new selected state.
-            guard model.installedKey == expected?.id else { return nil }
-            if model.snapshotKey == PackageCatalogKeys.orphan {
-                guard expected != nil, !visibleFamilies.contains(family) else { return nil }
-            }
-            return model.row
-        }
+    func incompleteSnapshots(_ snapshots: [VerifiedSnapshot]) async throws -> [VerifiedSnapshot] {
+        try await writer.incompleteSnapshots(snapshots)
+    }
+
+    func loadReusableBytes(sha256s: [String]) async throws -> [String: Data] {
+        try await writer.reusableBytes(sha256s: sha256s)
     }
 
     func categories(in record: RepositoryRecord) throws -> [PackageCatalogCategory] {
@@ -173,7 +223,8 @@ final class PackageCatalogDatabase: PackageCatalogStoring {
             manifest: .init(id: entry.entryID, schemaVersion: 0, name: entry.indexName, version: entry.indexVersion,
                             author: entry.indexAuthor, summary: entry.indexSummary, category: entry.category,
                             publishedAt: nil, targetHosts: []),
-            source: nil, sourceFiles: [:], manifestJSON: "", rulesByFile: [:], sourceFileNames: [], isComplete: false)
+            source: nil, sourceFiles: [:], manifestJSON: "", rulesByFile: [:], sourceFileNames: [], isComplete: false,
+        )
     }
 
     func packageBytes(in record: RepositoryRecord, entry: IndexEntry) throws -> Data? {
@@ -190,19 +241,7 @@ final class PackageCatalogDatabase: PackageCatalogStoring {
     }
 
     func isComplete(_ snapshot: VerifiedSnapshot) throws -> Bool {
-        let context = readContext()
-        let snapshotKey = PackageCatalogKeys.snapshot(snapshot)
-        let entries = try context.fetch(FetchDescriptor<CatalogEntryModel>(predicate: #Predicate { $0.snapshotKey == snapshotKey }))
-        let byID = Dictionary(entries.map { ($0.entryID, $0) }, uniquingKeysWith: { first, _ in first })
-        guard entries.count == snapshot.index.plugins.count else { return false }
-        for plugin in snapshot.index.plugins {
-            guard let model = byID[plugin.id], model.complete, model.sha256 == plugin.sha256, model.size == plugin.size else { return false }
-            let sha = plugin.sha256
-            guard try context.fetchCount(FetchDescriptor<CatalogContentModel>(predicate: #Predicate { $0.sha256 == sha })) == 1,
-                  try context.fetchCount(FetchDescriptor<CatalogDetailModel>(predicate: #Predicate { $0.sha256 == sha })) == 1
-            else { return false }
-        }
-        return true
+        try PackageCatalogQueries.incomplete([snapshot], in: readContext()).isEmpty
     }
 
     private func entryModel(_ key: String, in context: ModelContext) throws -> CatalogEntryModel? {
@@ -214,234 +253,5 @@ final class PackageCatalogDatabase: PackageCatalogStoring {
         guard let model = try context.fetch(FetchDescriptor<CatalogContentModel>(predicate: #Predicate { $0.sha256 == sha256 })).first,
               size == nil || model.bytes.count == size, Digest.sha256Hex(model.bytes) == sha256 else { return nil }
         return model.bytes
-    }
-
-    // MARK: File protection
-
-    nonisolated private static func prepareDirectory(_ directory: URL) throws {
-        let manager = FileManager.default
-        // Protection is requested at creation so the store and its sidecars never exist unprotected.
-        try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protectionAttributes)
-        try protect(directory)
-    }
-
-    /// Re-applies protection and backup exclusion to the store, WAL/SHM sidecars and external storage.
-    nonisolated private static func protectContents(of directory: URL) throws {
-        try protect(directory)
-        let manager = FileManager.default
-        guard let items = manager.enumerator(at: directory, includingPropertiesForKeys: nil) else { return }
-        for case let item as URL in items {
-            do { try protect(item) } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile { continue }
-        }
-    }
-
-    nonisolated private static func protect(_ item: URL) throws {
-        var target = item
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try target.setResourceValues(values)
-        if let attributes = protectionAttributes {
-            try FileManager.default.setAttributes(attributes, ofItemAtPath: item.path)
-        }
-    }
-
-    nonisolated private static var protectionAttributes: [FileAttributeKey: Any]? {
-        #if os(iOS)
-        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-        #else
-        nil
-        #endif
-    }
-}
-
-/// Serialized writer. Contexts are created on this actor's executor and never leave it; writes never await.
-actor PackageCatalogWriter {
-    private let container: ModelContainer
-    private let now: @Sendable () -> Date
-    private let leaseDuration: TimeInterval
-    private var lastReceipt: UInt64?
-    /// Protect the newest published projection if another cleanup delivers an older Core read.
-    private var synchronizedSnapshots = Set<String>()
-    /// A live publisher owns its staged bytes until it explicitly finishes, even across suspension.
-    /// Persisted leases from an earlier process have no live owner and can expire normally.
-    private var activeLeaseIDs = Set<UUID>()
-
-    init(container: ModelContainer, now: @escaping @Sendable () -> Date, leaseDuration: TimeInterval) {
-        self.container = container
-        self.now = now
-        self.leaseDuration = leaseDuration
-    }
-
-    private func makeContext() -> ModelContext {
-        let context = ModelContext(container)
-        context.autosaveEnabled = false
-        return context
-    }
-
-    func stage(_ snapshot: VerifiedSnapshot, packages: [PluginPackage], leaseID: UUID) throws {
-        let plugins = snapshot.index.plugins
-        guard plugins.count <= Limits.plugins, packages.count == plugins.count else { throw PackageCatalogError.invalidSnapshot }
-        let byID = Dictionary(packages.map { ($0.manifest.id, $0) }, uniquingKeysWith: { first, _ in first })
-        guard byID.count == packages.count else { throw PackageCatalogError.invalidSnapshot }
-
-        // Everything is checked and mapped before any row is written; nothing here can reach the network.
-        var staged: [(entry: IndexEntry, presentation: PluginPackagePresentation, package: PluginPackage)] = []
-        for entry in plugins {
-            guard let package = byID[entry.id] else { throw PackageCatalogError.invalidSnapshot }
-            let manifest = package.manifest
-            guard package.bytes.count == entry.size, package.bytes.count <= Limits.package, package.revision == entry.sha256,
-                  manifest.name == entry.name, manifest.version == entry.version,
-                  entry.author == nil || entry.author == manifest.author,
-                  entry.summary == nil || entry.summary == manifest.summary,
-                  entry.category == nil || entry.category == manifest.category
-            else { throw PackageCatalogError.contentMismatch }
-            staged.append((entry, PluginPackagePresentation(package), package))
-        }
-
-        let context = makeContext()
-        let snapshotKey = PackageCatalogKeys.snapshot(snapshot)
-        try ensureSnapshot(snapshot, key: snapshotKey, in: context)
-        let existing = Dictionary(
-            try context.fetch(FetchDescriptor<CatalogEntryModel>(predicate: #Predicate { $0.snapshotKey == snapshotKey })).map { ($0.key, $0) },
-            uniquingKeysWith: { first, _ in first })
-        for item in staged {
-            try storeContent(item.package, presentation: item.presentation, in: context)
-            let key = PackageCatalogKeys.entry(snapshotKey: snapshotKey, id: item.entry.id)
-            if let model = existing[key] {
-                if !model.complete { model.complete = true }
-            } else {
-                context.insert(CatalogEntryModel(snapshotKey: snapshotKey, snapshot: snapshot, entry: item.entry, complete: true))
-            }
-        }
-        let leaseKey = leaseID.uuidString + "|" + snapshotKey
-        let expiry = now().addingTimeInterval(leaseDuration)
-        if let lease = try context.fetch(FetchDescriptor<CatalogLeaseModel>(predicate: #Predicate { $0.key == leaseKey })).first {
-            lease.expiresAt = expiry
-        } else {
-            context.insert(CatalogLeaseModel(leaseID: leaseID, snapshotKey: snapshotKey, expiresAt: expiry))
-        }
-        try context.save()
-        activeLeaseIDs.insert(leaseID)
-    }
-
-    func synchronize(visible: [RepositoryRecord], installed: [InstalledRevision], receipt: UInt64) throws {
-        if let lastReceipt, receipt < lastReceipt { return }
-        let selected = PackageCatalogKeys.selectedInstalled(installed)
-        let sources = visible.compactMap { record -> (RepositoryRecord, VerifiedSnapshot, String)? in
-            guard let snapshot = record.snapshot, let key = PackageCatalogKeys.snapshot(record) else { return nil }
-            return (record, snapshot, key)
-        }
-
-        let context = makeContext()
-        var available = try availableContent(
-            for: sources.flatMap { $0.1.index.plugins.map(\.sha256) } + selected.values.map(\.package.revision), in: context)
-        var visibleFamilies = Set<String>()
-        for (record, snapshot, snapshotKey) in sources {
-            try ensureSnapshot(snapshot, key: snapshotKey, in: context)
-            let existing = Dictionary(
-                try context.fetch(FetchDescriptor<CatalogEntryModel>(predicate: #Predicate { $0.snapshotKey == snapshotKey })).map { ($0.key, $0) },
-                uniquingKeysWith: { first, _ in first })
-            for entry in snapshot.index.plugins {
-                let family = PackageCatalogKeys.family(source: record.url.canonical, id: entry.id)
-                visibleFamilies.insert(family)
-                let installedRevision = selected[family]
-                // Selected bytes can also repair present-but-corrupt content offline.
-                if let installedRevision, installedRevision.package.revision == entry.sha256 {
-                    try storeContent(installedRevision.package, presentation: PluginPackagePresentation(installedRevision.package), in: context)
-                    available.insert(entry.sha256)
-                }
-                let key = PackageCatalogKeys.entry(snapshotKey: snapshotKey, id: entry.id)
-                let model: CatalogEntryModel
-                if let found = existing[key] {
-                    model = found
-                } else {
-                    model = CatalogEntryModel(snapshotKey: snapshotKey, snapshot: snapshot, entry: entry, complete: false)
-                    context.insert(model)
-                }
-                model.project(entry, installed: installedRevision)
-                let complete = available.contains(entry.sha256)
-                if model.complete != complete { model.complete = complete }
-            }
-        }
-
-        // Installed repository packages without a visible source entry stay globally listed, identified by source + UUID.
-        for orphan in try context.fetch(FetchDescriptor<CatalogEntryModel>(predicate: #Predicate { $0.snapshotKey == "" })) {
-            context.delete(orphan)
-        }
-        for (family, revision) in selected where !visibleFamilies.contains(family) {
-            guard case .repository(let url, _) = revision.provenance.origin else { continue }
-            context.insert(CatalogEntryModel(orphan: revision, source: url.canonical))
-        }
-        try context.save()
-        lastReceipt = receipt
-        synchronizedSnapshots = Set(sources.map { $0.2 })
-    }
-
-    func finish(leaseID: UUID, visible: [RepositoryRecord]) throws {
-        let context = makeContext()
-        let current = now()
-        var protected = Set(visible.compactMap(PackageCatalogKeys.snapshot)).union(synchronizedSnapshots)
-        for lease in try context.fetch(FetchDescriptor<CatalogLeaseModel>()) {
-            if lease.leaseID == leaseID || (!activeLeaseIDs.contains(lease.leaseID) && lease.expiresAt <= current) {
-                context.delete(lease)
-            } else {
-                protected.insert(lease.snapshotKey)
-            }
-        }
-        for snapshot in try context.fetch(FetchDescriptor<CatalogSnapshotModel>()) where !protected.contains(snapshot.key) {
-            context.delete(snapshot)
-        }
-        var referenced = Set<String>()
-        for entry in try context.fetch(FetchDescriptor<CatalogEntryModel>()) {
-            if entry.snapshotKey == PackageCatalogKeys.orphan || protected.contains(entry.snapshotKey) {
-                referenced.insert(entry.sha256)
-            } else {
-                context.delete(entry)
-            }
-        }
-        for content in try context.fetch(FetchDescriptor<CatalogContentModel>()) where !referenced.contains(content.sha256) {
-            context.delete(content)
-        }
-        for detail in try context.fetch(FetchDescriptor<CatalogDetailModel>()) where !referenced.contains(detail.sha256) {
-            context.delete(detail)
-        }
-        try context.save()
-        activeLeaseIDs.remove(leaseID)
-    }
-
-    // MARK: Helpers
-
-    private func ensureSnapshot(_ snapshot: VerifiedSnapshot, key: String, in context: ModelContext) throws {
-        guard try context.fetchCount(FetchDescriptor<CatalogSnapshotModel>(predicate: #Predicate { $0.key == key })) == 0 else { return }
-        context.insert(CatalogSnapshotModel(key: key, sourceURL: snapshot.url.canonical, repositoryID: snapshot.index.id,
-                                            digest: snapshot.payloadDigest, entryCount: snapshot.index.plugins.count, createdAt: now()))
-    }
-
-    /// Digests that already have both raw bytes and typed detail stored.
-    private func availableContent(for digests: [String], in context: ModelContext) throws -> Set<String> {
-        let wanted = Array(Set(digests))
-        guard !wanted.isEmpty else { return [] }
-        var contentDescriptor = FetchDescriptor<CatalogContentModel>(predicate: #Predicate { wanted.contains($0.sha256) })
-        contentDescriptor.propertiesToFetch = [\.sha256]
-        var detailDescriptor = FetchDescriptor<CatalogDetailModel>(predicate: #Predicate { wanted.contains($0.sha256) })
-        detailDescriptor.propertiesToFetch = [\.sha256]
-        let contents = Set(try context.fetch(contentDescriptor).map(\.sha256))
-        let details = Set(try context.fetch(detailDescriptor).map(\.sha256))
-        return contents.intersection(details)
-    }
-
-    private func storeContent(_ package: PluginPackage, presentation: PluginPackagePresentation, in context: ModelContext) throws {
-        let sha = package.revision
-        if let raw = try context.fetch(FetchDescriptor<CatalogContentModel>(predicate: #Predicate { $0.sha256 == sha })).first {
-            if raw.bytes != package.bytes { raw.bytes = package.bytes }
-            if raw.size != package.bytes.count { raw.size = package.bytes.count }
-        } else {
-            context.insert(CatalogContentModel(sha256: sha, bytes: package.bytes))
-        }
-        if let detail = try context.fetch(FetchDescriptor<CatalogDetailModel>(predicate: #Predicate { $0.sha256 == sha })).first {
-            if (try? detail.presentation()) != presentation { try detail.project(presentation) }
-        } else {
-            context.insert(try CatalogDetailModel(sha256: sha, presentation: presentation))
-        }
     }
 }

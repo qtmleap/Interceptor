@@ -2,7 +2,6 @@
 //  PacketTunnelProvider.swift
 //  packet-tunnel
 //
-//  Created by devonly on 2025/08/11.
 //  Copyright © 2025 QuantumLeap, Corporation. All rights reserved.
 //
 
@@ -10,6 +9,7 @@ import AutomationCore
 import Mudmouth
 import MudmouthHTTPHooks
 import NetworkExtension
+import SwiftData
 import SwiftyLogger
 
 class PacketTunnelProvider: NEPacketTunnelProvider {
@@ -32,6 +32,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func runStart(ticket: UUID, options: [String: NSObject]?) async throws {
         var startingProcessor: HTTPPluginProcessor?
+        // Ends the proxy of this run, and no other, at any point of its start.
+        let runHandle = MITM.makeRunHandle()
         #if DEBUG
         var startingProbe: HTTPPluginOutboundProbe?
         #endif
@@ -44,6 +46,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             try CaptureAuthorization.requireConsent()
             // Fail closed before routing anything if the target list is missing or invalid.
             let hosts = try CaptureHostList.decodeTargets(from: options).map(\.host)
+            // An unreadable history store only costs the recording; it is left for the app to recover.
+            do {
+                _ = try ModelContainer.openShared()
+            } catch {
+                SwiftyLogger.error("History store unavailable, proxying without recording: \(error)")
+            }
             guard let activationURL = AutomationSharedConfiguration.activationURL() else { throw AutomationError.corruptStore }
             let activationStore = PluginActivationStore(fileURL: activationURL)
             // A corrupt grant file disables plugin processing. It is preserved for user recovery.
@@ -58,11 +66,16 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             #else
             let observer: HTTPPluginOutboundDispatcher.Observer? = nil
             #endif
+            let pendingRevocations = PendingRevocationStore.shared
             let processor = activation.flatMap {
                 $0.revisions.isEmpty ? nil : HTTPPluginProcessor(
                     store: activationStore, snapshot: $0,
                     hasCaptureConsent: { CaptureAuthorization.isGranted && lifecycle.isCurrent(ticket) },
-                    outboundObserver: observer
+                    outboundObserver: observer,
+                    // Also true for every revision while a revocation write has failed, so no plugin runs then.
+                    isRevocationPending: { pendingRevocations.blocks($0) },
+                    revocationStamp: { pendingRevocations.recordStamp },
+                    diagnostics: { PluginExecutionDiagnosticsStore.shared.record($0, $1) },
                 )
             }
             startingProcessor = processor
@@ -78,8 +91,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
             guard installed else { throw CancellationError() }
-            try await MITM.startTunnel(options: options, pluginProcessor: processor)
-            try requireCurrent(ticket)
+            // Before the proxy begins to start: from here on a stop, or a newer start, takes it down at once.
+            guard lifecycle.attachProxy(ticket, run: runHandle) else { throw CancellationError() }
+            try await MITM.startTunnel(options: options, pluginProcessor: processor, runHandle: runHandle) { diagnostic in
+                PluginExecutionDiagnosticsStore.shared.record(
+                    PluginDiagnosticSubject(host: diagnostic.host, pluginID: nil), PluginExecutionOutcome(diagnostic.kind),
+                )
+            }
             try CaptureAuthorization.requireConsent()
             try await setTunnelNetworkSettings(CaptureHostList.tunnelSettings(hosts: hosts))
             try requireCurrent(ticket)
@@ -98,15 +116,27 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // Own failed startup is cleaned before the next serialized global operation runs.
             lifecycle.invalidate(ticket)
             startingProcessor?.shutdown()
+            // The lifecycle has let go of the handle by now.
+            await runHandle.stop()
             await teardown(monitorID: nil)
             #if DEBUG
-            let drained = await startingProcessor?.waitUntilStopped() ?? true
-            _ = await startingProbe?.finish(drained: drained)
+            await finishFailedProbe(startingProbe, processor: startingProcessor)
             #endif
             try? await setTunnelNetworkSettings(nil)
             throw error
         }
     }
+
+    #if DEBUG
+    private func finishFailedProbe(_ probe: HTTPPluginOutboundProbe?, processor: HTTPPluginProcessor?) async {
+        let timeout = lifecycle.budget(TunnelLifecycle.pluginDrainTimeout, reserving: TunnelLifecycle.flushReserve)
+        // Apart from the cancellation of the start, as `teardown` is.
+        await Task {
+            let drained = await processor?.waitUntilStopped(timeout: timeout / .seconds(1)) ?? true
+            _ = await probe?.finish(drained: drained)
+        }.value
+    }
+    #endif
 
     private func requireCurrent(_ ticket: UUID) throws {
         guard lifecycle.isCurrent(ticket) else { throw CancellationError() }
@@ -157,12 +187,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     #endif
 
     override func stopTunnel(with reason: NEProviderStopReason) async {
-        let stop = lifecycle.stop { [self] in await teardown(monitorID: nil) }
-        await stop?.value
+        // Taken on entry: it covers a start that is still running as well as the cleanup.
+        let deadline = ContinuousClock.now + TunnelLifecycle.stopBudget
+        await lifecycle.stopAndWait(until: deadline, flushDiagnostics: Self.flushDiagnostics) { [self] in
+            await teardown(monitorID: nil)
+        }
     }
 
-    /// Runs serialized. `monitorID` nil clears any monitor (explicit stop).
+    /// A stop is waited for only so long, and the lock of the diagnostics may be held by a suspended app.
+    private static func flushDiagnostics(timeout: Duration) {
+        PluginExecutionDiagnosticsStore.shared.flush(timeout: timeout)
+    }
+
+    /// Runs serialized. `monitorID` nil clears any monitor (explicit stop). A stop cancels the start it interrupts, whose
+    /// cleanup must still wait for its records and plugins, so this runs apart from the cancellation of the caller.
     private func teardown(monitorID: UUID?) async {
+        await Task { await cleanUp(monitorID: monitorID) }.value
+    }
+
+    private func cleanUp(monitorID: UUID?) async {
         #if DEBUG
         let probe = await MainActor.run {
             let probe = outboundProbe
@@ -180,12 +223,29 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             pluginProcessor = nil
             return processor
         }
-        await MITM.stopTunnel()
-        let drained = await processor?.waitUntilStopped() ?? true
+        let drained = await lifecycle.cleanUp(
+            stopProxy: { await MITM.stopTunnel() },
+            drainPlugins: { await processor?.waitUntilStopped(timeout: $0) ?? true },
+            flushDiagnostics: Self.flushDiagnostics,
+        )
         #if DEBUG
         _ = await probe?.finish(drained: drained)
         #else
         _ = drained
         #endif
+    }
+}
+
+private extension PluginExecutionOutcome {
+    init(_ kind: HTTPHookDiagnostic.Kind) {
+        switch kind {
+            case .executed: self = .executed
+            case .failed: self = .failed
+            case .timedOut: self = .timedOut
+            case .skippedCompressed: self = .skippedCompressed
+            case .skippedBodyTooLarge: self = .skippedBodyTooLarge
+            case .skippedNonJSON: self = .skippedNonJSON
+            case .rejectedBusy: self = .rejectedBusy
+        }
     }
 }

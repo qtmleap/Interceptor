@@ -80,6 +80,12 @@ final class JavaScriptFetchTests: XCTestCase, @unchecked Sendable {
         _ = try await run("async () => { try { await fetch('\(url)'); } catch (e) { return; } throw new Error('not rejected'); }") { _ in throw Boom() }
     }
 
+    func testUndeclaredDestinationRejectsWithAClearError() async throws {
+        _ = try await run("async () => { try { await fetch('\(url)'); } catch (e) { if (!e.message.includes('manifest.outbound')) throw new Error(e.message); return; } throw new Error('x'); }") { _ in
+            throw JavaScriptFetchUndeclaredDestination()
+        }
+    }
+
     func testInvalidJSONRejectsCatchably() async throws {
         _ = try await run("async () => { const r = await fetch('\(url)'); try { await r.json(); } catch (e) { return; } throw new Error('x'); }") { _ in
             JavaScriptFetchResponse(status: 200, body: Data("{bad".utf8))

@@ -42,6 +42,32 @@ final class PluginOutboundTests: XCTestCase {
         assertThrows(.invalidManifest, try PluginPackage.validate(v1))
     }
 
+    func testFetchPermissionMatchesDeclaredSchemeHostPortAndMethod() throws {
+        let upload = #"{"url":"https://upload.example.com/v1","method":"POST","headers":[]}"#
+        let manifest = try manifest(#"{"profile":\#(Self.profile),"upload":\#(upload)}"#)
+        XCTAssertTrue(manifest.permitsFetch(method: "GET", url: "https://api.example.com/v1/profile"))
+        XCTAssertTrue(manifest.permitsFetch(method: "GET", url: "https://api.example.com/another/path"), "paths are not restricted")
+        XCTAssertTrue(manifest.permitsFetch(method: "POST", url: "https://upload.example.com/v1"))
+        for (method, url) in [
+            ("POST", "https://api.example.com/v1/profile"), ("GET", "https://upload.example.com/v1"),
+            ("PUT", "https://upload.example.com/v1"), ("GET", "https://evil.example.com/v1/profile"),
+            ("GET", "https://api.example.com.evil.example/v1/profile"), ("GET", "https://sub.api.example.com/v1/profile"),
+            ("GET", "http://api.example.com/v1/profile"), ("GET", "https://api.example.com:8443/v1/profile"),
+            ("GET", "https://api.example.com@evil.example.com/v1/profile"),
+        ] {
+            XCTAssertFalse(manifest.permitsFetch(method: method, url: url), "\(method) \(url)")
+        }
+        XCTAssertFalse(try PluginPackage.validate(package(outbound: nil)).manifest
+            .permitsFetch(method: "GET", url: "https://api.example.com/v1/profile"))
+    }
+
+    func testSendIntentsRequireAGetDeclaration() throws {
+        let manifest = try manifest(decl(method: "POST"))
+        XCTAssertThrowsError(try PluginOutboundIntent.validating(action(), manifest: manifest)) { error in
+            XCTAssertEqual(error as? PluginOutboundIntentError, .unsupportedMethod)
+        }
+    }
+
     func testEndpointDerivedParts() throws {
         let e = try manifest().outbound["profile"]!
         XCTAssertEqual(e.host, "api.example.com")
@@ -52,8 +78,11 @@ final class PluginOutboundTests: XCTestCase {
         accepts(decl())
         accepts(decl(headers: "[]"))
         rejects(decl(extra: #","body":""#))
-        rejects(decl(method: "POST"))
+        accepts(decl(method: "POST"))
+        accepts(decl(method: "PUT"))
+        rejects(decl(method: "DELETE"))
         rejects(decl(method: "get"))
+        rejects(decl(method: "post"))
         rejects(#"{"profile":{"url":"https://api.example.com/","method":"GET"}}"#)
         rejects(#"{"profile":{"url":"https://api.example.com/","headers":[]}}"#)
         rejects(#"{"profile":"https://api.example.com/"}"#)

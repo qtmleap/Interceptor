@@ -1,4 +1,4 @@
-xcluded:
+excluded:
   - Packages/
   - Package.pins
   - Package.resolved
@@ -10,7 +10,6 @@ analyzer_rules:
   - unused_declaration
   - unused_import
 opt_in_rules:
-  - anyobject_protocol
   - array_init
   - attributes
   - balanced_xctest_lifecycle
@@ -137,3 +136,33 @@ line_length:
   - 160
 trailing_comma:
   mandatory_comma: true
+
+# SwiftUI performance guardrails (Metis).
+custom_rules:
+  no_view_that_fits_lazy_grid:
+    name: "No ViewThatFits with LazyVGrid/LazyHGrid"
+    included: ".*\\.swift"
+    regex: "ViewThatFits[\\s\\S]{0,600}Lazy[VH]Grid"
+    message: "Do not place LazyVGrid/LazyHGrid inside ViewThatFits — it causes exponential layout measurement. Use HStack or a width threshold instead."
+    severity: error
+
+  no_process_in_views:
+    name: "No Process() in Views"
+    included: ".*(?:(?:Views?/|Interceptor/Components/).*|/[^/]*View)\\.swift"
+    regex: "\\bProcess\\s*\\("
+    message: "Do not spawn Process() directly in SwiftUI Views. Move subprocess execution to a Service off the main thread."
+    severity: error
+
+  no_mirror_in_views:
+    name: "No Mirror Reflection in Views"
+    included: ".*(?:(?:Views?/|Interceptor/Components/).*|/[^/]*View)\\.swift"
+    regex: "\\bMirror\\s*\\(\\s*reflecting:"
+    message: "Avoid Mirror(reflecting:) in SwiftUI Views (especially during layout). Defer to explicit interaction or move out of layout passes."
+    severity: warning
+
+  no_inline_regex_in_views:
+    name: "No Inline NSRegularExpression in Views"
+    included: ".*(?:(?:Views?/|Interceptor/Components/).*|/[^/]*View)\\.swift"
+    regex: "(?<!static\\s)(?<!private\\s)let\\s+\\w+\\s*=\\s*try[?!]?\\s+NSRegularExpression\\("
+    message: "Do not compile NSRegularExpression inside View methods/body. Hoist to a file-level or static constant, or move to a Service."
+    severity: warning

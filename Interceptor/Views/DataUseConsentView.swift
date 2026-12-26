@@ -1,10 +1,14 @@
 import Mudmouth
+import SwiftData
 import SwiftUI
 
 /// Shared disclosure for the initial gate and Settings; only the contextual action differs.
 struct DataUseDetailsView: View {
     @EnvironmentObject private var client: Tuberose
+    /// Optional so previews without the plugin controller still render.
+    @Environment(AutomationController.self) private var automation: AutomationController?
     @State private var confirmWithdrawal = false
+    @State private var toast: FeedbackToast?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var showsWithdrawal = false
 
@@ -18,6 +22,8 @@ struct DataUseDetailsView: View {
                 disclosure("Storage and Sharing", "CONSENT_STORAGE", symbol: "internaldrive")
                 disclosure("Certificate and VPN", "CONSENT_CERTIFICATE", symbol: "key.horizontal")
                 disclosure("Your Choices", "CONSENT_CHOICES", symbol: "slider.horizontal.3")
+                // Also offered before consent: withdrawing must not prevent erasing saved data.
+                DeleteSavedDataButton { toast = FeedbackToast("Saved Data Deleted") }
             }
             .frame(maxWidth: 620, alignment: .leading)
             .padding(.horizontal, 24)
@@ -28,6 +34,9 @@ struct DataUseDetailsView: View {
         .background {
             Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
         }
+        .feedbackToast($toast)
+        // With the withdrawal button this is the Settings sheet; without it, the consent gate.
+        .pendingErrorAlert(showsWithdrawal ? .sheet : .root)
         .navigationTitle("Data Use & Consent")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -38,9 +47,7 @@ struct DataUseDetailsView: View {
             }
         }
         .alert("Withdraw Consent?", isPresented: $confirmWithdrawal) {
-            Button("Withdraw Consent", role: .destructive) {
-                client.withdrawCaptureConsent()
-            }
+            Button("Withdraw Consent", role: .destructive, action: withdrawConsent)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("CONSENT_WITHDRAW_CONFIRMATION")
@@ -55,7 +62,14 @@ struct DataUseDetailsView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
+        .disabled(client.isWithdrawingConsent)
         .accessibilityIdentifier("consent.withdraw")
+    }
+
+    /// Revoking replaces this screen, so the outcome is reported through `client`.
+    private func withdrawConsent() {
+        let automation = automation
+        Task { await client.withdrawCaptureConsentAndWait { automation?.cancelStartup() } }
     }
 
     private var introduction: some View {
@@ -110,6 +124,41 @@ struct DataUseDetailsView: View {
     }
 }
 
+/// Erases the capture history and stored tokens after confirmation.
+private struct DeleteSavedDataButton: View {
+    @EnvironmentObject private var client: Tuberose
+    @Environment(\.modelContext) private var modelContext
+    @State private var isPresented = false
+    let onDelete: () -> Void
+
+    var body: some View {
+        Button(role: .destructive) { isPresented = true } label: {
+            HStack(spacing: 8) {
+                if client.isDeletingSavedData { ProgressView() }
+                Text("Delete Saved Data")
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        // The consent screen's tint must not replace the destructive color.
+        .tint(.red)
+        .disabled(client.isDeletingSavedData)
+        .accessibilityIdentifier("consent.deleteSavedData")
+        .confirmationDialog("Delete Saved Data?", isPresented: $isPresented, titleVisibility: .visible) {
+            Button("Delete", role: .destructive, action: delete)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("DELETE_SAVED_DATA_CONFIRMATION")
+        }
+    }
+
+    private func delete() {
+        Task {
+            if await client.deleteSavedData(in: modelContext) { onDelete() }
+        }
+    }
+}
+
 /// Explicit consent flow, presented only for initial or renewed authorization.
 struct DataUseConsentView: View {
     @EnvironmentObject private var client: Tuberose
@@ -125,6 +174,7 @@ struct DataUseConsentView: View {
                         CaptureAuthorization.grant()
                         onAgree()
                     }
+                    .disabled(client.isConsentGrantBlocked)
                 }
             }
     }

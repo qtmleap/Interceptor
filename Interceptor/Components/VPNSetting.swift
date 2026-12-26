@@ -2,7 +2,6 @@
 //  VPNSetting.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/16.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -13,26 +12,43 @@ import SwiftUI
 
 struct VPNSetting: View {
     @EnvironmentObject private var client: Tuberose
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var isConnected: Bool = false
     @AppStorage(CaptureAuthorization.key, store: CaptureAuthorization.defaults) private var consentVersion = 0
     @State private var connectionError: String?
+    @State private var connectionErrorKind = ConnectionErrorKind.start
+    @State private var showCaptureSetup = false
 
     var body: some View {
+        // Read here so the view observes the status.
+        let isRunning = client.isCaptureRunning
         Section(content: {
             Label(systemName: "wifi", color: .blue, title: {
-                Toggle(isOn: Binding(get: { isConnected }, set: { enabled in
+                Toggle(isOn: Binding(get: { isRunning }, set: { enabled in
                     Task {
                         do {
-                            if enabled { try await client.startVPNTunnel() }
-                            else { client.stopVPNTunnel() }
-                            isConnected = client.isConnected
-                        } catch { connectionError = error.localizedDescription; isConnected = false }
+                            try await client.updateCapture(enabled: enabled)
+                        } catch is CancellationError {
+                            // Called off by a withdrawal of consent, which is nothing to report.
+                        } catch {
+                            connectionErrorKind = enabled ? ConnectionErrorKind(startFailure: error) : .stop
+                            connectionError = error.localizedDescription
+                            // Shown here, so Home does not repeat it.
+                            client.lastConnectionError = nil
+                        }
                     }
                 }), label: {
                     Text("LABEL_VPN_IS_CONNECTED")
                 })
+                .disabled(client.isCaptureControlDisabled)
             })
+            // On a row, not the section, which would present it once per row.
+            .sheet(isPresented: $showCaptureSetup) {
+                FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
+                                startCapture: { try await client.startCapture() })
+                    .tint(Color(uiColor: .systemBlue))
+                    .presentationDetents([.large])
+                    .modifier(CaptureSetupSheetSizing())
+                    .pendingErrorAlert(.sheet)
+            }
             Label(systemName: "autostartstop", color: .blue, title: {
                 Toggle(isOn: client.$activateOnForeground, label: {
                     Text("LABEL_ACTIVATE_ON_FOREGROUND")
@@ -41,24 +57,17 @@ struct VPNSetting: View {
         }, header: {
             Text("TITLE_VPN_SETTINGS")
         })
-        .onAppear(perform: {
-            isConnected = client.isConnected
-        })
-        .onChange(of: scenePhase) {
-            isConnected = client.isConnected
-        }
-        .onChange(of: client.isConnected) {
-            isConnected = client.isConnected
-        }
         .disabled(consentVersion != CaptureAuthorization.version)
         .onChange(of: consentVersion) {
             if !CaptureAuthorization.isGranted {
-                isConnected = false
                 client.activateOnForeground = false
                 client.stopVPNTunnel()
             }
         }
-        .alert("Unable to Start Capture", isPresented: Binding(get: { connectionError != nil }, set: { if !$0 { connectionError = nil } })) {
+        .alert(connectionErrorKind.title, isPresented: Binding(get: { connectionError != nil }, set: { if !$0 { connectionError = nil } })) {
+            if connectionErrorKind == .startNeedsSetup {
+                Button("Set Up Capture") { showCaptureSetup = true }
+            }
             Button("OK", role: .cancel) { connectionError = nil }
         } message: { Text(connectionError ?? "") }
     }

@@ -17,6 +17,7 @@ final class PackageCatalogSynchronization {
         let id: UUID
         let continuation: CheckedContinuation<Void, Error>
     }
+
     private var waiters: [PreparationWaiter] = []
 
     init(database: any PackageCatalogStoring, client: any RepositoryFetching) {
@@ -25,17 +26,20 @@ final class PackageCatalogSynchronization {
     }
 
     func stage(_ snapshot: VerifiedSnapshot, installed: [InstalledRevision], leaseID: UUID,
-               admit: @MainActor () throws -> Bool = { true }) async throws {
+               admit: @MainActor () async throws -> Bool = { true }) async throws
+    {
         try await acquirePreparation()
         defer { releasePreparation() }
         try Task.checkCancellation()
-        guard try admit() else { return }
+        guard try await admit() else { return }
         let inputs: [(IndexEntry, Data?)]
         do {
-            inputs = try snapshot.index.plugins.map { entry in
-                let stored = try database.reusableBytes(sha256: entry.sha256)
+            // Stored bytes are not looked for in a store that is still opening.
+            try await database.waitUntilReady()
+            let stored = try await database.loadReusableBytes(sha256s: snapshot.index.plugins.map(\.sha256))
+            inputs = snapshot.index.plugins.map { entry in
                 let selected = installed.first { $0.package.revision == entry.sha256 }?.package.bytes
-                return (entry, stored ?? selected)
+                return (entry, stored[entry.sha256] ?? selected)
             }
         } catch { throw PackageCatalogStorageFailure(underlying: error) }
         let packages = try await Self.prepare(inputs, from: snapshot, client: client)
@@ -76,8 +80,9 @@ final class PackageCatalogSynchronization {
         }
     }
 
-    nonisolated private static func prepare(_ inputs: [(IndexEntry, Data?)], from snapshot: VerifiedSnapshot,
-                                           client: any RepositoryFetching) async throws -> [PluginPackage] {
+    private nonisolated static func prepare(_ inputs: [(IndexEntry, Data?)], from snapshot: VerifiedSnapshot,
+                                            client: any RepositoryFetching) async throws -> [PluginPackage]
+    {
         try await withThrowingTaskGroup(of: (Int, PluginPackage).self) { group in
             var next = 0
             var prepared: [Int: PluginPackage] = [:]
@@ -85,11 +90,10 @@ final class PackageCatalogSynchronization {
                 let (entry, reused) = inputs[index]
                 group.addTask {
                     try Task.checkCancellation()
-                    let bytes: Data
-                    if let reused { bytes = reused }
-                    else { bytes = try await client.fetchPackage(entry: entry, from: snapshot).bytes }
+                    let bytes: Data = if let reused { reused }
+                    else { try await client.fetchPackage(entry: entry, from: snapshot).bytes }
                     try Task.checkCancellation()
-                    return (index, try PluginPackage.validate(bytes, against: entry))
+                    return try (index, PluginPackage.validate(bytes, against: entry))
                 }
             }
             while next < min(3, inputs.count) { enqueue(next); next += 1 }
