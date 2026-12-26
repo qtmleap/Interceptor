@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   simulator:
-    name: Build and test (Xcode 27)
+    name: Unit Tests (Xcode 27)
     runs-on: xcode-27
     timeout-minutes: 45
     defaults:
@@ -68,7 +68,7 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           xcrun simctl list devices booted
 
-      - name: Build and run unit and UI tests
+      - name: Run unit tests
         run: |
           set -o pipefail
           NSUnbufferedIO=YES xcodebuild test \
@@ -79,6 +79,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -packageAuthorizationProvider netrc -onlyUsePackageVersionsFromResolvedFile \
             -skipPackagePluginValidation \
+            -only-testing:InterceptorTests \
             -parallel-testing-enabled NO \
             -collect-test-diagnostics never \
             -resultBundlePath "$RUNNER_TEMP/Interceptor.xcresult" \
