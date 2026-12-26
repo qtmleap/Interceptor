@@ -338,6 +338,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         do {
             try locked(fileURL, timeout: lockTimeout, shouldCancel: isGivenUp) {
                 willPublish.withLock { $0 }()
+                // Consent may have been withdrawn during the wait, and the erasure that follows may have failed.
+                guard isRecordingAllowed() else { return }
                 try publish(to: fileURL)
             }
             // Nothing was added meanwhile: `pending` changes only on `queue`, which this is on.

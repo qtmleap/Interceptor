@@ -90,6 +90,9 @@ public final class Tuberose: ObservableObject {
     @Published
     var pendingTokenErasure: PendingError?
 
+    /// The hosts whose token alone is being deleted.
+    var deletingTokenHosts: Set<String> = []
+
     /// Deleting the plugin diagnostics alone, which storage recovery offers and may be replaced during.
     @Published
     var isDeletingPluginDiagnostics = false

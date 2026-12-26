@@ -136,6 +136,40 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertEqual(try store.loadEntries().map(\.counts), [["executed": 1]])
     }
 
+    /// Withdrawn without the files being erased, as when the erasure fails.
+    func testAPublicationWaitingForTheLockWritesNothingOnceConsentIsWithdrawn() throws {
+        let consent = OSAllocatedUnfairLock(initialState: true)
+        let isWatched = OSAllocatedUnfairLock(initialState: false)
+        let asked = DispatchSemaphore(value: 0)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, isRecordingAllowed: {
+            let isAllowed = consent.withLock { $0 }
+            if isWatched.withLock({ $0 }) { asked.signal() }
+            return isAllowed
+        })
+        store.record(subject("a.example.com"), .executed)
+        store.waitForBufferedRecords()
+        let release = try holdReleasableLock(of: store)
+        isWatched.withLock { $0 = true }
+        let flushed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            store.flush()
+            flushed.signal()
+        }
+        // Admitted by the check ahead of the lock, which it now waits for.
+        XCTAssertEqual(asked.wait(timeout: .now() + 4), .success)
+
+        consent.withLock { $0 = false }
+        release()
+
+        XCTAssertEqual(flushed.wait(timeout: .now() + 10), .success)
+        XCTAssertNil(store.publicationError)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        // Dropped rather than kept for when consent is given again.
+        consent.withLock { $0 = true }
+        store.flush()
+        XCTAssertEqual(try store.loadEntries(), [])
+    }
+
     func testAFlushWithATimeoutReturnsWhileTheQueueIsStalled() throws {
         let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStoreTests.stalled")
         let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, queue: queue)

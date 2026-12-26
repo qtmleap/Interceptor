@@ -77,6 +77,22 @@ extension Tuberose {
         }
     }
 
+    /// `deleteToken` for the screens: one request per host at a time, with the failure kept until acknowledged, since the
+    /// screen that asked may be gone by then. `true` when it was deleted; `false` also when a deletion was already running.
+    @discardableResult
+    func deleteStoredToken(forHost host: String) async -> Bool {
+        guard deletingTokenHosts.insert(host).inserted else { return false }
+        defer { deletingTokenHosts.remove(host) }
+        do {
+            try await deleteToken(forHost: host)
+            return true
+        } catch {
+            let message = "\(DataErasureFailure.Part.tokens.title): \(error.localizedDescription)"
+            pendingTokenErasure = PendingError(source: .tokenErasure, message: message)
+            return false
+        }
+    }
+
     /// Deletes the plugin diagnostics only, one request at a time, with the failure kept until acknowledged.
     /// `true` when they were deleted; `false` also when a deletion was already running.
     @discardableResult

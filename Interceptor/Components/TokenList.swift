@@ -79,7 +79,6 @@ struct ServiceTokenView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var isTokenVisible = false
     @State private var isDeletePresented = false
-    @State private var deletionError: String?
     @State private var toast: FeedbackToast?
     let token: AccessToken
 
@@ -94,12 +93,8 @@ struct ServiceTokenView: View {
 
     private func deleteToken() {
         Task {
-            do {
-                try await client.deleteToken(forHost: token.host)
-                dismiss()
-            } catch {
-                deletionError = error.localizedDescription
-            }
+            // A failure is kept by the client, which shows it even after this screen is gone.
+            if await client.deleteStoredToken(forHost: token.host) { dismiss() }
         }
     }
 
@@ -221,11 +216,6 @@ struct ServiceTokenView: View {
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("DELETE_TOKEN_CONFIRMATION")
-                }
-                .alert("Unable to Delete", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
-                    Button("OK", role: .cancel) {}
-                } message: {
-                    Text(verbatim: deletionError ?? "")
                 }
         }
     }

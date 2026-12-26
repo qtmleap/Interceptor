@@ -104,11 +104,14 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         executor.cancel()
     }
 
-    /// Proves both the legacy outbound sends and the fetch run have drained.
-    func waitUntilStopped() async -> Bool {
-        let outboundStopped = await outbound.waitUntilStopped()
-        let fetchStopped = await fetchDispatcher.waitUntilStopped()
-        return outboundStopped && fetchStopped
+    /// Proves both the legacy outbound sends and the fetch run have drained. They are waited for together, so `timeout`
+    /// bounds the whole wait; a tunnel stop counts it in its budget.
+    func waitUntilStopped(timeout: TimeInterval = 3) async -> Bool {
+        let nanoseconds = UInt64(max(0, timeout) * 1_000_000_000)
+        async let outboundStopped = outbound.waitUntilStopped(timeoutNanoseconds: nanoseconds)
+        async let fetchStopped = fetchDispatcher.waitUntilStopped(timeoutNanoseconds: nanoseconds)
+        let stopped = await (outboundStopped, fetchStopped)
+        return stopped.0 && stopped.1
     }
 
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.

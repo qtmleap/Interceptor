@@ -180,6 +180,41 @@ final class StorageRecoveryActionsTests: XCTestCase {
         XCTAssertTrue(tuberose.tokens.isEmpty)
     }
 
+    func testASingleTokenDeletionThatFailsLateIsKeptByTheClient() async throws {
+        let host = "app.splatoon2.nintendo.net"
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.local[host] = try TokenFixture.token(host: host)
+        let tuberose = await fixture.makeLoadedTuberose()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        fixture.storage.deleteErrorHosts = [host]
+        fixture.storage.onDelete = { _ in
+            _ = release.wait(timeout: .now() + 5)
+            release.signal()
+        }
+
+        // As the screen does, which may be gone before this ends.
+        let deletion = Task { await tuberose.deleteStoredToken(forHost: host) }
+        let deadline = Date.now.addingTimeInterval(5)
+        while !tuberose.deletingTokenHosts.contains(host), Date.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let duplicate = await tuberose.deleteStoredToken(forHost: host)
+        XCTAssertFalse(duplicate)
+        XCTAssertNil(tuberose.nextPendingError, "Still in flight, and the refused duplicate reports nothing")
+
+        release.signal()
+        let succeeded = await deletion.value
+
+        XCTAssertFalse(succeeded)
+        XCTAssertTrue(tuberose.deletingTokenHosts.isEmpty)
+        let error = try XCTUnwrap(tuberose.pendingTokenErasure)
+        XCTAssertEqual(error.source, .tokenErasure)
+        let expected = "\(DataErasureFailure.Part.tokens.title): \(MockTokenStorage.Failure.delete.localizedDescription)"
+        XCTAssertEqual(error.message, expected)
+        XCTAssertEqual(tuberose.tokens.map(\.host), [host])
+    }
+
     func testRecoveryStringsExistInBothLanguages() throws {
         let keys = [
             "Delete Plugin Diagnostics", "Delete Plugin Diagnostics?", "DELETE_PLUGIN_DIAGNOSTICS_CONFIRMATION",

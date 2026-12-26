@@ -20,6 +20,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     @MainActor private var outboundProbe: HTTPPluginOutboundProbe?
     #endif
     private let lifecycle = TunnelLifecycle()
+    // Shutdown budget. The app's `VPNStopWaiter` watches a stop for about 9.5 s, so the waits of `teardown` stay
+    // well below it: 2.0 s (`MITM.stopTunnel` saving its records) + 3.0 s (both plugin drains, together)
+    // + 1.5 s (diagnostics flush) = 6.5 s < 9.5 s.
+    private static let pluginDrainTimeout: TimeInterval = 3
     private static let diagnosticsFlushTimeout = Duration.milliseconds(1_500)
 
     /// どういうときに呼ばれるの、これ
@@ -196,7 +200,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             return processor
         }
         await MITM.stopTunnel()
-        let drained = await processor?.waitUntilStopped() ?? true
+        let drained = await processor?.waitUntilStopped(timeout: Self.pluginDrainTimeout) ?? true
         // A stop is waited for only so long, and the lock of the diagnostics may be held by a suspended app.
         PluginExecutionDiagnosticsStore.shared.flush(timeout: Self.diagnosticsFlushTimeout)
         #if DEBUG
