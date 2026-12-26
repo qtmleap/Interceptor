@@ -66,8 +66,8 @@ public struct InstallationCoordinator: Sendable {
         self.activationWriter = activationWriter
     }
 
-    /// A copy that asks `beforePublish` under the transaction's locks, right before each write of the activation
-    /// document. When it throws, that document is left as it was.
+    /// A copy that asks `beforePublish` under the transaction's locks, before anything is staged and again right before
+    /// each rename over the activation document. When it throws, that document is left as it was.
     public func fenced(beforePublish: @escaping @Sendable () throws -> Void) -> Self {
         var copy = self
         copy.beforePublish = beforePublish
@@ -316,16 +316,18 @@ public struct InstallationCoordinator: Sendable {
         try Task.checkCancellation()
         try prepublication()
         guard let activationFile else { throw InstallationError.activationUnavailable }
-        // The barrier below is a write of the activation document too.
+        // Asked early, so that a lapsed writer stages nothing, and by the file itself once each write is staged.
         try beforePublish?()
+        var publication = activationFile
+        publication.beforeRename = beforePublish
         // Prepare even for grant-only/delete writes. The unchanged legacy barrier preserves both
         // generations and grants; its marker and parent entries are durable before catalog staging.
-        try ActivationInitialization.prepare(activationFile, barrier: barrier, writer: activationWriter)
+        // The barrier is a write of the activation document too.
+        try ActivationInitialization.prepare(publication, barrier: barrier, writer: activationWriter)
         if staged != catalog { try catalogWriter(catalogFile, catalogBytes) }
         try Task.checkCancellation()
         try prepublication()
-        try beforePublish?()
-        try activationWriter(activationFile, sharedBytes)
+        try activationWriter(publication, sharedBytes)
         return result
     }
 }

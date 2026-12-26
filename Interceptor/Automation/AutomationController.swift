@@ -4,6 +4,7 @@ import AutomationRuntime
 import Foundation
 import Mudmouth
 import Observation
+import os
 
 /// Shared app-owned automation state. Startup registers the default publisher when absent.
 /// Imports remain explicit disabled revisions; nothing executes except `ScriptSession.run`.
@@ -101,11 +102,13 @@ final class AutomationController {
         do {
             try pendingRevocations.formUnion(pendingRevocationStore?.load() ?? [])
             isRevocationListUnread = false
-        } catch PendingRevocationStoreError.sharedContainerUnavailable {
-            isRevocationListUnread = true
-        } catch {
+        } catch is DecodingError {
+            // What was read is not a list, so what it named is lost.
             isRevocationListUnread = false
             hasUnknownRevocations = true
+        } catch {
+            // No container, or a read that failed: nothing is known to be lost, so it is read again.
+            isRevocationListUnread = true
         }
         // An earlier process may have lost an entry that never reached the list.
         if pendingRevocationStore?.hasWriteFailure == true { hasUnknownRevocations = true }
@@ -298,8 +301,9 @@ final class AutomationController {
 
     /// Lifts the block left by a failed write once nothing remains to revoke and the list can be written again.
     private func settleRevocationWriteFailure() {
+        // Writing an empty list over one not read yet would drop what it names.
         guard let pendingRevocationStore, pendingRevocationStore.hasWriteFailure,
-              !hasUnknownRevocations, pendingRevocations.isEmpty,
+              !isRevocationListUnread, !hasUnknownRevocations, pendingRevocations.isEmpty,
               (try? pendingRevocationStore.replace([])) != nil else { return }
         pendingRevocationStore.clearWriteFailure()
     }
@@ -390,22 +394,35 @@ final class AutomationController {
     /// Always re-read authority on success and failure; a refresh never retries an uncertain write.
     private func performInstallationMutation(
         changesGrants: Bool = true,
+        onFailure: (Error) -> Void = { _ in },
         _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState,
     ) async throws -> InstallationState {
         _ = nextProjectionReceipt()
         let permits = changesGrants ? pendingRevocationStore : nil
+        // The publication a failure leaves under way, until `onFailure` has recorded what follows from it.
+        let unended = OSAllocatedUnfairLock<UUID?>(initialState: nil)
         do {
             let receipt = try await withInstallation { coordinator in
-                // In the worker, so no suspension separates either call from the publication. Also after a failure,
-                // which can follow a publication that took effect.
+                // In the worker, so no suspension separates either call from the publication.
                 guard let permits else { return try body(coordinator) }
                 let publication = permits.beginGrantPublication()
-                defer { permits.endGrantPublication(publication) }
-                return try body(coordinator.publishing { try permits.verifyGrantPublicationLease(publication) })
+                do {
+                    let state = try body(coordinator.publishing { try permits.verifyGrantPublicationLease(publication) })
+                    permits.endGrantPublication(publication)
+                    return state
+                } catch {
+                    // Renewed for the way to the caller, unless it has lapsed already.
+                    try? permits.verifyGrantPublicationLease(publication)
+                    unended.withLock { $0 = publication }
+                    throw error
+                }
             }
             await refreshCatalog()
             return receipt // No cancellation check after confirmed publication.
         } catch {
+            // The permits stay closed meanwhile, also after a failure that followed a publication that took effect.
+            onFailure(error)
+            permits?.endGrantPublication(unended.withLock { $0 })
             await refreshCatalog()
             throw error
         }
@@ -669,20 +686,27 @@ final class AutomationController {
             let attempt = nextRevocationIntentReceipt()
             revocationAttempts[id] = attempt
             defer { if revocationAttempts[id] == attempt { revocationAttempts.removeValue(forKey: id) } }
+            var isRecorded = false
+            func recordFailure(_ error: Error) {
+                guard !isRecorded, revocationAttempts[id] == attempt else { return }
+                isRecorded = true
+                let newlyPending = markRevocationPending(id)
+                pendingRevocationReceipts[id] = attempt
+                recordActivationFailure(error, preservesStore: true)
+                if newlyPending { stopCapture() }
+            }
             do {
                 let current = try await readInstallation()
-                _ = try await performInstallationMutation { try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration) }
+                _ = try await performInstallationMutation(onFailure: recordFailure) {
+                    try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
+                }
                 if revocationAttempts[id] == attempt {
                     clearPendingRevocation(id)
                     if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
                 }
                 return true
             } catch {
-                guard revocationAttempts[id] == attempt else { return false }
-                let newlyPending = markRevocationPending(id)
-                pendingRevocationReceipts[id] = attempt
-                recordActivationFailure(error, preservesStore: true)
-                if newlyPending { stopCapture() }
+                recordFailure(error) // The read failed, before any publication began.
                 return false
             }
         }

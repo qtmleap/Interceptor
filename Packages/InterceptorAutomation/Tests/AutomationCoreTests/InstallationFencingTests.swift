@@ -108,6 +108,39 @@ final class InstallationFencingTests: AutomationTestCase {
         XCTAssertEqual(lapse.count, 2)
     }
 
+    /// The writer is suspended past its lease with the whole document staged, synced and closed, and only the rename
+    /// left to do.
+    func testALapseBetweenTheStagedFileAndTheRenameLeavesTheDocumentUntouched() async throws {
+        let f = tempFile(), lapse = Lapse(), p = try package()
+        let c = coordinator(f, Lapse())
+        var state = try await installed(p, file: f, c)
+        state = try c.activate(revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
+                               approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation),
+                               captureConsent: { true })
+        let directory = shared(f).deletingLastPathComponent(), prefix = ".\(shared(f).lastPathComponent)."
+        @Sendable func staged() -> [URL] {
+            let all = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            return all.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "tmp" }
+        }
+        let suspended = InstallationCoordinator(
+            catalogURL: f, activationURL: shared(f), catalogWriter: { try $0.replace(with: $1) },
+            activationWriter: { file, data in
+                try file.replace(with: data) {
+                    XCTAssertEqual(staged().compactMap { try? Data(contentsOf: $0) }, [data], "nothing is left to write")
+                    XCTAssertEqual(lapse.count, 1, "the earlier ask passed")
+                    lapse.isLapsed = true
+                }
+            },
+        ).fenced { try lapse.check() }
+
+        try assertLapsed("deactivate", at: shared(f)) {
+            _ = try suspended.deactivate(revisionID: state.installed[0].id,
+                                         expectedSelectionGeneration: state.selectionGeneration)
+        }
+        XCTAssertEqual(lapse.count, 2)
+        XCTAssertEqual(staged(), [], "the refused file is not left behind")
+    }
+
     /// The barrier that initializes a legacy document is a write of it too.
     func testALapsedWriterDoesNotWriteTheBarrierOverALegacyDocument() async throws {
         let f = tempFile(), lapse = Lapse(), p = try package()
@@ -126,6 +159,29 @@ final class InstallationFencingTests: AutomationTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: shared(f).appendingPathExtension("initialized").path))
         let current = try await store.snapshot()
         XCTAssertEqual(current, granted)
+    }
+
+    /// The grant store on its own asks with the file staged, so a lapse just before the rename keeps it out.
+    func testTheGrantStoreAsksWithTheDocumentStaged() async throws {
+        let f = tempFile(), p = try package()
+        let revision = try await AutomationStore(fileURL: f).importLocal(p.bytes)
+        let store = PluginActivationStore(fileURL: shared(f))
+        let empty = try await store.snapshot()
+        let directory = shared(f).deletingLastPathComponent(), prefix = ".\(shared(f).lastPathComponent)."
+        @Sendable func staged() -> Int {
+            let all = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            return all.filter { $0.hasPrefix(prefix) && $0.hasSuffix(".tmp") }.count
+        }
+
+        do {
+            _ = try await store.activate(p, revisionID: revision.id, expectedGeneration: empty.generation) {
+                XCTAssertEqual(staged(), 1)
+                throw Lapsed()
+            }
+            XCTFail("a lapsed writer must not grant")
+        } catch { XCTAssertTrue(error is Lapsed, "\(error)") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared(f).path))
+        XCTAssertEqual(staged(), 0)
     }
 
     func testTheGrantStoreAsksBeforeItWritesAndNotForANoOp() async throws {

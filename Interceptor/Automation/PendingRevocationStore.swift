@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum PendingRevocationStoreError: Error, Equatable {
     /// The list cannot be located, so it is neither empty nor written.
@@ -28,10 +29,14 @@ struct PendingRevocationStore: Sendable {
     private static let grantStampKey = "pendingRevocationGrantStamp"
     /// The publications of grants under way: token to the end of its lease, in seconds since 1970.
     private static let publicationsKey = "pendingRevocationGrantPublications"
+    /// With a token and the end of its lease: that lease was found out of range, and stays lapsed should the clock be
+    /// set back. A key of its own, as a process that does not publish must not rewrite the leases of the one that does.
+    private static let lapsedKeyPrefix = "pendingRevocationLapsedPublication."
     /// How long a publication that never ended, as after a crash, keeps the permits closed.
     static let publicationLease: TimeInterval = 15
-    /// Writers in this process change the publications one at a time. Only the app publishes grants.
-    private static let publicationLock = NSLock()
+    /// The publications this process began: token to the end of its lease on the monotonic clock. Its lock also has
+    /// the writers in this process change the leases one at a time. Only the app publishes grants.
+    private static let ownLeases = OSAllocatedUnfairLock(initialState: [String: ContinuousClock.Instant]())
 
     /// `nil` without an App Group container, where nothing can be read or written. Asked on every use, because the
     /// container can become reachable after launch.
@@ -44,21 +49,26 @@ struct PendingRevocationStore: Sendable {
     private nonisolated(unsafe) let defaults: UserDefaults
     /// Wall clock, as the leases are read by another process.
     private let now: @Sendable () -> Date
+    /// Bounds this process's own leases, whatever the wall clock is set to.
+    private let monotonicNow: @Sendable () -> ContinuousClock.Instant
 
     init(fileURL: URL, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
-         now: @escaping @Sendable () -> Date = { Date() })
+         now: @escaping @Sendable () -> Date = { Date() },
+         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now })
     {
-        self.init(resolvingFileURL: { fileURL }, defaults: defaults, now: now)
+        self.init(resolvingFileURL: { fileURL }, defaults: defaults, now: now, monotonicNow: monotonicNow)
     }
 
     init(
         resolvingFileURL: @escaping @Sendable () -> URL?,
         defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
         now: @escaping @Sendable () -> Date = { Date() },
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
     ) {
         resolveFileURL = resolvingFileURL
         self.defaults = defaults
         self.now = now
+        self.monotonicNow = monotonicNow
     }
 
     var hasWriteFailure: Bool {
@@ -92,17 +102,58 @@ struct PendingRevocationStore: Sendable {
     }
 
     var isGrantPublicationInProgress: Bool {
-        let time = now().timeIntervalSince1970
-        return publications.values.contains { Self.isLive($0, at: time) }
-    }
-
-    /// An end further ahead than a whole lease was written before the clock was set back, so it has lapsed too.
-    private static func isLive(_ expiry: Double, at time: Double) -> Bool {
-        expiry > time && expiry <= time + publicationLease
+        Self.ownLeases.withLockUnchecked { !heldLeases(own: &$0).leases.isEmpty }
     }
 
     private var publications: [String: Double] {
         defaults.dictionary(forKey: Self.publicationsKey) as? [String: Double] ?? [:]
+    }
+
+    private static func lapsedKey(_ token: String, _ expiry: Double) -> String {
+        "\(lapsedKeyPrefix)\(token).\(expiry)"
+    }
+
+    /// The leases still held. They are read before the clocks, so that one written meanwhile is not judged by an earlier
+    /// time. One found lapsed is marked for every process, for good, and dropped when this process began it. Called
+    /// with `ownLeases` locked.
+    private func heldLeases(own: inout [String: ContinuousClock.Instant])
+        -> (leases: [String: Double], time: TimeInterval, tick: ContinuousClock.Instant)
+    {
+        let stored = publications
+        let time = now().timeIntervalSince1970
+        let tick = monotonicNow()
+        var leases: [String: Double] = [:]
+        var isOwnLapsed = false
+        for (token, expiry) in stored {
+            let mark = Self.lapsedKey(token, expiry)
+            let isMarked = defaults.bool(forKey: mark)
+            // An end further ahead than a whole lease was written before the clock was set back, so it has lapsed too.
+            if !isMarked, expiry > time, expiry <= time + Self.publicationLease, own[token].map({ tick < $0 }) ?? true {
+                leases[token] = expiry
+                continue
+            }
+            if !isMarked {
+                defaults.set(true, forKey: mark)
+                defaults.synchronize()
+            }
+            if own.removeValue(forKey: token) != nil {
+                isOwnLapsed = true
+            }
+        }
+        if isOwnLapsed {
+            save(leases)
+        }
+        return (leases, time, tick)
+    }
+
+    /// Only for the publishing process. A dropped lease takes its mark with it. Called with `ownLeases` locked.
+    private func save(_ leases: [String: Double]) {
+        let dropped = publications.filter { leases[$0.key] == nil }
+        defaults.set(leases, forKey: Self.publicationsKey)
+        for (token, expiry) in dropped {
+            defaults.removeObject(forKey: Self.lapsedKey(token, expiry))
+        }
+        defaults.synchronize()
     }
 
     /// Called right before grants are published: until `endGrantPublication`, or the lease runs out, every permit is
@@ -111,22 +162,28 @@ struct PendingRevocationStore: Sendable {
     func beginGrantPublication() -> UUID {
         let token = UUID()
         // The token before the stamp, so that whoever reads the new stamp also sees the publication.
-        updatePublications { $0[token.uuidString] = now().timeIntervalSince1970 + Self.publicationLease }
+        Self.ownLeases.withLockUnchecked { own in
+            var (leases, time, tick) = heldLeases(own: &own)
+            leases[token.uuidString] = time + Self.publicationLease
+            own[token.uuidString] = tick + .seconds(Self.publicationLease)
+            save(leases)
+        }
         noteGrantStamp()
         return token
     }
 
     /// Asked right before what `token` publishes is committed, as its writer may have been suspended past the lease.
-    /// Renews a lease still held, and closes every permit taken before. Throws once it has lapsed.
+    /// Renews a lease still held, and closes every permit taken before. Throws once it has lapsed, and from then on.
     func verifyGrantPublicationLease(_ token: UUID) throws {
-        try Self.publicationLock.withLock {
-            let time = now().timeIntervalSince1970
-            var leases = publications
-            guard let expiry = leases[token.uuidString], Self.isLive(expiry, at: time) else {
+        try Self.ownLeases.withLockUnchecked { own in
+            var (leases, time, tick) = heldLeases(own: &own)
+            guard own[token.uuidString] != nil, leases[token.uuidString] != nil else {
+                own[token.uuidString] = nil
                 throw GrantPublicationError.leaseExpired
             }
             leases[token.uuidString] = time + Self.publicationLease
-            defaults.set(leases, forKey: Self.publicationsKey)
+            own[token.uuidString] = tick + .seconds(Self.publicationLease)
+            save(leases)
             // The token before the stamp, as when the publication began.
             noteGrantStamp()
         }
@@ -137,22 +194,17 @@ struct PendingRevocationStore: Sendable {
         guard let token else { return }
         // The stamp before the token, so that no permit is issued in between with the stamp of the publication.
         noteGrantStamp()
-        updatePublications { $0[token.uuidString] = nil }
+        Self.ownLeases.withLockUnchecked { own in
+            own[token.uuidString] = nil
+            var leases = heldLeases(own: &own).leases
+            leases[token.uuidString] = nil
+            save(leases)
+        }
     }
 
     private func noteGrantStamp() {
         defaults.set(UUID().uuidString, forKey: Self.grantStampKey)
         defaults.synchronize()
-    }
-
-    private func updatePublications(_ change: (inout [String: Double]) -> Void) {
-        Self.publicationLock.withLock {
-            let time = now().timeIntervalSince1970
-            var active = publications.filter { Self.isLive($0.value, at: time) }
-            change(&active)
-            defaults.set(active, forKey: Self.publicationsKey)
-            defaults.synchronize()
-        }
     }
 
     static var shared: PendingRevocationStore {

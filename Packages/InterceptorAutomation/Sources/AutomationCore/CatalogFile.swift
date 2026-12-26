@@ -4,6 +4,8 @@ import Foundation
 /// Per-path advisory lock and an atomic, bounded catalog file.
 struct CatalogFile: Sendable {
     let url: URL
+    /// Asked by `replace` right before it renames over `url`. Carried by the file, so it reaches any writer.
+    var beforeRename: (@Sendable () throws -> Void)?
     private var lockURL: URL { url.appendingPathExtension("lock") }
 
     func locked<T>(_ body: () throws -> T) throws -> T {
@@ -47,9 +49,13 @@ struct CatalogFile: Sendable {
     }
 
     /// All fallible preparation happens before rename; the protected inode keeps its attributes.
-    func replace(with data: Data) throws {
+    /// `beforeRename` and then the file's own run once the temporary file is staged, synced and closed. What
+    /// either throws is passed on, and `url` is left as it was.
+    func replace(with data: Data, beforeRename: (@Sendable () throws -> Void)? = nil) throws {
         guard data.count <= Limits.catalogBytes else { throw AutomationError.saveFailed }
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        // Nothing to remove once the rename took the temporary file.
+        defer { try? FileManager.default.removeItem(at: tmp) }
         do {
             let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw AutomationError.saveFailed }
@@ -59,11 +65,12 @@ struct CatalogFile: Sendable {
             try handle.write(contentsOf: data)
             try handle.synchronize()
             try handle.close()
-            guard rename(tmp.path, url.path) == 0 else { throw AutomationError.saveFailed }
         } catch {
-            try? FileManager.default.removeItem(at: tmp)
             throw AutomationError.saveFailed
         }
+        try beforeRename?()
+        try self.beforeRename?()
+        guard rename(tmp.path, url.path) == 0 else { throw AutomationError.saveFailed }
     }
 
     /// Used only while preparing initialization, before catalog staging/final publication. Keep

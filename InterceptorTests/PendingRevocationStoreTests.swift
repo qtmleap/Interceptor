@@ -14,9 +14,9 @@ import XCTest
 
 @MainActor
 final class PendingRevocationStoreTests: XCTestCase {
-    private var directory: URL!
+    var directory: URL!
 
-    private var defaults: UserDefaults!
+    var defaults: UserDefaults!
     private var suite: String!
 
     override func setUp() async throws {
@@ -39,7 +39,7 @@ final class PendingRevocationStoreTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: writable ? 0o700 : 0o500], ofItemAtPath: nested.path)
     }
 
-    private var store: PendingRevocationStore {
+    var store: PendingRevocationStore {
         PendingRevocationStore(fileURL: directory.appending(path: "nested/pending.json"), defaults: defaults)
     }
 
@@ -193,7 +193,7 @@ final class PendingRevocationStoreTests: XCTestCase {
 
     func testUnpersistedRevocationIsSettledWhenTheListCanBeWrittenAgain() async throws {
         let setup = try ActiveGrant(in: directory)
-        let failing = Flag()
+        let failing = SaveFailureSwitch()
         let controller = try setup.controller(store: store, failing: failing)
         await controller.load()
 
@@ -220,7 +220,7 @@ final class PendingRevocationStoreTests: XCTestCase {
     func testLeftoverWriteFailureRevokesEveryGrantOnLaunch() async throws {
         let setup = try ActiveGrant(in: directory)
         defaults.set(true, forKey: PendingRevocationStore.writeFailedKey)
-        let controller = try setup.controller(store: store, failing: Flag())
+        let controller = try setup.controller(store: store, failing: SaveFailureSwitch())
 
         await controller.load()
 
@@ -242,7 +242,7 @@ final class PendingRevocationStoreTests: XCTestCase {
 
     func testFailedRevocationIsPersistedAndReconciledOnNextLaunch() async throws {
         let setup = try ActiveGrant(in: directory)
-        let failing = Flag()
+        let failing = SaveFailureSwitch()
         let first = try setup.controller(store: store, failing: failing)
         await first.load()
 
@@ -265,7 +265,7 @@ final class PendingRevocationStoreTests: XCTestCase {
         let setup = try ActiveGrant(in: directory)
         try FileManager.default.createDirectory(at: directory.appending(path: "nested"), withIntermediateDirectories: true)
         try Data("{broken".utf8).write(to: XCTUnwrap(store.fileURL))
-        let controller = try setup.controller(store: store, failing: Flag())
+        let controller = try setup.controller(store: store, failing: SaveFailureSwitch())
 
         await controller.load()
 
@@ -336,7 +336,7 @@ extension PendingRevocationStoreTests {
 
 /// One installed and approved plugin in its own directory.
 @MainActor
-private struct ActiveGrant {
+struct ActiveGrant {
     let catalogURL: URL
     let activationURL: URL
     let coordinator: InstallationCoordinator
@@ -358,7 +358,7 @@ private struct ActiveGrant {
         )
     }
 
-    func controller(store pending: PendingRevocationStore, failing: Flag) throws -> AutomationController {
+    func controller(store pending: PendingRevocationStore, failing: SaveFailureSwitch) throws -> AutomationController {
         let writing = InstallationCoordinator(
             catalogURL: catalogURL, activationURL: activationURL,
             catalogWriter: { try $0.replace(with: $1) },
@@ -376,7 +376,7 @@ private struct ActiveGrant {
     }
 }
 
-private final class Flag: @unchecked Sendable {
+final class SaveFailureSwitch: @unchecked Sendable {
     private let lock = NSLock()
     private var stored = false
     var isSet: Bool {

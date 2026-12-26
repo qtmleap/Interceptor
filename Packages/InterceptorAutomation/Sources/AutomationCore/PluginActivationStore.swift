@@ -136,8 +136,9 @@ public actor PluginActivationStore {
         document.activation = .init(generation: UUID(), revisions: sorted)
         let data = try document.encoded()
         if document.selections != nil { try ActivationInitialization.prepare(file, writer: writer) }
-        try beforePublish?()
-        try writer(file, data)
+        var publication = file
+        publication.beforeRename = beforePublish
+        try writer(publication, data)
         cached = (data, document)
         return document.activation
     }
