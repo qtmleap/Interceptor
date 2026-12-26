@@ -83,8 +83,8 @@ final class PluginBrowserModel {
     private(set) var queueCompletionCount: Int?
     private(set) var isQueuePresented = false
     private(set) var updateError: Error?
-    private(set) var isRefreshing = false
-    private(set) var refreshErrors: [String: Error] = [:]
+    var isRefreshing: Bool { controller.sourceRefresh.isRunning }
+    var refreshErrors: [String: Error] { controller.sourceRefresh.errors }
     private struct CatalogPresentationKey: Hashable {
         let family: PluginBrowserFamilyID
         let generation: UUID
@@ -94,7 +94,6 @@ final class PluginBrowserModel {
     @ObservationIgnored private var presentationOrder: [CatalogPresentationKey] = []
     @ObservationIgnored private var installedPresentations: [String: PluginPackagePresentation] = [:]
     @ObservationIgnored private(set) var catalogReadError: Error?
-    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     init(controller: AutomationController) { self.controller = controller }
 
@@ -346,36 +345,8 @@ final class PluginBrowserModel {
         } catch { updateError = error; return false }
     }
 
-    func refreshSources() async {
-        if let refreshTask { await refreshTask.value; return }
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await performRefresh()
-        }
-        refreshTask = task
-        await task.value
-        refreshTask = nil
-    }
-
-    private func performRefresh() async {
-        isRefreshing = true; refreshErrors = [:]
-        defer { isRefreshing = false }
-        await controller.refreshCatalogRetryingOpen()
-        if let error = controller.storeError { refreshErrors["catalog"] = error; return }
-        let records = controller.repositories
-        do { try await controller.retryDefaultRepository() }
-        catch is CancellationError { return }
-        catch { refreshErrors["default"] = error }
-        for record in records {
-            do {
-                let snapshot = try await controller.client.preview(url: record.url, now: controller.now)
-                try Task.checkCancellation()
-                _ = try await controller.refreshRepository(snapshot, expectedGeneration: record.generation)
-            } catch is CancellationError { return }
-            catch { refreshErrors[record.url.canonical] = error }
-        }
-        await controller.refreshCatalog()
-    }
+    /// The controller owns the run, so that withdrawing consent ends it.
+    func refreshSources() async { await controller.refreshSources() }
 
     func categories(in record: RepositoryRecord) -> [PluginBrowserCategory] {
         _ = controller.packageCatalogRevision

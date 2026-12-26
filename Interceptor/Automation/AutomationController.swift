@@ -31,6 +31,9 @@ final class AutomationController {
     let automaticPackageBackfill: Bool
     @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored var packageBackfillTask: Task<Void, Never>?
+    /// Which backfill owns the handle and the loading state.
+    @ObservationIgnored var backfillGeneration: UInt64 = 0
+    let sourceRefresh = SourceRefresh()
     @ObservationIgnored var attemptedPackageBackfills = Set<String>()
 
     let store: any AutomationStoring
@@ -176,12 +179,12 @@ final class AutomationController {
         await startupTask?.value
     }
 
-    /// Cancels any in-flight catalog startup or package backfill when consent is withdrawn.
+    /// Cancels any in-flight catalog startup, package backfill or Refresh when consent is withdrawn.
     func cancelStartup() {
         startupTask?.cancel()
         startupTask = nil
-        packageBackfillTask?.cancel()
-        packageBackfillTask = nil
+        cancelPackageBackfill()
+        cancelSourceRefresh()
     }
 
     func load() async {
@@ -208,14 +211,6 @@ final class AutomationController {
                 catalog = Catalog()
             }
         }
-    }
-
-    /// Explicit Sources refresh may retry an unavailable first-run publisher; tombstones remain final.
-    func retryDefaultRepository() async throws {
-        guard await refreshCatalog() else {
-            throw storeError ?? installationError ?? AutomationInputError.storeUnavailable
-        }
-        try await bootstrapDefaultRepository()
     }
 
     func bootstrapDefaultRepository() async throws {
@@ -794,7 +789,7 @@ final class AutomationController {
             await refreshCatalog()
             await finishPackageLease(leaseID)
             let failure = recordPackageFailure(error)
-            if !(error is CancellationError) { actionError = failure }
+            if !(error is CancellationError), !Task.isCancelled { actionError = failure }
             throw failure
         }
     }

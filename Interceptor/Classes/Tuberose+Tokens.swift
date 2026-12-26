@@ -44,6 +44,8 @@ extension Tuberose {
 extension Tuberose {
     private static let deletionDatesKey = "TokenDeletionDates"
     private static let excludedRecordIDsKey = "ExcludedTokenRecordIDs"
+    private static let deletedDigestsKey = "DeletedTokenDigests"
+    static let maxDeletedDigestsPerHost = 20
 
     /// When each host's token was last deleted. Synced copies must not restore it.
     private var deletionDates: [String: Date] {
@@ -57,9 +59,37 @@ extension Tuberose {
         set { consentStore.set(newValue, forKey: Self.excludedRecordIDsKey) }
     }
 
+    /// Per host, digests of the latest access tokens deleted, oldest first. An exchange may be recorded after its token
+    /// was deleted, when no list of records could have held it.
+    private var deletedTokenDigests: [String: [String]] {
+        get { consentStore.dictionary(forKey: Self.deletedDigestsKey) as? [String: [String]] ?? [:] }
+        set { consentStore.set(newValue, forKey: Self.deletedDigestsKey) }
+    }
+
+    func isDeletedToken(_ token: AccessToken, forHost host: String) -> Bool {
+        deletedTokenDigests[host]?.contains(TokenRecordScanner.digest(of: token.accessToken)) == true
+    }
+
+    private func rememberDeletedTokens(_ deleted: [AccessToken], forHost host: String) {
+        let digests = Set(deleted.map { TokenRecordScanner.digest(of: $0.accessToken) })
+        guard !digests.isEmpty else { return }
+        let kept = (deletedTokenDigests[host] ?? []).filter { !digests.contains($0) }
+        deletedTokenDigests[host] = Array((kept + digests).suffix(Self.maxDeletedDigestsPerHost))
+    }
+
     /// Deletes this device's token for one host. Copies already in iCloud Keychain are kept but ignored.
     func deleteToken(forHost host: String) throws {
-        try storage.deleteToken(forHost: host)
+        let remembered = deletedTokenDigests
+        // Before the token goes. One that cannot be read is deleted all the same.
+        let stored = try? storage.token(forHost: host)
+        rememberDeletedTokens([stored, tokens.first { $0.host == host }].compactMap(\.self), forHost: host)
+        do {
+            try storage.deleteToken(forHost: host)
+        } catch {
+            // It is still stored, so it is not a deleted one.
+            deletedTokenDigests = remembered
+            throw error
+        }
         // What a scan already under way finds may be what is deleted here.
         tokenDeletionGeneration += 1
         cancelTokenRefresh()
@@ -85,7 +115,7 @@ extension Tuberose {
     /// Lists the records a deletion left in `container`, and forgets the listed ones that are gone. Returns what a scan
     /// has to leave out, and throws rather than let one run without knowing it.
     @discardableResult
-    func updateTokenDeletionBoundaries(in container: ModelContainer) async throws -> [String: Set<UUID>] {
+    func updateTokenDeletionBoundaries(in container: ModelContainer) async throws -> TokenRecordScanner.Exclusions {
         let dates = deletionDates
         let listed = excludedTokenRecordIDs
         // `nil` for a host whose records are still to be listed.
@@ -105,7 +135,10 @@ extension Tuberose {
             }
             excludedTokenRecordIDs = updated
         }
-        return excludedTokenRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) }
+        return TokenRecordScanner.Exclusions(
+            records: excludedTokenRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
+            tokenDigests: deletedTokenDigests.mapValues(Set.init),
+        )
     }
 
     /// Right away, so that what is captured from now on is not taken for what was there. A history that cannot be read now

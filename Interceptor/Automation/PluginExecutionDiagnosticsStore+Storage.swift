@@ -44,17 +44,11 @@ extension PluginExecutionDiagnosticsStore {
         let entries: [PluginDiagnosticEntry]
     }
 
-    /// Needs the lock. Throws while the marker is damaged or cannot be read. A file that cannot be read throws only while
-    /// there is no marker to tell the latest clear.
+    /// Needs the lock. Throws while the marker is damaged, or either file cannot be read, so that a publication never
+    /// replaces outcomes it could not read. A missing or damaged file holds none.
     func published(at fileURL: URL) throws -> Published {
         let marker = try marker(of: fileURL)
-        let envelope: Envelope?
-        do {
-            envelope = try Self.envelope(at: fileURL)
-        } catch {
-            guard marker != nil else { throw error }
-            envelope = nil
-        }
+        let envelope = try Self.envelope(at: fileURL)
         let clear = Self.latestClear(marker: marker, file: envelope?.clear)
         let entries = envelope?.clear == clear ? envelope?.entries : nil
         return Published(marker: marker, clear: clear, entries: entries ?? [])

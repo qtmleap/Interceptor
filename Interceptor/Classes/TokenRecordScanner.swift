@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Mudmouth
 import SwiftData
@@ -19,6 +20,19 @@ enum TokenRecordScanner {
         let match: Match?
     }
 
+    /// What a deleted token must not be found again in.
+    struct Exclusions: Sendable {
+        /// Per host, records that are not looked at.
+        var records: [String: Set<UUID>] = [:]
+        /// Per host, `digest(of:)` of the access tokens that are passed over, whichever record holds one.
+        var tokenDigests: [String: Set<String>] = [:]
+    }
+
+    /// What is remembered of a deleted access token in place of the token itself.
+    static func digest(of accessToken: String) -> String {
+        SHA256.hash(data: Data(accessToken.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Records looked at for one search, newest first, and how many of them are read per hold of the lock.
     static let maxRecords = 50
     static let pageSize = 10
@@ -26,7 +40,7 @@ enum TokenRecordScanner {
     static let lockTimeout: TimeInterval = 5
 
     /// Hosts without a capture newer than their `after` date are omitted. The records in `excluding` are not looked at,
-    /// whatever their date.
+    /// whatever their date, and its tokens are not taken from any other.
     ///
     /// The history may be cleared or pruned meanwhile, here or by the tunnel, and SwiftData aborts the process when a
     /// deleted model is read. So models are only touched under the lock the history is changed under, and none outlives
@@ -35,28 +49,29 @@ enum TokenRecordScanner {
     /// exist for tests.
     static func scan(
         _ hosts: [String], in container: ModelContainer, after: [String: Date],
-        paths: [String: [String]], excluding: [String: Set<UUID>] = [:],
+        paths: [String: [String]], excluding: Exclusions = Exclusions(),
         lockURL: URL? = nil, lockTimeout: TimeInterval = lockTimeout, shouldCancel: (() -> Bool)? = nil,
         afterPage: () throws -> Void = {},
     ) throws -> [Result] {
         let history = History(container: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldCancel: shouldCancel)
         return try hosts.compactMap { host in
             let since = after[host] ?? .distantPast
-            let excluded = Array(excluding[host] ?? [])
+            let excluded = Array(excluding.records[host] ?? [])
+            let deleted = excluding.tokenDigests[host] ?? []
             // Left out before the window is cut, so that they neither fill it nor count as the newest.
             let recent = #Predicate<Record> {
                 $0.request.host == host && $0.capturedAt > since && !excluded.contains($0.id)
             }
             let candidates = try history.candidates(matching: recent)
             guard let newest = candidates.first?.capturedAt else { return nil }
-            var match = try history.firstMatch(among: candidates.map(\.id), afterPage: afterPage)
+            var match = try history.firstMatch(among: candidates.map(\.id), passingOver: deleted, afterPage: afterPage)
             // Every request to a host is recorded, so newer API calls can push the token response out of the window.
             for path in paths[host] ?? [] where match == nil && path != "/" {
                 let tokenPath = #Predicate<Record> {
                     $0.request.host == host && $0.capturedAt > since && !excluded.contains($0.id) && $0.path.starts(with: path)
                 }
                 match = try history.firstMatch(
-                    among: history.candidates(matching: tokenPath).map(\.id), afterPage: afterPage,
+                    among: history.candidates(matching: tokenPath).map(\.id), passingOver: deleted, afterPage: afterPage,
                 )
             }
             return Result(host: host, newest: newest, match: match)
@@ -130,8 +145,9 @@ enum TokenRecordScanner {
             }
         }
 
-        /// Looks through `ids`, newest first, a page at a time. Records deleted since they were listed are skipped.
-        func firstMatch(among ids: [UUID], afterPage: () throws -> Void) throws -> Match? {
+        /// Looks through `ids`, newest first, a page at a time. Records deleted since they were listed are skipped, and
+        /// so are the tokens whose digest is in `deleted`.
+        func firstMatch(among ids: [UUID], passingOver deleted: Set<String>, afterPage: () throws -> Void) throws -> Match? {
             for start in stride(from: 0, to: ids.count, by: TokenRecordScanner.pageSize) {
                 let page = Array(ids[start ..< min(start + TokenRecordScanner.pageSize, ids.count)])
                 let match: Match? = try read { context in
@@ -139,7 +155,8 @@ enum TokenRecordScanner {
                     records.relationshipKeyPathsForPrefetching = [\.request, \.response]
                     for record in try context.fetch(records) {
                         // Bad or unrelated responses are ignored; they must not erase saved tokens.
-                        guard let found = try? TokenRecordScanner.token(from: record) else { continue }
+                        guard let found = try? TokenRecordScanner.token(from: record),
+                              !deleted.contains(TokenRecordScanner.digest(of: found.accessToken)) else { continue }
                         return Match(token: found, capturedAt: record.capturedAt)
                     }
                     return nil

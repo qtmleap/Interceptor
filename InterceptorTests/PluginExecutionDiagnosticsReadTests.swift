@@ -68,6 +68,26 @@ extension PluginExecutionDiagnosticsStoreTests {
         XCTAssertEqual(try reader.loadEntries().map(\.host), ["b.example.com"])
     }
 
+    func testAPublicationNeverReplacesAFileItCannotRead() throws {
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        store.record(subject("published.example.com"), .executed)
+        store.flush()
+        let published = try Data(contentsOf: fileURL)
+        let path = fileURL.path
+        XCTAssertEqual(chmod(path, 0), 0)
+        addTeardownBlock { chmod(path, 0o600) }
+
+        store.record(subject("buffered.example.com"), .executed)
+        store.flush()
+
+        XCTAssertEqual((store.publicationError as? CocoaError)?.code, .fileReadNoPermission)
+        XCTAssertEqual(chmod(path, 0o600), 0)
+        XCTAssertEqual(try Data(contentsOf: fileURL), published)
+        store.flush()
+        XCTAssertNil(store.publicationError)
+        XCTAssertEqual(try store.loadEntries().map(\.host).sorted(), ["buffered.example.com", "published.example.com"])
+    }
+
     /// Polls often enough to act between two retries.
     private func poll(_ condition: () -> Bool) -> Bool {
         let deadline = ContinuousClock.now + .seconds(20)

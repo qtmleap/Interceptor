@@ -21,9 +21,9 @@ public final class Tuberose: ObservableObject {
         "app.smashbros.nintendo.net",
     ]
 
-    /// Takes the history, the dates each host was examined up to, the token paths and the records to leave out.
+    /// Takes the history, the dates each host was examined up to, the token paths and what to leave out.
     typealias TokenScan = @Sendable (
-        ModelContainer, [String: Date], [String: [String]], _ excluded: [String: Set<UUID>], _ lockURL: URL?,
+        ModelContainer, [String: Date], [String: [String]], _ excluded: TokenRecordScanner.Exclusions, _ lockURL: URL?,
     ) async throws -> [TokenRecordScanner.Result]
 
     @AppStorage var activateOnForeground: Bool
@@ -304,8 +304,10 @@ public final class Tuberose: ObservableObject {
         for result in results {
             // An overlapping refresh already handled something at least as new.
             guard result.newest > (lastProcessedRecordDate[result.host] ?? .distantPast) else { continue }
-            // The scan left out the records from before a deletion, whenever their clock says they were captured.
-            if let match = result.match, (try? storage.token(forHost: result.host)) != match.token {
+            // The scan left out what was deleted, whenever the clock says it was captured. Asked again before storing.
+            if let match = result.match, !isDeletedToken(match.token, forHost: result.host),
+               (try? storage.token(forHost: result.host)) != match.token
+            {
                 try storage.setToken(match.token, forHost: result.host)
             }
             lastProcessedRecordDate[result.host] = result.newest

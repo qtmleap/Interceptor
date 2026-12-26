@@ -45,7 +45,7 @@ The old organization/repository secret names are intentionally not read.
 * The `macos-27` runner has Xcode 27 (checked at run time), Ruby 3.4.10 under rbenv, and an ephemeral account.
 * `qtmleap/match` holds App Store profiles for `jp.qleap.intrcptr`, `jp.qleap.intrcptr.packet-tunnel` (match never creates them).
 * `.github/workflows/ios-ci.yaml`, `.github/workflows/ios.yml` must run on `pull_request` with the job names listed above.
-* `Mudmouth` is checked out at the pinned revision `75a0a33e829deaa916d2b7dfd8432da2360d15e5`; the build copy refuses any other state.
+* `Mudmouth` is checked out at the pinned revision `f5af31087b1ab30f5db1864e49d5e81b6b0fb5db`; the build copy refuses any other state.
 
 ## Local checks (Ruby only, no fastlane, Apple or network)
 

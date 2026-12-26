@@ -62,16 +62,28 @@ extension AutomationController {
         }
         guard hasCaptureConsent(), !Task.isCancelled, packageBackfillTask == nil, !pending.isEmpty else { return }
         isBackfillingPackages = true
+        backfillGeneration += 1
+        let generation = backfillGeneration
         packageBackfillTask = Task { [weak self] in
             guard let self else { return }
             for snapshot in pending {
                 guard !Task.isCancelled, hasCaptureConsent() else { break }
                 await backfillPackages(of: snapshot, from: packageCatalog, using: packageSynchronization)
             }
+            // A replaced run leaves the handle and the loading state to what replaced it.
+            guard generation == backfillGeneration else { return }
             packageBackfillTask = nil
             await schedulePackageBackfill()
-            if packageBackfillTask == nil { isBackfillingPackages = false }
+            if packageBackfillTask == nil, generation == backfillGeneration { isBackfillingPackages = false }
         }
+    }
+
+    /// The cancelled run may still be finishing, and no longer owns the handle or the loading state.
+    func cancelPackageBackfill() {
+        backfillGeneration += 1
+        packageBackfillTask?.cancel()
+        packageBackfillTask = nil
+        isBackfillingPackages = false
     }
 
     private func backfillPackages(of snapshot: VerifiedSnapshot, from database: any PackageCatalogStoring,
