@@ -74,7 +74,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     outboundObserver: observer,
                     // Also true for every revision while a revocation write has failed, so no plugin runs then.
                     isRevocationPending: { pendingRevocations.blocks($0) },
-                    revocationStamp: { pendingRevocations.recordStamp },
+                    revocationStamp: { pendingRevocations.permitStamp },
                     diagnostics: { PluginExecutionDiagnosticsStore.shared.record($0, $1) },
                 )
             }
@@ -93,13 +93,17 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             guard installed else { throw CancellationError() }
             // Before the proxy begins to start: from here on a stop, or a newer start, takes it down at once.
             guard lifecycle.attachProxy(ticket, run: runHandle) else { throw CancellationError() }
-            try await MITM.startTunnel(options: options, pluginProcessor: processor, runHandle: runHandle) { diagnostic in
-                PluginExecutionDiagnosticsStore.shared.record(
-                    PluginDiagnosticSubject(host: diagnostic.host, pluginID: nil), PluginExecutionOutcome(diagnostic.kind),
-                )
-            }
-            try CaptureAuthorization.requireConsent()
-            try await setTunnelNetworkSettings(CaptureHostList.tunnelSettings(hosts: hosts))
+            try await lifecycle.startProxyThenSubmitSettings(
+                ticket, run: runHandle, requireConsent: { try CaptureAuthorization.requireConsent() },
+                startProxy: {
+                    try await MITM.startTunnel(options: options, pluginProcessor: processor, runHandle: runHandle) { diagnostic in
+                        PluginExecutionDiagnosticsStore.shared.record(
+                            PluginDiagnosticSubject(host: diagnostic.host, pluginID: nil), PluginExecutionOutcome(diagnostic.kind),
+                        )
+                    }
+                },
+                submitSettings: { try await setTunnelNetworkSettings(CaptureHostList.tunnelSettings(hosts: hosts)) },
+            )
             try requireCurrent(ticket)
             try CaptureAuthorization.requireConsent()
             let monitored = await MainActor.run {

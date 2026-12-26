@@ -11,6 +11,7 @@ struct PendingRevocationStore: Sendable {
     /// Set when the list itself could not be written. The list is then not trustworthy, so everything is blocked.
     static let writeFailedKey = "pendingRevocationWriteFailed"
     private static let recordStampKey = "pendingRevocationRecordStamp"
+    private static let grantStampKey = "pendingRevocationGrantStamp"
 
     /// `nil` without an App Group container, where nothing can be read or written. Asked on every use, because the
     /// container can become reachable after launch.
@@ -52,6 +53,18 @@ struct PendingRevocationStore: Sendable {
 
     private func noteRecord() {
         defaults.set(UUID().uuidString, forKey: Self.recordStampKey)
+    }
+
+    /// What a send permit compares across its suspensions: changes with `recordStamp`, and with every publication of
+    /// grants. Reads no file.
+    var permitStamp: String {
+        "\(recordStamp ?? "")/\(defaults.string(forKey: Self.grantStampKey) ?? "")"
+    }
+
+    /// Called right before and right after grants are published, which closes the permits taken until then. Separate from
+    /// `recordStamp`, as nothing is revoked: Auto Connect is not called off and no revision is listed.
+    func noteGrantPublication() {
+        defaults.set(UUID().uuidString, forKey: Self.grantStampKey)
     }
 
     static var shared: PendingRevocationStore {

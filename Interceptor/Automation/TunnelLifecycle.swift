@@ -68,6 +68,18 @@ final class TunnelLifecycle: @unchecked Sendable {
         return true
     }
 
+    /// Starts the proxy of the run of `ticket`, then submits its network settings, unless the run was stopped, replaced
+    /// or cancelled, or consent was withdrawn, while the proxy started. Throws instead of submitting then.
+    func startProxyThenSubmitSettings(
+        _ ticket: UUID, run: MITMRunHandle, isolation _: isolated (any Actor)? = #isolation,
+        requireConsent: () throws -> Void, startProxy: () async throws -> Void, submitSettings: () async throws -> Void,
+    ) async throws {
+        try await startProxy()
+        guard isCurrent(ticket), !run.isCancelled else { throw CancellationError() }
+        try requireConsent()
+        try await submitSettings()
+    }
+
     struct Start: Sendable {
         let ticket: UUID
         let task: Task<Void, Error>

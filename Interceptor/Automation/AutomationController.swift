@@ -389,11 +389,19 @@ final class AutomationController {
     /// A mutation result is its durable receipt, not a current read. Delivery can lag another writer.
     /// Always re-read authority on success and failure; a refresh never retries an uncertain write.
     private func performInstallationMutation(
+        changesGrants: Bool = true,
         _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState,
     ) async throws -> InstallationState {
         _ = nextProjectionReceipt()
+        let permits = changesGrants ? pendingRevocationStore : nil
         do {
-            let receipt = try await withInstallation(body)
+            let receipt = try await withInstallation { coordinator in
+                // In the worker, so no suspension separates either call from the publication. Also after a failure,
+                // which can follow a publication that took effect.
+                permits?.noteGrantPublication()
+                defer { permits?.noteGrantPublication() }
+                return try body(coordinator)
+            }
             await refreshCatalog()
             return receipt // No cancellation check after confirmed publication.
         } catch {
@@ -404,7 +412,9 @@ final class AutomationController {
 
     func commitInstallationBatch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID) async throws -> InstallationState {
         let clock = now
-        return try await performInstallationMutation { try $0.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: clock) }
+        return try await performInstallationMutation(changesGrants: false) {
+            try $0.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: clock)
+        }
     }
 
     func commitInstallationUpdate(_ request: InstallationRequest, baseRevisionID: String,
@@ -469,7 +479,7 @@ final class AutomationController {
         guard storeError == nil else { actionError = AutomationInputError.storeUnavailable; return nil }
         do {
             let current = try await readInstallation()
-            let state = try await performInstallationMutation {
+            let state = try await performInstallationMutation(changesGrants: false) {
                 try $0.importLocal(bytes, operation: .add, expectedSelectionGeneration: current.selectionGeneration)
             }
             actionError = nil
@@ -635,6 +645,8 @@ final class AutomationController {
             }
             await reconcileActivation(approvals, catalog: current)
             guard storeError == nil, activationError == nil, pendingRevocations.isEmpty else { return }
+            pendingRevocationStore?.noteGrantPublication()
+            defer { pendingRevocationStore?.noteGrantPublication() }
             do {
                 activationSnapshot = try await activationStore.activate(revision.package, revisionID: revision.id,
                                                                         expectedGeneration: expectedGeneration)
@@ -671,6 +683,8 @@ final class AutomationController {
             }
         }
         guard let activationStore else { return true }
+        pendingRevocationStore?.noteGrantPublication()
+        defer { pendingRevocationStore?.noteGrantPublication() }
         do {
             activationSnapshot = try await activationStore.revoke(revisionID: id)
             clearPendingRevocation(id)

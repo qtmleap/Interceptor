@@ -20,10 +20,10 @@ extension HTTPPluginLiveIntegrationTests {
     }
 
     /// One route whose `phase` sends to a secondary API and mutates its body.
-    private func effectsPackage(_ phase: HTTPPluginPhase, growsBody: Bool) throws -> PluginPackage {
+    private func effectsPackage(_ phase: HTTPPluginPhase, growsBody: Bool, sends: Bool = true) throws -> PluginPackage {
         let leg = phase == .requestEnter ? "request" : "response"
         let mutation = growsBody ? "r.body.pad='x'.repeat(4000);" : phase == .requestEnter ? "r.body.limit=5;" : "r.body.maintenance=true;"
-        let send = "Interceptor.send('profile',{headers:{authorization:'Bearer x'}});"
+        let send = sends ? "Interceptor.send('profile',{headers:{authorization:'Bearer x'}});" : ""
         let outbound: JSONValue = .object(["profile": .object([
             "url": .string("https://secondary.example.com/profile"), "method": .string("GET"),
             "headers": .array([.string("authorization")]),
@@ -130,6 +130,37 @@ extension HTTPPluginLiveIntegrationTests {
     func testAnEnterPhaseRefusedByTheFinalCheckSendsNothing() async throws {
         for phase in Self.enterPhases {
             try await enter(phase, .refusedFinalCheck)
+        }
+    }
+
+    /// The app could not write the revocation, so the grants and their generation are unchanged and only the pending
+    /// list says so, from after the evaluation and before the transport's final checks.
+    func testARevocationPendingAtTheFinalCheckDiscardsTheReplacementAndTheSends() async throws {
+        for phase in Self.enterPhases {
+            // Without a send the result has a replacement alone.
+            for sends in [true, false] {
+                let label = "\(phase) sends: \(sends)"
+                let transport = FetchStubTransport()
+                let isListed = FetchFlag()
+                let package = try effectsPackage(phase, growsBody: false, sends: sends)
+                try await withNetwork(package: package, outboundTransport: transport,
+                                      isRevocationPending: { _ in isListed.value })
+                { network in
+                    // The general check after the phase succeeds.
+                    let hold = FinalCheckHold(phase)
+                    network.processor.hold.value = hold
+                    let request = Task { try await network.roundTrip(path: "/effects") }
+                    await fulfillment(of: [hold.reached], timeout: 5)
+                    isListed.set()
+                    await hold.release()
+
+                    let result = await request.result
+                    XCTAssertThrowsError(try result.get(), label)
+                    try await Task.sleep(for: .milliseconds(300))
+                    XCTAssertEqual(network.originRequests.value.count, phase == .requestEnter ? 0 : 1, label)
+                    XCTAssertTrue(transport.performed.isEmpty, label)
+                }
+            }
         }
     }
 

@@ -7,6 +7,8 @@
 //
 
 import AutomationCore
+import AutomationRepository
+import AutomationRuntime
 @testable import Interceptor
 import MudmouthHTTPHooks
 import NIOPosix
@@ -84,7 +86,7 @@ extension HTTPPluginTransportConsentTests {
                     }
                 },
                 isRevocationPending: { pending.blocks($0) },
-                revocationStamp: { pending.recordStamp },
+                revocationStamp: { pending.permitStamp },
             )
             let request = HTTPPluginRequest(id: UUID(), method: "GET", host: "api.example.com", path: "/credentials",
                                             headers: [:], body: Data())
@@ -134,5 +136,190 @@ extension HTTPPluginTransportConsentTests {
             XCTAssertEqual(result.bytes, 0, "\(interruption)")
             XCTAssertEqual(result.fetches, [interruption == .shutdown ? .cancelled : .failed], "\(interruption)")
         }
+    }
+
+    /// The grant change is durable, and the app has neither its receipt nor a refreshed catalog, so it has recorded
+    /// nothing about it yet. A send or fetch waiting to be written must be refused all the same.
+    func testAPublishedGrantChangeKeepsASendAndAFetchFromBeingWrittenBeforeItsReceipt() async throws {
+        for operation in Hook.allCases {
+            for change in GrantChange.allCases {
+                try await published(change, during: operation)
+            }
+        }
+    }
+
+    private enum GrantChange: CaseIterable { case deactivation, deletion, replacement }
+
+    private func published(_ change: GrantChange, during operation: Hook) async throws {
+        let label = "\(operation) \(change)"
+        let directory = URL.temporaryDirectory.appending(path: "TransportPublication-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = "InterceptorTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        let catalogURL = directory.appending(path: "catalog.json"), activationURL = directory.appending(path: "active.json")
+        let now = AutomationFixtures.now, id = UUID()
+        let package = try OutboundAppFixtures.package(id: id, callback: operation.callback)
+        let next = try OutboundAppFixtures.package(id: id, callback: operation.callback + "/* next */")
+        let catalog = AutomationStore(fileURL: catalogURL)
+        let coordinator = InstallationCoordinator(catalogURL: catalogURL, activationURL: activationURL)
+        let state = try await installed(package, in: catalog, coordinator)
+        let revisionID = try XCTUnwrap(state.installed.first).id
+        let second = try AutomationFixtures.snapshot(packages: [next], sequence: 2)
+        // Not `refresh`: on the concrete store that resolves to the protocol's throwing default.
+        let record = try await catalog.accept(second, acknowledgeUnverified: true, now: now)
+        let update = InstallationRequest(package: next, snapshot: second, expectedSourceGeneration: record.generation,
+                                         operation: .add)
+        let pending = PendingRevocationStore(fileURL: directory.appending(path: "pending.json"), defaults: defaults)
+        let holding = PublicationHold(base: coordinator)
+        let controller = await AutomationController(
+            store: catalog, client: FakeRepositoryClient(snapshot: second, packages: [next]), executor: FakeScriptRunner(),
+            clock: { now }, installationCoordinator: holding, pendingRevocationStore: pending,
+            hasCaptureConsent: { true }, stopCapture: {},
+        )
+        await controller.load()
+        let store = PluginActivationStore(fileURL: activationURL, catalogURL: catalogURL)
+        let snapshot = try await store.snapshot()
+        let pause = LoopPause()
+        let sends = OSAllocatedUnfairLock(initialState: [HTTPPluginOutboundOutcome]())
+        let fetches = FetchCompletions()
+        let finished = XCTestExpectation(description: "operation ended")
+
+        let bytes = try await received(host: "secondary.example.com") { transport in
+            let processor = HTTPPluginProcessor(
+                store: store, snapshot: snapshot,
+                hasCaptureConsent: {
+                    if MultiThreadedEventLoopGroup.currentEventLoop != nil {
+                        pause.hold()
+                    }
+                    return true
+                },
+                outboundTransport: transport,
+                outboundObserver: { _, outcome in
+                    sends.withLock { $0.append(outcome) }
+                    finished.fulfill()
+                },
+                fetchObserver: {
+                    fetches.append($0)
+                    if operation == .fetch {
+                        finished.fulfill()
+                    }
+                },
+                isRevocationPending: { pending.blocks($0) },
+                revocationStamp: { pending.permitStamp },
+            )
+            defer { processor.shutdown() }
+            let request = HTTPPluginRequest(id: UUID(), method: "GET", host: "api.example.com", path: "/credentials",
+                                            headers: [:], body: Data())
+            let response = HTTPPluginResponse(status: 200, headers: [:], body: Data(#"{"accessToken":"token"}"#.utf8))
+            _ = try await processor.process(.responseLeave, request: request, response: response)
+            await fulfillment(of: [pause.reached], timeout: 5)
+            let recorded = pending.recordStamp
+            let approval = InstallationApproval(packageBytes: next.bytes, expectedGrantGeneration: snapshot.generation)
+            let selectionGeneration = state.selectionGeneration
+            let mutation = Task { @MainActor in
+                switch change {
+                    case .deactivation: await controller.revokeActivation(id: revisionID)
+                    case .deletion: await controller.deleteScript(id: revisionID)
+                    case .replacement:
+                        _ = try? await controller.commitInstallationUpdate(
+                            update, baseRevisionID: revisionID,
+                            expectedSelectionGeneration: selectionGeneration, approval: approval,
+                        )
+                }
+            }
+            await fulfillment(of: [holding.published], timeout: 5)
+            let published = try await store.snapshot()
+            XCTAssertFalse(published.contains(revisionID: revisionID), label)
+            XCTAssertEqual(pending.recordStamp, recorded, "\(label): Auto Connect is not called off")
+            XCTAssertFalse(pending.blocks(revisionID), "\(label): nothing is left pending")
+            pause.release()
+            await fulfillment(of: [finished], timeout: 5)
+            holding.release()
+            await mutation.value
+        }
+        XCTAssertEqual(bytes, 0, label)
+        XCTAssertEqual(sends.withLock { $0 }, operation == .send ? [.rejected] : [], label)
+        XCTAssertEqual(fetches.values, operation == .fetch ? [.failed] : [], label)
+    }
+}
+
+extension HTTPPluginTransportConsentTests {
+    /// `package` installed from a verified repository and granted.
+    private func installed(_ package: PluginPackage, in catalog: AutomationStore, _ coordinator: InstallationCoordinator)
+        async throws -> InstallationState
+    {
+        let snapshot = try AutomationFixtures.snapshot(packages: [package])
+        let record = try await catalog.accept(snapshot, acknowledgeUnverified: true, now: AutomationFixtures.now)
+        let state = try coordinator.batch(
+            [InstallationRequest(package: package, snapshot: snapshot, expectedSourceGeneration: record.generation,
+                                 operation: .add)],
+            expectedSelectionGeneration: coordinator.state().selectionGeneration, now: AutomationFixtures.now,
+        )
+        let revisionID = try XCTUnwrap(state.installed.first).id
+        return try coordinator.activate(
+            revisionID: revisionID, expectedSelectionGeneration: state.selectionGeneration,
+            approval: InstallationApproval(packageBytes: package.bytes, expectedGrantGeneration: state.activation.generation),
+            captureConsent: { true },
+        )
+    }
+}
+
+/// Holds a grant change after its durable publication and before the app has the receipt.
+private final class PublicationHold: InstallationCoordinating {
+    let published = XCTestExpectation(description: "published")
+    private let base: InstallationCoordinator
+    private let resumed = DispatchSemaphore(value: 0)
+
+    init(base: InstallationCoordinator) {
+        self.base = base
+    }
+
+    func release() {
+        resumed.signal()
+    }
+
+    /// Called on the worker of the mutation, so blocking it keeps the app from going on. Bounded, so a failure cannot hang.
+    private func hold(_ state: InstallationState) -> InstallationState {
+        published.fulfill()
+        _ = resumed.wait(timeout: .now() + 10)
+        return state
+    }
+
+    func state() throws -> InstallationState {
+        try base.state()
+    }
+
+    func batch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID, now: Date) throws -> InstallationState {
+        try base.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: now)
+    }
+
+    func importLocal(_ bytes: Data, operation: InstallationOperation, expectedSelectionGeneration: UUID) throws -> InstallationState {
+        try base.importLocal(bytes, operation: operation, expectedSelectionGeneration: expectedSelectionGeneration)
+    }
+
+    func activate(revisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval,
+                  captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    {
+        try base.activate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration,
+                          approval: approval, captureConsent: captureConsent)
+    }
+
+    func deactivate(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
+        try hold(base.deactivate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration))
+    }
+
+    func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
+        try hold(base.delete(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration))
+    }
+
+    func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID,
+                approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    {
+        try hold(base.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration,
+                             approval: approval, now: now, captureConsent: captureConsent))
     }
 }

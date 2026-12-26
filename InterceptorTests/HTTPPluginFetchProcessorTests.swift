@@ -354,9 +354,9 @@ extension HTTPPluginFetchProcessorTests {
         _ = try await harness.processor.process(.responseLeave, request: request, response: response)
         await awaitCompletion(harness, .failed)
 
-        XCTAssertEqual(transport.fetched.count, 2, "the third revision never runs")
+        XCTAssertEqual(transport.fetched.count, 3, "the third revision still runs")
         let counts = store.entries().map(\.counts).sorted { $0.keys.sorted().joined() < $1.keys.sorted().joined() }
-        XCTAssertEqual(counts, [["executed": 1], ["failed": 1]])
+        XCTAssertEqual(counts, [["executed": 1], ["executed": 1], ["failed": 1]])
     }
 
     func testAShutDownRunRecordsNothing() async throws {

@@ -152,6 +152,7 @@ extension HTTPPluginLiveIntegrationTests {
         outboundTransport: (any HTTPPluginOutboundTransport)? = nil,
         outboundObserver: (@Sendable (String, HTTPPluginOutboundOutcome) -> Void)? = nil,
         hooks: HTTPHookConfiguration = .init(),
+        isRevocationPending: @escaping @Sendable (String) -> Bool = { _ in false },
         body: (LiveNetwork) async throws -> Void,
     ) async throws {
         let (store, revisions) = try await AutomationFixtures.activationContext(packages: [package], activationURL: directory.appendingPathComponent(UUID().uuidString + ".json"))
@@ -159,7 +160,8 @@ extension HTTPPluginLiveIntegrationTests {
         let snapshot = try await store.activate(package, revisionID: XCTUnwrap(revisions.first).id, expectedGeneration: empty.generation)
         let consent = LiveLocked(true)
         let adapter = HTTPPluginProcessor(store: store, snapshot: snapshot, hasCaptureConsent: { consent.value },
-                                          outboundTransport: outboundTransport ?? HTTPPluginDirectTransport(), outboundObserver: outboundObserver)
+                                          outboundTransport: outboundTransport ?? HTTPPluginDirectTransport(), outboundObserver: outboundObserver,
+                                          isRevocationPending: isRevocationPending)
         let processor = WitnessingProcessor(delegate: adapter, afterSuccess: { phase in try await afterSuccess?(store, consent, phase) })
         let network = LiveNetwork(processor: processor, consent: consent)
         network.hooks = hooks

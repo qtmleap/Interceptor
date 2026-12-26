@@ -130,26 +130,32 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
     }
 
     /// Runs after the phase permit is released. One active run per processor; extras are rejected, not queued.
-    private func submitDeferred(_ runs: [DeferredRun], host: String, initialIntents: [AttributedIntent]) {
+    /// Each revision's sends leave as soon as its own run succeeds, and its failure does not stop the others.
+    private func submitDeferred(_ runs: [DeferredRun], host: String) {
         let subjects = runs.map { PluginDiagnosticSubject(host: host, pluginID: $0.revisionID) }
         fetchDispatcher.submit(subjects: subjects) { [self] report in
-            var intents = initialIntents
+            var failure: (any Error)?
             for run in runs where !isRevoked(run.revisionID) {
                 let subject = PluginDiagnosticSubject(host: host, pluginID: run.revisionID)
                 do {
+                    var intents: [AttributedIntent] = []
+                    // The complete result is validated before any send; `evaluate` rechecks authorization last.
                     try await evaluate(run, intents: &intents)
+                    try Task.checkCancellation()
+                    submit(intents)
                     report(subject, nil)
                 } catch {
-                    // Blamed on this revision alone: earlier ones already succeeded and later ones never run.
                     report(subject, error)
-                    throw error
+                    // Sees a changed grant generation, which is not recoverable, unlike one revision's own failure.
+                    _ = await isAuthorized()
+                    guard !Task.isCancelled, mayContinue else { throw error }
+                    failure = failure ?? error
                 }
             }
-            // The complete result is validated before any send; authorization is rechecked first.
             try Task.checkCancellation()
-            guard await isAuthorized() else { throw Failure.revoked }
-            try Task.checkCancellation()
-            submit(intents)
+            if let failure {
+                throw failure
+            }
         }
     }
 
@@ -212,21 +218,31 @@ final class HTTPPluginProcessor: HTTPPluginProcessing, Sendable {
         // Cancelled during that wait: the phase is discarded, so none of its work may start.
         guard !Task.isCancelled else { throw JavaScriptExecutionError.cancelled }
         guard authorized else { throw Failure.revoked }
-        guard !result.intents.isEmpty || !result.deferred.isEmpty else { return HTTPPluginEnterResult(body: result.body) }
+        // Asked again by the transport right before it applies the result, as a pending revocation changes no grant.
+        let involved = result.contributors.union(result.intents.map(\.revisionID)).union(result.deferred.map(\.revisionID))
+        let isStillAuthorized: @Sendable () async -> Bool = { [self] in await isAuthorized(involved) }
+        guard !result.intents.isEmpty || !result.deferred.isEmpty else {
+            return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized, onAccept: nil)
+        }
         let host = request.host
-        return HTTPPluginEnterResult(body: result.body) { [self] in commit(result, host: host) }
+        return HTTPPluginEnterResult(body: result.body, isAuthorized: isStillAuthorized,
+                                     onAccept: { [self] in commit(result, host: host) })
     }
 
     /// Synchronous, and possibly late: an accepted phase is committed off the event loop, so a shutdown, a withdrawn
     /// consent or a revocation since it finished is honored here. The submitted work rechecks the grants itself.
     private func commit(_ result: PhaseResult, host: String) {
-        guard isOpen.withLock({ $0 }), isAdmitting else { return }
-        let intents = result.intents.filter { !isRevoked($0.revisionID) }
-        if result.deferred.isEmpty {
-            submit(intents)
-        } else {
-            submitDeferred(result.deferred, host: host, initialIntents: intents)
+        guard mayContinue else { return }
+        // Already validated, so they do not wait on, or depend on, the deferred runs of other revisions.
+        submit(result.intents.filter { !isRevoked($0.revisionID) })
+        if !result.deferred.isEmpty {
+            submitDeferred(result.deferred, host: host)
         }
+    }
+
+    /// `false` once nothing more may start: shut down, consent withdrawn or the grants seen to have changed.
+    private var mayContinue: Bool {
+        isOpen.withLock { $0 } && isAdmitting
     }
 
     private func processAdmitted(_ phase: HTTPPluginPhase, request: HTTPPluginRequest,

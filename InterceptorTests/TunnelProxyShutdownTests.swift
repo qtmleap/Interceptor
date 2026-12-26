@@ -153,6 +153,41 @@ final class TunnelProxyShutdownTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(shutdowns.events, [])
     }
 
+    /// Suspended between the successful return of the proxy start and the submission of the network settings.
+    func testARunOvertakenOnceItsProxyIsUpSubmitsNoSettings() async {
+        enum Interruption: CaseIterable { case none, stop, newerStart, runCancelled, consentWithdrawn }
+        for interruption in Interruption.allCases {
+            let lifecycle = TunnelLifecycle()
+            let proxy = Proxy()
+            let gate = FetchGate()
+            let run = MITM.makeRunHandle()
+            let consent = OSAllocatedUnfairLock(initialState: true)
+            let start = lifecycle.start { ticket in
+                XCTAssertTrue(lifecycle.attachProxy(ticket, run: run))
+                try await lifecycle.startProxyThenSubmitSettings(
+                    ticket, run: run,
+                    requireConsent: { if !consent.withLock({ $0 }) { throw CaptureAuthorization.Failure.consentRequired } },
+                    startProxy: { proxy.start("A"); await gate.wait() },
+                    submitSettings: { proxy.note("settings A") },
+                )
+            }
+            await proxy.waitFor("start A")
+            switch interruption {
+                case .none: break
+                case .stop: _ = lifecycle.stop {}
+                case .newerStart: _ = lifecycle.start { _ in }
+                case .runCancelled: run.cancel()
+                case .consentWithdrawn: consent.withLock { $0 = false }
+            }
+            await gate.open()
+            let result = await start.task.result
+
+            XCTAssertEqual(proxy.events.contains("settings A"), interruption == .none, "\(interruption)")
+            XCTAssertEqual((try? result.get()) != nil, interruption == .none, "\(interruption)")
+            await lifecycle.stop {}?.value
+        }
+    }
+
     // MARK: - The handle of a real proxy run
 
     private enum Point: CaseIterable {
