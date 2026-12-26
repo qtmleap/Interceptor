@@ -66,8 +66,10 @@ final class AutomationController {
     @ObservationIgnored private var revocationAttempts: [String: UInt64] = [:]
     @ObservationIgnored private var deletionAttempts: [String: UInt64] = [:]
     @ObservationIgnored private var revocationIntentReceipt: UInt64 = 0
-    /// Retained for the pending entry's lifetime, after its in-flight attempt has finished.
+    /// Taken with the intent and retained for the pending entry's lifetime, after its in-flight attempt has finished.
     @ObservationIgnored private var pendingRevocationReceipts: [String: UInt64] = [:]
+    /// Keeps the app running while a grant transaction holds the App Group lock.
+    private let backgroundTasks: BackgroundTaskSource
 
     init(store: any AutomationStoring, client: any RepositoryFetching, executor: any ScriptRunning,
          clock: @escaping @Sendable () -> Date = { Date() }, defaultRepository: DefaultRepository? = nil,
@@ -78,7 +80,8 @@ final class AutomationController {
          pendingRevocationStore: PendingRevocationStore? = nil,
          sharedStorage: (@MainActor () -> SharedAutomationStorage?)? = nil,
          hasCaptureConsent: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
-         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() })
+         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
+         backgroundTasks: BackgroundTaskSource = .live)
     {
         self.packageCatalog = packageCatalog
         self.packageCatalogError = packageCatalogError
@@ -92,6 +95,7 @@ final class AutomationController {
         self.installationAvailable = installationAvailable
         self.hasCaptureConsent = hasCaptureConsent
         self.stopCapture = stopCapture
+        self.backgroundTasks = backgroundTasks
         self.pendingRevocationStore = pendingRevocationStore
         self.sharedStorage = sharedStorage
         loadPersistedRevocations()
@@ -304,7 +308,8 @@ final class AutomationController {
         // Writing an empty list over one not read yet would drop what it names.
         guard let pendingRevocationStore, pendingRevocationStore.hasWriteFailure,
               !isRevocationListUnread, !hasUnknownRevocations, pendingRevocations.isEmpty,
-              (try? pendingRevocationStore.replace([])) != nil else { return }
+              // Revocations still under way are listed already, and stay so.
+              (try? pendingRevocationStore.replace(Set(revocationAttempts.keys))) != nil else { return }
         pendingRevocationStore.clearWriteFailure()
     }
 
@@ -337,7 +342,7 @@ final class AutomationController {
             // Which revisions were pending is unknown, so every grant is revoked and needs approval again.
             pendingRevocations.formUnion(granted)
             // Should this fail, the flag it leaves makes the next launch start over.
-            try? pendingRevocationStore?.replace(pendingRevocations)
+            try? pendingRevocationStore?.replace(pendingRevocations.union(revocationAttempts.keys))
             hasUnknownRevocations = false
         }
         if !pendingRevocations.isEmpty {
@@ -398,6 +403,8 @@ final class AutomationController {
         _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState,
     ) async throws -> InstallationState {
         _ = nextProjectionReceipt()
+        let background = beginGrantBackgroundTask()
+        defer { background.endOnce() }
         let permits = changesGrants ? pendingRevocationStore : nil
         // The publication a failure leaves under way, until `onFailure` has recorded what follows from it.
         let unended = OSAllocatedUnfairLock<UUID?>(initialState: nil)
@@ -663,6 +670,8 @@ final class AutomationController {
             }
             await reconcileActivation(approvals, catalog: current)
             guard storeError == nil, activationError == nil, pendingRevocations.isEmpty else { return }
+            let background = beginGrantBackgroundTask()
+            defer { background.endOnce() }
             let permits = pendingRevocationStore
             let publication = permits?.beginGrantPublication()
             defer { permits?.endGrantPublication(publication) }
@@ -682,31 +691,46 @@ final class AutomationController {
 
     @discardableResult
     func revokeActivation(id: String) async -> Bool {
+        guard installationCoordinator != nil || activationStore != nil else { return true }
+        let attempt = nextRevocationIntentReceipt()
+        revocationAttempts[id] = attempt
+        defer { if revocationAttempts[id] == attempt { revocationAttempts.removeValue(forKey: id) } }
+        // Listed before anything is awaited, so that the revocation outlives an app suspended or quit meanwhile. A
+        // write that fails blocks everything until it is settled.
+        pendingRevocationReceipts[id] = attempt
+        try? pendingRevocationStore?.insert(id)
+        let background = beginGrantBackgroundTask()
+        defer { background.endOnce() }
         if installationCoordinator != nil {
-            let attempt = nextRevocationIntentReceipt()
-            revocationAttempts[id] = attempt
-            defer { if revocationAttempts[id] == attempt { revocationAttempts.removeValue(forKey: id) } }
             var isRecorded = false
             func recordFailure(_ error: Error) {
                 guard !isRecorded, revocationAttempts[id] == attempt else { return }
                 isRecorded = true
                 let newlyPending = markRevocationPending(id)
-                pendingRevocationReceipts[id] = attempt
                 recordActivationFailure(error, preservesStore: true)
                 if newlyPending { stopCapture() }
             }
+            // Read from the coordinator alone, which does not wait for the display database.
+            let current: InstallationState
             do {
-                let current = try await readInstallation()
+                current = try await withInstallation { try $0.state() }
+            } catch {
+                recordFailure(error) // The read failed, before any publication began.
+                await refreshCatalog()
+                return false
+            }
+            do {
                 _ = try await performInstallationMutation(onFailure: recordFailure) {
                     try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
                 }
                 if revocationAttempts[id] == attempt {
+                    revocationAttempts.removeValue(forKey: id)
                     clearPendingRevocation(id)
                     if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
                 }
                 return true
             } catch {
-                recordFailure(error) // The read failed, before any publication began.
+                recordFailure(error)
                 return false
             }
         }
@@ -719,6 +743,9 @@ final class AutomationController {
                 revisionID: id,
                 beforePublish: { if let publication { try permits?.verifyGrantPublicationLease(publication) } },
             )
+            if revocationAttempts[id] == attempt {
+                revocationAttempts.removeValue(forKey: id)
+            }
             clearPendingRevocation(id)
             if pendingRevocations.isEmpty {
                 activationError = nil
@@ -735,6 +762,11 @@ final class AutomationController {
             }
             return false
         }
+    }
+
+    private func beginGrantBackgroundTask() -> BackgroundTaskHandle {
+        // Nothing to abandon on expiry: a transaction under way is short, and a revocation is listed already.
+        BackgroundTaskHandle(backgroundTasks, name: "PluginGrantChange") {}
     }
 
     private func recordActivationFailure(_ error: Error, preservesStore: Bool) {

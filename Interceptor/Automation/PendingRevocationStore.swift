@@ -34,9 +34,34 @@ struct PendingRevocationStore: Sendable {
     private static let lapsedKeyPrefix = "pendingRevocationLapsedPublication."
     /// How long a publication that never ended, as after a crash, keeps the permits closed.
     static let publicationLease: TimeInterval = 15
-    /// The publications this process began: token to the end of its lease on the monotonic clock. Its lock also has
-    /// the writers in this process change the leases one at a time. Only the app publishes grants.
-    private static let ownLeases = OSAllocatedUnfairLock(initialState: [String: ContinuousClock.Instant]())
+    /// What judging a lease reads beside the defaults. Its lock is never held across I/O, so asking never waits.
+    private struct Observed {
+        /// The publications this process began: token to the end of its lease on the monotonic clock.
+        var deadlines: [String: ContinuousClock.Instant] = [:]
+        /// Marks of leases found lapsed that are still to be written.
+        var unwrittenMarks = Set<String>()
+    }
+
+    private static let observed = OSAllocatedUnfairLock(initialState: Observed())
+    /// Has the writers in this process change the leases one at a time. Held across I/O, so never taken to ask.
+    private static let writers = OSAllocatedUnfairLock()
+    /// Writes the marks of what was found lapsed by asking.
+    private static let markWriting = DispatchQueue(label: "PendingRevocationStore.lapsedLeases", qos: .userInitiated)
+
+    private struct Lease: Sendable {
+        let token: String
+        let expiry: Double
+        var mark: String { "\(PendingRevocationStore.lapsedKeyPrefix)\(token).\(expiry)" }
+    }
+
+    private struct Judged {
+        var held: [String: Double] = [:]
+        var lapsed: [Lease] = []
+        /// Those of `lapsed` that other processes may not see as such yet.
+        var unrecorded: [Lease] = []
+        let time: TimeInterval
+        let tick: ContinuousClock.Instant
+    }
 
     /// `nil` without an App Group container, where nothing can be read or written. Asked on every use, because the
     /// container can become reachable after launch.
@@ -51,12 +76,16 @@ struct PendingRevocationStore: Sendable {
     private let now: @Sendable () -> Date
     /// Bounds this process's own leases, whatever the wall clock is set to.
     private let monotonicNow: @Sendable () -> ContinuousClock.Instant
+    /// Runs before the leases are synchronized; tests stall it.
+    private let willSynchronizeLeases: @Sendable () -> Void
 
     init(fileURL: URL, defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
          now: @escaping @Sendable () -> Date = { Date() },
-         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now })
+         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+         willSynchronizeLeases: @escaping @Sendable () -> Void = {})
     {
-        self.init(resolvingFileURL: { fileURL }, defaults: defaults, now: now, monotonicNow: monotonicNow)
+        self.init(resolvingFileURL: { fileURL }, defaults: defaults, now: now, monotonicNow: monotonicNow,
+                  willSynchronizeLeases: willSynchronizeLeases)
     }
 
     init(
@@ -64,11 +93,13 @@ struct PendingRevocationStore: Sendable {
         defaults: UserDefaults = UserDefaults(suiteName: AutomationSharedConfiguration.appGroup) ?? .standard,
         now: @escaping @Sendable () -> Date = { Date() },
         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        willSynchronizeLeases: @escaping @Sendable () -> Void = {},
     ) {
         resolveFileURL = resolvingFileURL
         self.defaults = defaults
         self.now = now
         self.monotonicNow = monotonicNow
+        self.willSynchronizeLeases = willSynchronizeLeases
     }
 
     var hasWriteFailure: Bool {
@@ -94,66 +125,113 @@ struct PendingRevocationStore: Sendable {
     }
 
     /// What a send permit compares across its suspensions: changes with `recordStamp`, and with every publication of
-    /// grants. `nil` while one is under way, when no permit may be issued or honored. Reads no file.
+    /// grants. `nil` while one is under way, when no permit may be issued or honored. Reads no file, writes nothing and
+    /// waits for no writer, so it can be asked on an event loop.
     var permitStamp: String? {
         // Read first, so that a publication beginning in between is still seen.
         let stamp = "\(recordStamp ?? "")/\(defaults.string(forKey: Self.grantStampKey) ?? "")"
         return isGrantPublicationInProgress ? nil : stamp
     }
 
+    /// Also `true` while a lapsed lease is not marked for the other processes yet, which is written elsewhere.
     var isGrantPublicationInProgress: Bool {
-        Self.ownLeases.withLockUnchecked { !heldLeases(own: &$0).leases.isEmpty }
+        let judged = judgeLeases()
+        markLater(judged.unrecorded)
+        return !judged.held.isEmpty || !judged.unrecorded.isEmpty
+    }
+
+    /// Waits for the marks asked for so far to be written.
+    func drainLapseMarks() {
+        Self.markWriting.sync {}
     }
 
     private var publications: [String: Double] {
         defaults.dictionary(forKey: Self.publicationsKey) as? [String: Double] ?? [:]
     }
 
-    private static func lapsedKey(_ token: String, _ expiry: Double) -> String {
-        "\(lapsedKeyPrefix)\(token).\(expiry)"
-    }
-
-    /// The leases still held. They are read before the clocks, so that one written meanwhile is not judged by an earlier
-    /// time. One found lapsed is marked for every process, for good, and dropped when this process began it. Called
-    /// with `ownLeases` locked.
-    private func heldLeases(own: inout [String: ContinuousClock.Instant])
-        -> (leases: [String: Double], time: TimeInterval, tick: ContinuousClock.Instant)
-    {
+    /// Writes nothing. The leases are read before the clocks, so that one written meanwhile is not judged by an earlier
+    /// time.
+    private func judgeLeases() -> Judged {
         let stored = publications
-        let time = now().timeIntervalSince1970
-        let tick = monotonicNow()
-        var leases: [String: Double] = [:]
-        var isOwnLapsed = false
+        var judged = Judged(time: now().timeIntervalSince1970, tick: monotonicNow())
         for (token, expiry) in stored {
-            let mark = Self.lapsedKey(token, expiry)
-            let isMarked = defaults.bool(forKey: mark)
+            let lease = Lease(token: token, expiry: expiry)
+            // The defaults before the memory: a mark still being written is in both.
+            let isMarked = defaults.bool(forKey: lease.mark)
+            let (isUnwritten, deadline) = Self.observed.withLock {
+                ($0.unwrittenMarks.contains(lease.mark), $0.deadlines[token])
+            }
             // An end further ahead than a whole lease was written before the clock was set back, so it has lapsed too.
-            if !isMarked, expiry > time, expiry <= time + Self.publicationLease, own[token].map({ tick < $0 }) ?? true {
-                leases[token] = expiry
+            if !isMarked, !isUnwritten, expiry > judged.time, expiry <= judged.time + Self.publicationLease,
+               deadline.map({ judged.tick < $0 }) ?? true
+            {
+                judged.held[token] = expiry
                 continue
             }
-            if !isMarked {
-                defaults.set(true, forKey: mark)
-                defaults.synchronize()
-            }
-            if own.removeValue(forKey: token) != nil {
-                isOwnLapsed = true
-            }
+            judged.lapsed.append(lease)
+            if !isMarked || isUnwritten { judged.unrecorded.append(lease) }
         }
-        if isOwnLapsed {
-            save(leases)
-        }
-        return (leases, time, tick)
+        return judged
     }
 
-    /// Only for the publishing process. A dropped lease takes its mark with it. Called with `ownLeases` locked.
+    /// Remembered at once, so that the lease stays dead in this process whatever the clocks say next.
+    private func markLater(_ leases: [Lease]) {
+        let new = Self.observed.withLock { state in
+            leases.filter { state.unwrittenMarks.insert($0.mark).inserted }
+        }
+        guard !new.isEmpty else { return }
+        Self.markWriting.async {
+            Self.writers.withLockUnchecked { record(new) }
+        }
+    }
+
+    /// Marks each lapsed lease for every process, for good, and drops those this process began. Called with `writers`
+    /// locked.
+    private func record(_ lapsed: [Lease]) {
+        let stored = publications
+        var remaining = stored
+        for lease in lapsed {
+            if !defaults.bool(forKey: lease.mark) {
+                defaults.set(true, forKey: lease.mark)
+                synchronizeLeases()
+            }
+            // Only as it was judged: a lease renewed since is another one.
+            if stored[lease.token] == lease.expiry,
+               Self.observed.withLock({ $0.deadlines.removeValue(forKey: lease.token) }) != nil
+            {
+                remaining[lease.token] = nil
+            }
+            Self.observed.withLock { _ = $0.unwrittenMarks.remove(lease.mark) }
+        }
+        if remaining.count != stored.count {
+            save(remaining)
+        }
+    }
+
+    /// The leases a writer still holds, with every lapsed one recorded. Called with `writers` locked.
+    private func heldLeases() -> Judged {
+        let judged = judgeLeases()
+        record(judged.lapsed)
+        return judged
+    }
+
+    /// Only for the publishing process. A dropped lease takes its mark with it. Called with `writers` locked.
     private func save(_ leases: [String: Double]) {
         let dropped = publications.filter { leases[$0.key] == nil }
         defaults.set(leases, forKey: Self.publicationsKey)
         for (token, expiry) in dropped {
-            defaults.removeObject(forKey: Self.lapsedKey(token, expiry))
+            defaults.removeObject(forKey: Lease(token: token, expiry: expiry).mark)
         }
+        synchronizeLeases()
+    }
+
+    private func synchronizeLeases() {
+        willSynchronizeLeases()
         defaults.synchronize()
+    }
+
+    private func setDeadline(_ deadline: ContinuousClock.Instant?, for token: String) {
+        Self.observed.withLock { $0.deadlines[token] = deadline }
     }
 
     /// Called right before grants are published: until `endGrantPublication`, or the lease runs out, every permit is
@@ -162,11 +240,12 @@ struct PendingRevocationStore: Sendable {
     func beginGrantPublication() -> UUID {
         let token = UUID()
         // The token before the stamp, so that whoever reads the new stamp also sees the publication.
-        Self.ownLeases.withLockUnchecked { own in
-            var (leases, time, tick) = heldLeases(own: &own)
-            leases[token.uuidString] = time + Self.publicationLease
-            own[token.uuidString] = tick + .seconds(Self.publicationLease)
-            save(leases)
+        Self.writers.withLockUnchecked {
+            var judged = heldLeases()
+            // The deadline before the lease, so that whoever reads the lease also finds its deadline.
+            setDeadline(judged.tick + .seconds(Self.publicationLease), for: token.uuidString)
+            judged.held[token.uuidString] = judged.time + Self.publicationLease
+            save(judged.held)
         }
         noteGrantStamp()
         return token
@@ -175,17 +254,30 @@ struct PendingRevocationStore: Sendable {
     /// Asked right before what `token` publishes is committed, as its writer may have been suspended past the lease.
     /// Renews a lease still held, and closes every permit taken before. Throws once it has lapsed, and from then on.
     func verifyGrantPublicationLease(_ token: UUID) throws {
-        try Self.ownLeases.withLockUnchecked { own in
-            var (leases, time, tick) = heldLeases(own: &own)
-            guard own[token.uuidString] != nil, leases[token.uuidString] != nil else {
-                own[token.uuidString] = nil
+        let key = token.uuidString
+        try Self.writers.withLockUnchecked {
+            var judged = heldLeases()
+            guard Self.observed.withLock({ $0.deadlines[key] }) != nil, let expiry = judged.held[key] else {
+                setDeadline(nil, for: key)
                 throw GrantPublicationError.leaseExpired
             }
-            leases[token.uuidString] = time + Self.publicationLease
-            own[token.uuidString] = tick + .seconds(Self.publicationLease)
-            save(leases)
+            setDeadline(judged.tick + .seconds(Self.publicationLease), for: key)
+            judged.held[key] = judged.time + Self.publicationLease
+            save(judged.held)
             // The token before the stamp, as when the publication began.
             noteGrantStamp()
+            // Persisting may have outlasted what was just renewed, and the lease may have been found lapsed meanwhile,
+            // as it was before or as renewed.
+            let former = Lease(token: key, expiry: expiry).mark
+            // Judged without writing, so that nothing can stall between this verdict and the return.
+            let after = judgeLeases()
+            guard after.held[key] != nil, !defaults.bool(forKey: former),
+                  !Self.observed.withLock({ $0.unwrittenMarks.contains(former) })
+            else {
+                record(after.lapsed)
+                setDeadline(nil, for: key)
+                throw GrantPublicationError.leaseExpired
+            }
         }
     }
 
@@ -194,9 +286,9 @@ struct PendingRevocationStore: Sendable {
         guard let token else { return }
         // The stamp before the token, so that no permit is issued in between with the stamp of the publication.
         noteGrantStamp()
-        Self.ownLeases.withLockUnchecked { own in
-            own[token.uuidString] = nil
-            var leases = heldLeases(own: &own).leases
+        Self.writers.withLockUnchecked {
+            setDeadline(nil, for: token.uuidString)
+            var leases = heldLeases().held
             leases[token.uuidString] = nil
             save(leases)
         }
@@ -204,7 +296,7 @@ struct PendingRevocationStore: Sendable {
 
     private func noteGrantStamp() {
         defaults.set(UUID().uuidString, forKey: Self.grantStampKey)
-        defaults.synchronize()
+        synchronizeLeases()
     }
 
     static var shared: PendingRevocationStore {

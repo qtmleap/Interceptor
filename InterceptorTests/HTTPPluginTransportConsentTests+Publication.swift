@@ -42,7 +42,11 @@ extension HTTPPluginTransportConsentTests {
             switch self {
                 case .underWay: break
                 case .ended: pending.endGrantPublication(first)
-                case .leaseExpired: clock.value += PendingRevocationStore.publicationLease + 1
+                case .leaseExpired:
+                    clock.value += PendingRevocationStore.publicationLease + 1
+                    // Closed until the lapse is recorded, which is what the first ask sets off.
+                    _ = pending.permitStamp
+                    pending.drainLapseMarks()
                 case .firstOfTwoEnded, .secondOfTwoEnded, .bothEnded:
                     let second = pending.beginGrantPublication()
                     if self != .secondOfTwoEnded {
@@ -200,6 +204,8 @@ extension HTTPPluginTransportConsentTests {
         writer.advance(10)
         XCTAssertTrue(pending.isGrantPublicationInProgress, "renewed for a whole lease")
         writer.advance(PendingRevocationStore.publicationLease)
+        XCTAssertNil(pending.permitStamp, "closed until the lapse is recorded")
+        pending.drainLapseMarks()
         let lapsed = try XCTUnwrap(pending.permitStamp)
         XCTAssertThrowsError(try pending.verifyGrantPublicationLease(token)) { assertLapsed($0) }
         XCTAssertEqual(pending.permitStamp, lapsed, "a refused writer changes nothing")
@@ -215,6 +221,8 @@ extension HTTPPluginTransportConsentTests {
         let pending = writer.pending
         let token = pending.beginGrantPublication()
         writer.advance(-86_400)
+        XCTAssertNil(pending.permitStamp, "closed until the lapse is recorded")
+        pending.drainLapseMarks()
         XCTAssertFalse(pending.isGrantPublicationInProgress, "a crash must not keep the permits closed for a day")
         XCTAssertNotNil(pending.permitStamp)
         XCTAssertThrowsError(try pending.verifyGrantPublicationLease(token)) { assertLapsed($0) }

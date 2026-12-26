@@ -130,8 +130,10 @@ public struct InstallationCoordinator: Sendable {
             var grants = next.activation.revisions.filter { InstallationIdentity.family($0.revisionID) != InstallationIdentity.family(revisionID) }
             grants.append(.init(revisionID: revisionID, package: revision.package))
             try setGrants(grants, in: &next)
-            return try commit(catalog: catalog, staged: catalog, original: document, projected: projected, next: next,
-                              prepublication: { guard captureConsent() else { throw InstallationError.consentRequired } })
+            return try withoutActuallyEscaping(captureConsent) { consent in
+                try commit(catalog: catalog, staged: catalog, original: document, projected: projected, next: next,
+                           grantConsent: consent)
+            }
         }
     }
 
@@ -208,8 +210,10 @@ public struct InstallationCoordinator: Sendable {
                 try setGrants(grants, in: &next)
             }
             try stage(revision, in: &staged)
-            return try commit(catalog: catalog, staged: staged, original: document, projected: projected, next: next,
-                prepublication: { if enabled && !captureConsent() { throw InstallationError.consentRequired } })
+            return try withoutActuallyEscaping(captureConsent) { consent in
+                try commit(catalog: catalog, staged: staged, original: document, projected: projected, next: next,
+                           grantConsent: enabled ? consent : nil)
+            }
         }
     }
 
@@ -297,8 +301,11 @@ public struct InstallationCoordinator: Sendable {
         }
     }
 
+    /// `grantConsent` is given when the publication introduces execution authority, and is then asked up to the rename.
+    /// Removing authority takes none, so it cannot be refused.
     private func commit(catalog: Catalog, staged: Catalog, original: ActivationDocument, projected: ActivationDocument,
-                        next proposed: ActivationDocument, prepublication: () throws -> Void = {}) throws -> InstallationState {
+                        next proposed: ActivationDocument,
+                        grantConsent: (@Sendable () -> Bool)? = nil) throws -> InstallationState {
         var next = proposed
         let selectionChanged = next.selections != projected.selections
         let grantsChanged = next.activation != projected.activation
@@ -313,8 +320,11 @@ public struct InstallationCoordinator: Sendable {
         let sharedBytes = try next.encoded()
         let barrier: Data? = try (original.selections == nil ? projected.encoded() : nil)
         let result = try makeState(decodedCatalog, next)
+        let requireConsent: @Sendable () throws -> Void = {
+            if let grantConsent, !grantConsent() { throw InstallationError.consentRequired }
+        }
         try Task.checkCancellation()
-        try prepublication()
+        try requireConsent()
         guard let activationFile else { throw InstallationError.activationUnavailable }
         // Asked early, so that a lapsed writer stages nothing, and by the file itself once each write is staged.
         try beforePublish?()
@@ -326,7 +336,12 @@ public struct InstallationCoordinator: Sendable {
         try ActivationInitialization.prepare(publication, barrier: barrier, writer: activationWriter)
         if staged != catalog { try catalogWriter(catalogFile, catalogBytes) }
         try Task.checkCancellation()
-        try prepublication()
+        try requireConsent()
+        // Both asked again with the document staged. Consent last, as asking for the lease persists it, which can stall.
+        publication.beforeRename = { [beforePublish] in
+            try beforePublish?()
+            try requireConsent()
+        }
         try activationWriter(publication, sharedBytes)
         return result
     }

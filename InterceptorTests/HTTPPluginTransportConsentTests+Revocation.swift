@@ -219,7 +219,8 @@ extension HTTPPluginTransportConsentTests {
                         finished.fulfill()
                     }
                 },
-                isRevocationPending: { pending.blocks($0) },
+                // A revocation is listed from its start, which alone would refuse. Left out, so that the stamps have to.
+                isRevocationPending: { change != .deactivation && pending.blocks($0) },
                 revocationStamp: { pending.permitStamp },
             )
             defer { processor.shutdown() }
@@ -249,14 +250,15 @@ extension HTTPPluginTransportConsentTests {
             XCTAssertTrue(pending.isGrantPublicationInProgress, label)
             let published = try await store.snapshot()
             XCTAssertFalse(published.contains(revisionID: revisionID), label)
-            XCTAssertEqual(pending.recordStamp, recorded, "\(label): Auto Connect is not called off")
-            XCTAssertFalse(pending.blocks(revisionID), "\(label): nothing is left pending")
+            XCTAssertEqual(pending.blocks(revisionID), change == .deactivation, "\(label): only a revocation is listed")
+            XCTAssertEqual(pending.recordStamp != recorded, change == .deactivation, "\(label): and calls Auto Connect off")
             pause.release()
             await fulfillment(of: [finished], timeout: 5)
             holding.release()
             await mutation.value
         }
         XCTAssertFalse(pending.isGrantPublicationInProgress, label)
+        XCTAssertFalse(pending.blocks(revisionID), "\(label): nothing is left pending")
         XCTAssertEqual(bytes, 0, label)
         XCTAssertEqual(sends.withLock { $0 }, operation == .send ? [.rejected] : [], label)
         XCTAssertEqual(fetches.values, operation == .fetch ? [.failed] : [], label)

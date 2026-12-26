@@ -358,7 +358,10 @@ struct ActiveGrant {
         )
     }
 
-    func controller(store pending: PendingRevocationStore, failing: SaveFailureSwitch) throws -> AutomationController {
+    func controller(store pending: PendingRevocationStore, failing: SaveFailureSwitch,
+                    packageCatalog: (any PackageCatalogStoring)? = nil,
+                    backgroundTasks: BackgroundTaskSource = .live) throws -> AutomationController
+    {
         let writing = InstallationCoordinator(
             catalogURL: catalogURL, activationURL: activationURL,
             catalogWriter: { try $0.replace(with: $1) },
@@ -370,8 +373,9 @@ struct ActiveGrant {
         let client = try FakeRepositoryClient(snapshot: AutomationFixtures.snapshot(packages: [package]), packages: [package])
         return AutomationController(
             store: AutomationStore(fileURL: catalogURL), client: client, executor: FakeScriptRunner(),
+            packageCatalog: packageCatalog, automaticPackageBackfill: false,
             installationCoordinator: writing, pendingRevocationStore: pending,
-            hasCaptureConsent: { true }, stopCapture: {},
+            hasCaptureConsent: { true }, stopCapture: {}, backgroundTasks: backgroundTasks,
         )
     }
 }

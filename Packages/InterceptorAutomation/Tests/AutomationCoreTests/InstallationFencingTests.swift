@@ -18,6 +18,13 @@ private final class Lapse: @unchecked Sendable {
     }
 }
 
+private final class Consent: @unchecked Sendable {
+    private let lock = NSLock()
+    private var granted = true
+    var isGranted: Bool { lock.withLock { granted } }
+    func withdraw() { lock.withLock { granted = false } }
+}
+
 /// A writer that may no longer commit leaves the activation document exactly as it was.
 final class InstallationFencingTests: AutomationTestCase {
     private func shared(_ catalog: URL) -> URL { catalog.appendingPathExtension("activation") }
@@ -139,6 +146,91 @@ final class InstallationFencingTests: AutomationTestCase {
         }
         XCTAssertEqual(lapse.count, 2)
         XCTAssertEqual(staged(), [], "the refused file is not left behind")
+    }
+
+    /// Withdraws `consent` with the document staged and only the rename left, then expects `body` to leave it alone.
+    private func assertWithdrawnBeforeTheRename(
+        _ label: String, catalog f: URL,
+        _ body: (InstallationCoordinator, _ captureConsent: @escaping @Sendable () -> Bool) throws -> InstallationState,
+    ) throws {
+        let consent = Consent(), lapse = Lapse()
+        let directory = shared(f).deletingLastPathComponent(), prefix = ".\(shared(f).lastPathComponent)."
+        @Sendable func staged() -> [String] {
+            let all = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            return all.filter { $0.hasPrefix(prefix) && $0.hasSuffix(".tmp") }
+        }
+        let withdrawing = InstallationCoordinator(
+            catalogURL: f, activationURL: shared(f), catalogWriter: { try $0.replace(with: $1) },
+            activationWriter: { file, data in
+                try file.replace(with: data) {
+                    XCTAssertEqual(staged().count, 1, "\(label): the document is staged")
+                    XCTAssertTrue(consent.isGranted, "\(label): consent held until now")
+                    consent.withdraw()
+                }
+            },
+        ).fenced { try lapse.check() }
+        let before = try Data(contentsOf: shared(f))
+
+        XCTAssertThrowsError(try body(withdrawing) { consent.isGranted }, label) {
+            XCTAssertEqual($0 as? InstallationError, .consentRequired, label)
+        }
+        XCTAssertFalse(consent.isGranted, "\(label): the rename was reached")
+        XCTAssertEqual(try Data(contentsOf: shared(f)), before, label)
+        XCTAssertEqual(staged(), [], "\(label): the refused file is not left behind")
+    }
+
+    func testConsentWithdrawnBetweenTheStagedFileAndTheRenameGrantsNoActivation() async throws {
+        let f = tempFile(), p = try package()
+        let c = coordinator(f, Lapse())
+        let state = try await installed(p, file: f, c)
+
+        try assertWithdrawnBeforeTheRename("activate", catalog: f) {
+            try $0.activate(revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
+                            approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation),
+                            captureConsent: $1)
+        }
+        XCTAssertEqual(try c.state().activation, state.activation)
+    }
+
+    func testConsentWithdrawnBetweenTheStagedFileAndTheRenameKeepsAnEnabledUpdateOut() async throws {
+        let f = tempFile(), p = try package(), next = try package("// next")
+        let c = coordinator(f, Lapse())
+        var state = try await installed(p, file: f, c)
+        state = try c.activate(revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
+                               approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation),
+                               captureConsent: { true })
+        let update = try await request(next, file: f, sequence: 2)
+
+        try assertWithdrawnBeforeTheRename("update", catalog: f) {
+            try $0.update(update, baseRevisionID: state.installed[0].id,
+                          expectedSelectionGeneration: state.selectionGeneration,
+                          approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation),
+                          now: now, captureConsent: $1)
+        }
+        XCTAssertEqual(try c.state().activation, state.activation)
+    }
+
+    /// Asking for the lease persists it, which can stall long enough for consent to be withdrawn.
+    func testConsentWithdrawnWhileTheLeaseIsAskedAtTheRenameGrantsNothing() async throws {
+        let f = tempFile(), consent = Consent(), lapse = Lapse(), p = try package()
+        let state = try await installed(p, file: f, coordinator(f, Lapse()))
+        let stalling = InstallationCoordinator(catalogURL: f, activationURL: shared(f)).fenced {
+            try lapse.check()
+            if lapse.count == 2 {
+                consent.withdraw()
+            }
+        }
+        let before = try Data(contentsOf: shared(f))
+
+        XCTAssertThrowsError(try stalling.activate(
+            revisionID: state.installed[0].id, expectedSelectionGeneration: state.selectionGeneration,
+            approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation),
+            captureConsent: { consent.isGranted },
+        )) {
+            XCTAssertEqual($0 as? InstallationError, .consentRequired)
+        }
+        XCTAssertEqual(lapse.count, 2, "the lease was asked at the rename")
+        XCTAssertEqual(try Data(contentsOf: shared(f)), before)
     }
 
     /// The barrier that initializes a legacy document is a write of it too.
