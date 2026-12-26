@@ -88,14 +88,16 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     private let queue: DispatchQueue
     /// For reading and writing; a clear is given its own.
     private let lockTimeout: TimeInterval
-    /// Outcomes not yet written, with the clear generation they were recorded in.
-    private struct Buffered {
-        let generation: Int
-        var entry: PluginDiagnosticEntry
+    /// What a buffered outcome is merged by. Outcomes of different clears are never merged: which clear is the later one
+    /// cannot be told once the files were damaged.
+    private struct Buffered: Hashable {
+        /// The latest clear when the outcome was recorded.
+        let clear: ClearMarker
+        let subject: PluginDiagnosticSubject
     }
 
-    // Both are confined to `queue`.
-    private var pending: [PluginDiagnosticSubject: Buffered] = [:]
+    // Both are confined to `queue`. Outcomes not yet written.
+    private var pending: [Buffered: PluginDiagnosticEntry] = [:]
     private var isFlushScheduled = false
 
     /// Tests inject `queue` to hold the writer back.
@@ -156,7 +158,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         return url
     }
 
-    /// Erases every outcome, blocking the caller. Advancing the generation also discards what another process still has
+    /// Erases every outcome, blocking the caller. Starting a new clear epoch also discards what another process still has
     /// buffered. Throws `SharedStoreLockError.lockTimeout` when the files stay locked for `timeout` seconds.
     func clear(timeout: TimeInterval = defaultLockTimeout) throws {
         try queue.sync { try erase(lockTimeout: timeout) }
@@ -183,45 +185,50 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
         guard case let .file(fileURL) = storage else { return }
         try locked(fileURL, timeout: lockTimeout) {
-            // A damaged marker is replaced, counting past whatever can still be read.
-            let marked = (try? markedGeneration(of: fileURL)) ?? 0
-            let generation = max(marked, (try? Self.envelope(at: fileURL))?.clearGeneration ?? 0) + 1
-            // Advanced before the removal, so what survives a failed removal is no longer read.
-            try writeMarker(generation, of: fileURL)
+            // A damaged marker is replaced, counting past whatever can still be read. The epoch is new either way, so
+            // nothing recorded before comes back when the count starts over.
+            chmod(Self.markerURL(of: fileURL).path, 0o600)
+            let marked = (try? marker(of: fileURL))?.clearGeneration ?? 0
+            let clear = ClearMarker(
+                clearGeneration: max(marked, (try? Self.envelope(at: fileURL))?.clearGeneration ?? 0) + 1,
+                clearEpoch: UUID().uuidString,
+            )
+            // Written before the removal, so what survives a failed removal is no longer read.
+            try writeMarker(clear, of: fileURL)
             do {
                 try FileManager.default.removeItem(at: fileURL)
             } catch CocoaError.fileNoSuchFile {
                 // Nothing was recorded yet.
             }
-            // Keeps the count should the marker be lost.
-            try write(Envelope(clearGeneration: generation, entries: []), to: fileURL)
+            // Keeps the clear should the marker be lost.
+            try write(Envelope(clear: clear, entries: []), to: fileURL)
         }
     }
 
     /// Returns without writing anything; safe to call on an event loop. Only the small clear marker is read here, or the
-    /// file while there is none: an event submitted before a `clear` must keep the generation from before it, however late
+    /// file while there is none: an event submitted before a `clear` must keep the clear from before it, however late
     /// the queue gets to it. Nothing is recorded while the marker is damaged.
     func record(_ subject: PluginDiagnosticSubject, _ outcome: PluginExecutionOutcome, at date: Date = .now) {
         let subject = PluginDiagnosticSubject(
             host: String(subject.host.prefix(253)),
             pluginID: subject.pluginID.map(Self.key(forRevision:)),
         )
-        guard let fileURL, let generation = try? recordingGeneration(of: fileURL) else { return }
+        guard let fileURL, let clear = try? recordingClear(of: fileURL) else { return }
         queue.async { [self] in
             let entry = PluginDiagnosticEntry(
                 host: subject.host, pluginID: subject.pluginID,
                 counts: [outcome.rawValue: 1], lastAt: date, lastOutcome: outcome,
             )
-            if let buffered = pending[subject], buffered.generation >= generation {
-                // One from before a clear that arrives after a later one is already erased.
-                if buffered.generation == generation { pending[subject]?.entry.merge(entry) }
+            let key = Buffered(clear: clear, subject: subject)
+            if pending[key] != nil {
+                pending[key]?.merge(entry)
             } else {
-                if pending[subject] == nil, pending.count >= Self.maxEntries,
-                   let oldest = pending.min(by: { $0.value.entry.lastAt < $1.value.entry.lastAt })
+                if pending.count >= Self.maxEntries,
+                   let oldest = pending.min(by: { $0.value.lastAt < $1.value.lastAt })
                 {
                     pending[oldest.key] = nil
                 }
-                pending[subject] = Buffered(generation: generation, entry: entry)
+                pending[key] = entry
             }
             guard !isFlushScheduled else { return }
             isFlushScheduled = true
@@ -301,10 +308,10 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     /// Merges the buffered outcomes into the file. Needs the lock.
     private func publish(to fileURL: URL) throws {
         let published = try published(at: fileURL)
-        let generation = published.generation
+        let clear = published.clear
         // Puts back a missing marker, so that `record` need not read the whole file, and repairs one that is behind.
-        if published.markedGeneration != generation { try writeMarker(generation, of: fileURL) }
-        let current = pending.values.filter { $0.generation == generation }.map(\.entry)
+        if published.marker != clear { try writeMarker(clear, of: fileURL) }
+        let current = pending.filter { $0.key.clear == clear }.map(\.value)
         pending = [:]
         guard !current.isEmpty else { return }
         var merged = Dictionary(published.entries.map { ($0.subject, $0) }) { first, _ in first }
@@ -317,6 +324,6 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
             }
         }
         let newest = Array(merged.values.sorted { $0.lastAt > $1.lastAt }.prefix(Self.maxEntries))
-        try write(Envelope(clearGeneration: generation, entries: newest), to: fileURL)
+        try write(Envelope(clear: clear, entries: newest), to: fileURL)
     }
 }

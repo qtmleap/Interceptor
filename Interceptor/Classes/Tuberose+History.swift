@@ -100,7 +100,7 @@ extension Tuberose {
     }
 
     private func deleteHistory(from container: ModelContainer) async throws {
-        let (lockURL, lockTimeout) = (historyLockURL, historyLockTimeout)
+        let (lockURL, lockTimeout, epochURL) = (historyLockURL, historyLockTimeout, historyEpochURL)
         // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
         let isExpired = OSAllocatedUnfairLock(initialState: false)
         let backgroundTask = BackgroundTaskHandle(backgroundTasks, name: "HistoryDeletion") {
@@ -113,7 +113,8 @@ extension Tuberose {
         }
         try await Task.detached(priority: .userInitiated) {
             try HistoryEraser.deleteAll(
-                in: container, lockURL: lockURL, lockTimeout: lockTimeout, shouldStop: { isExpired.withLock { $0 } },
+                in: container, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL,
+                shouldStop: { isExpired.withLock { $0 } },
             )
         }.value
         forgetProcessedRecords()

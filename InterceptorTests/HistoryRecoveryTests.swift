@@ -15,11 +15,11 @@ import XCTest
 final class HistoryRecoveryTests: XCTestCase {
     private struct OpenFailure: Error {}
 
-    private final class Store {
+    /// The open closure reads it off the main actor, only while the test awaits that open.
+    private final class Store: @unchecked Sendable {
         var failsToOpen = true
         var resets = 0
         var stops = 0
-        var onOpen: () -> Void = {}
         var onReset: () -> Void = {}
     }
 
@@ -28,10 +28,10 @@ final class HistoryRecoveryTests: XCTestCase {
     /// The status cannot be read for as long as this is set.
     private var isStatusUnavailable = false
 
-    private func makeStorage(reset: (@MainActor () throws -> Void)? = nil) -> HistoryStorage {
-        HistoryStorage(
+    /// Returns once the first open has settled.
+    private func makeStorage(reset: (@MainActor () throws -> Void)? = nil) async -> HistoryStorage {
+        let storage = HistoryStorage(
             open: { [store] in
-                store.onOpen()
                 if store.failsToOpen { throw OpenFailure() }
                 let configuration = ModelConfiguration(isStoredInMemoryOnly: true, groupContainer: .none, cloudKitDatabase: .none)
                 return try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
@@ -47,10 +47,12 @@ final class HistoryRecoveryTests: XCTestCase {
             },
             waiter: vpn.waiter,
         )
+        await storage.waitForOpen()
+        return storage
     }
 
     func testResetRefusesWhileTheTunnelIsActive() async {
-        let storage = makeStorage()
+        let storage = await makeStorage()
         for status in [NEVPNStatus.connected, .connecting, .disconnecting, .reasserting] {
             vpn.status = status
             let result = await storage.reset()
@@ -62,7 +64,7 @@ final class HistoryRecoveryTests: XCTestCase {
     }
 
     func testAnUnreadableStatusRefusesTheResetUntilItCanBeRead() async {
-        let storage = makeStorage()
+        let storage = await makeStorage()
         isStatusUnavailable = true
 
         let refused = await storage.reset()
@@ -80,7 +82,7 @@ final class HistoryRecoveryTests: XCTestCase {
     }
 
     func testResetWaitsForTheTunnelToStopThenPublishesAFreshStore() async {
-        let storage = makeStorage()
+        let storage = await makeStorage()
         vpn.pending = [.connected, .disconnecting, .disconnected]
         var containerDuringReset: ModelContainer?
         store.onReset = { containerDuringReset = storage.container }
@@ -99,7 +101,8 @@ final class HistoryRecoveryTests: XCTestCase {
 
     func testResetProceedsWithoutAVPNConfiguration() async {
         vpn.status = .invalid
-        let result = await makeStorage().reset()
+        let storage = await makeStorage()
+        let result = await storage.reset()
         XCTAssertEqual(result, .completed)
     }
 
@@ -114,6 +117,7 @@ final class HistoryRecoveryTests: XCTestCase {
                 return .status(.disconnected)
             },
         )
+        await slow.waitForOpen()
         let running = Task { await slow.reset() }
         await gate.entered()
 
@@ -132,14 +136,15 @@ final class HistoryRecoveryTests: XCTestCase {
     }
 
     func testResetIsUnavailableWhileRetryingAndOnceOpen() async {
-        let storage = makeStorage()
-        var observed: [Bool] = []
-        store.onOpen = { observed = [storage.canReset, storage.canRetry, storage.state == .retrying] }
+        let storage = await makeStorage()
         store.failsToOpen = false
 
         storage.retry()
 
-        XCTAssertEqual(observed, [false, false, true])
+        XCTAssertEqual(storage.state, .retrying)
+        XCTAssertFalse(storage.canReset)
+        XCTAssertFalse(storage.canRetry)
+        await storage.waitForOpen()
         XCTAssertEqual(storage.state, .ready)
         let result = await storage.reset()
         XCTAssertEqual(result, .refused, "An open store is never erased here")
@@ -147,7 +152,7 @@ final class HistoryRecoveryTests: XCTestCase {
     }
 
     func testAutoConnectSkipsWhileStorageRecoveryIsActive() async throws {
-        let storage = makeStorage()
+        let storage = await makeStorage()
         let fixture = try TuberoseFixture(testCase: self)
         let tuberose = fixture.makeTuberose(isStorageRecoveryActive: { storage.state != .ready })
         tuberose.activateOnForeground = true
@@ -158,6 +163,7 @@ final class HistoryRecoveryTests: XCTestCase {
 
         store.failsToOpen = false
         storage.retry()
+        await storage.waitForOpen()
         await tuberose.autoConnect()
         XCTAssertEqual(fixture.vpn.connects, 1)
     }
@@ -175,7 +181,7 @@ final class HistoryRecoveryTests: XCTestCase {
     }
 
     func testFailedResetCanBeRetried() async {
-        let storage = makeStorage(reset: { throw OpenFailure() })
+        let storage = await makeStorage(reset: { throw OpenFailure() })
         let result = await storage.reset()
         XCTAssertEqual(result, .failed)
         XCTAssertEqual(storage.state, .failed)

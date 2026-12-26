@@ -11,7 +11,7 @@ import Mudmouth
 import XCTest
 
 final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
-    fileprivate var fileURL: URL!
+    var fileURL: URL!
 
     override func setUp() {
         fileURL = URL.temporaryDirectory.appending(path: "Diagnostics-\(UUID().uuidString)/diagnostics.json")
@@ -21,7 +21,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
     }
 
-    fileprivate func subject(_ host: String, _ pluginID: String? = nil) -> PluginDiagnosticSubject {
+    func subject(_ host: String, _ pluginID: String? = nil) -> PluginDiagnosticSubject {
         PluginDiagnosticSubject(host: host, pluginID: pluginID)
     }
 
@@ -75,7 +75,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(persisted.first.map { Set($0.keys) }, ["host", "pluginID", "counts", "lastAt", "lastOutcome"])
     }
 
-    private func entry(_ host: String, _ revisionID: String?, at seconds: TimeInterval) -> PluginDiagnosticEntry {
+    func entry(_ host: String, _ revisionID: String?, at seconds: TimeInterval) -> PluginDiagnosticEntry {
         PluginDiagnosticEntry(
             host: host, pluginID: revisionID.map(PluginExecutionDiagnosticsStore.key(forRevision:)), counts: ["failed": 1],
             lastAt: Date(timeIntervalSince1970: seconds), lastOutcome: .failed,
@@ -270,116 +270,5 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, isRecordingAllowed: { false })
         store.record(subject("a.example.com"), .executed)
         XCTAssertTrue(store.entries().isEmpty)
-    }
-}
-
-/// A clear marker that is damaged or lost.
-extension PluginExecutionDiagnosticsStoreTests {
-    private var markerURL: URL {
-        fileURL.appendingPathExtension("cleared")
-    }
-
-    private func publishedHosts() throws -> [String] {
-        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-        return try XCTUnwrap(envelope["entries"] as? [[String: Any]]).compactMap { $0["host"] as? String }
-    }
-
-    /// A writer that still buffers an outcome from before a clear, and the store that cleared.
-    private func makeStoresWithAStaleBuffer() throws -> (tunnel: PluginExecutionDiagnosticsStore, app: PluginExecutionDiagnosticsStore) {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        tunnel.record(subject("stale.example.com"), .executed)
-        tunnel.waitForBufferedRecords()
-        try app.clear()
-        return (tunnel, app)
-    }
-
-    func testADamagedMarkerRefusesReadsAndPublicationUntilTheNextClear() throws {
-        let damages: [(String, () throws -> Void)] = [
-            ("malformed", { try Data("{".utf8).write(to: self.markerURL) }),
-            ("unreadable", { XCTAssertEqual(chmod(self.markerURL.path, 0), 0) }),
-        ]
-        for (name, damage) in damages {
-            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
-            let (tunnel, app) = try makeStoresWithAStaleBuffer()
-            try damage()
-
-            tunnel.record(subject("damaged.example.com"), .executed)
-            tunnel.flush()
-
-            XCTAssertEqual(try publishedHosts(), [], name)
-            XCTAssertThrowsError(try app.loadEntries(), name)
-            XCTAssertTrue(app.entries().isEmpty, name)
-
-            try app.clear()
-            let attributes = try FileManager.default.attributesOfItem(atPath: markerURL.path)
-            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600, name)
-            tunnel.flush()
-            XCTAssertEqual(try app.loadEntries(), [], name)
-            tunnel.record(subject("later.example.com"), .executed)
-            XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"], name)
-        }
-    }
-
-    func testALostMarkerDoesNotBringBackWhatWasCleared() throws {
-        let (tunnel, app) = try makeStoresWithAStaleBuffer()
-        try FileManager.default.removeItem(at: markerURL)
-
-        tunnel.flush()
-
-        XCTAssertEqual(try publishedHosts(), [])
-        XCTAssertTrue(app.entries().isEmpty)
-        tunnel.record(subject("later.example.com"), .executed)
-        XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"])
-        XCTAssertEqual(app.entries().map(\.host), ["later.example.com"])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path), "A publication puts the marker back")
-    }
-
-    private func overwriteMarkerWithAnOlderGeneration() throws {
-        try Data(#"{"clearGeneration":0}"#.utf8).write(to: markerURL)
-    }
-
-    private func generation(in url: URL) throws -> Int? {
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-        return object["clearGeneration"] as? Int
-    }
-
-    func testAMarkerBehindTheFileDoesNotBringBackWhatWasCleared() throws {
-        let (tunnel, app) = try makeStoresWithAStaleBuffer()
-        try overwriteMarkerWithAnOlderGeneration()
-
-        tunnel.flush()
-
-        XCTAssertEqual(try publishedHosts(), [])
-        XCTAssertTrue(app.entries().isEmpty)
-        XCTAssertEqual(try generation(in: markerURL), 1, "A publication repairs the marker")
-        XCTAssertEqual(try generation(in: fileURL), 1)
-        tunnel.record(subject("later.example.com"), .executed)
-        XCTAssertEqual(tunnel.entries().map(\.host), ["later.example.com"])
-    }
-
-    func testAMarkerBehindTheFileNeitherHidesNorReplacesWhatWasPublishedSince() throws {
-        let (tunnel, app) = try makeStoresWithAStaleBuffer()
-        app.record(subject("newer.example.com"), .executed)
-        app.flush()
-        try overwriteMarkerWithAnOlderGeneration()
-
-        XCTAssertEqual(try PluginExecutionDiagnosticsStore(fileURL: fileURL).loadEntries().map(\.host), ["newer.example.com"])
-        tunnel.flush()
-
-        XCTAssertEqual(try publishedHosts(), ["newer.example.com"])
-        XCTAssertEqual(try generation(in: fileURL), 1)
-    }
-
-    func testAClearCountsPastTheFileWhenTheMarkerIsDamaged() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        try store.clear()
-        try store.clear()
-        try Data("{".utf8).write(to: markerURL)
-
-        try store.clear()
-
-        let marker = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Int])
-        XCTAssertEqual(marker, ["clearGeneration": 3])
     }
 }

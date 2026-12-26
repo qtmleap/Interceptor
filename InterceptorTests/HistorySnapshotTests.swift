@@ -139,7 +139,8 @@ final class HistorySnapshotTests: XCTestCase {
         let originals = try recordIDs(in: app)
         var captured: Set<UUID>?
 
-        try HistoryEraser.deleteAll(in: app, batchSize: 3, lockURL: lockURL, afterBatch: {
+        let epochURL = directory.appending(path: "epoch.json")
+        try HistoryEraser.deleteAll(in: app, batchSize: 3, lockURL: lockURL, epochURL: epochURL, afterBatch: {
             guard captured == nil else { return }
             // Not reentrant, so this only returns because the lock is released between batches.
             try SharedStoreLock.withLock(lockURL: lockURL) {
@@ -172,7 +173,8 @@ final class HistorySnapshotTests: XCTestCase {
         var shouldStop = false
 
         XCTAssertThrowsError(try HistoryEraser.deleteAll(
-            in: container, batchSize: 3, lockURL: lockURL, shouldStop: { shouldStop },
+            in: container, batchSize: 3, lockURL: lockURL, epochURL: directory.appending(path: "epoch.json"),
+            shouldStop: { shouldStop },
         ) { shouldStop = true }) {
             XCTAssertTrue($0 is HistoryEraser.Interrupted)
         }

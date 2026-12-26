@@ -30,7 +30,9 @@ final class HistoryLockContentionTests: XCTestCase {
         try holdLock(at: fixture.lockURL)
         let started = ContinuousClock.now
 
-        XCTAssertThrowsError(try HistoryEraser.deleteAll(in: fixture.container, lockURL: fixture.lockURL, lockTimeout: 0.3)) {
+        XCTAssertThrowsError(try HistoryEraser.deleteAll(
+            in: fixture.container, lockURL: fixture.lockURL, lockTimeout: 0.3, epochURL: fixture.epochURL,
+        )) {
             XCTAssertEqual($0 as? SharedStoreLockError, .lockTimeout)
         }
 
@@ -69,6 +71,7 @@ final class HistoryLockContentionTests: XCTestCase {
             stopCapture: {},
             checkVPNStatus: { .status(.disconnected) },
         )
+        await storage.waitForOpen()
         let began = ContinuousClock.now
 
         let resetting = Task { await storage.reset() }
@@ -122,6 +125,7 @@ final class HistoryLockContentionTests: XCTestCase {
         XCTAssertThrowsError(try HistoryEraser.deleteAll(
             in: fixture.container,
             lockURL: lockURL,
+            epochURL: fixture.epochURL,
             save: { context in
                 saves += 1
                 try context.save()

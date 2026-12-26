@@ -29,8 +29,9 @@ final class StorageRecoveryActionsTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
     }
 
-    func testDiagnosticsAreDeletedWhileTheHistoryCannotBeOpened() throws {
+    func testDiagnosticsAreDeletedWhileTheHistoryCannotBeOpened() async throws {
         let storage = HistoryStorage(open: { throw CocoaError(.fileReadCorruptFile) })
+        await storage.waitForOpen()
         let fixture = try TuberoseFixture(testCase: self)
         let tuberose = fixture.makeTuberose()
         recordOutcome(in: fixture)

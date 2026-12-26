@@ -107,6 +107,7 @@ final class HistorySnapshotLockTests: XCTestCase {
     func testLoadsDuringADeletionReturnWholeCopiesOrNothing() throws {
         let other = try ModelContainer.open(at: storeURL)
         let lockURL: URL = lockURL
+        let epochURL = lockURL.appendingPathExtension("epoch")
 
         for _ in 0 ..< 5 {
             let hosts = try insert(groups: 6, into: other)
@@ -119,7 +120,9 @@ final class HistorySnapshotLockTests: XCTestCase {
             DispatchQueue.global(qos: .userInitiated).async(group: deletion) {
                 do {
                     // Paused outside the lock, so that loads get in between the batches.
-                    try HistoryEraser.deleteAll(in: other, batchSize: 1, lockURL: lockURL, afterBatch: { usleep(2_000) })
+                    try HistoryEraser.deleteAll(
+                        in: other, batchSize: 1, lockURL: lockURL, epochURL: epochURL, afterBatch: { usleep(2_000) },
+                    )
                 } catch {
                     failure.withLock { $0 = error }
                 }

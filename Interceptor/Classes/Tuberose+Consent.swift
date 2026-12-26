@@ -35,16 +35,18 @@ extension Tuberose {
     @discardableResult
     func withdrawCaptureConsentAndWait(cancelAutomation: @MainActor () -> Void) async -> ConsentWithdrawalResult {
         revokeCaptureConsent()
+        // The stop the revocation asked for, taken before anything can suspend.
+        let stop = activeStop
         // Plugin startup may have work in flight. Grants and pending revocations stay, so nothing is re-enabled.
         cancelAutomation()
         if let withdrawal { return await withdrawal.value }
         isWithdrawingConsent = true
-        let task = Task { await finishWithdrawal() }
+        let task = Task { await finishWithdrawal(stop: stop) }
         withdrawal = task
         return await task.value
     }
 
-    private func finishWithdrawal() async -> ConsentWithdrawalResult {
+    private func finishWithdrawal(stop: Task<Void, any Error>?) async -> ConsentWithdrawalResult {
         var result = ConsentWithdrawalResult()
         // A stop already running keeps the flag, and clears it when it is done.
         let ownsUpdate = !isUpdatingConnection
@@ -59,9 +61,12 @@ extension Tuberose {
         // With nothing running there is nothing to wait for, and a failure to ask would be a false alarm.
         // A status that cannot be read is not "nothing running".
         if await !vpn.query().isStopped {
-            do { try await stopVPNTunnelAndWait() } catch { result.captureStopError = error }
+            do { try await stopVPNTunnelAndWait(following: stop) } catch { result.captureStopError = error }
         }
         do { try await erasure.value } catch { result.diagnosticsError = error }
+        // Last, and also when the tunnel already is down: a stop left behind would end a session started after a new
+        // consent.
+        await waitForStops()
         if let message = result.errorMessage { pendingWithdrawalError = message }
         return result
     }

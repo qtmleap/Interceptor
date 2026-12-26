@@ -51,6 +51,9 @@ struct Interceptor: App {
                     .environment(automation)
                     .environmentIsFirstLaunch()
                     .modelContainer(container)
+            } else if storage.state == .opening {
+                // The first open has not failed yet, so this is not the recovery screen's business.
+                ProgressView()
             } else {
                 StorageRecoveryView(storage: storage, cancelAutomation: { automation.cancelStartup() })
                     .environmentObject(tuberose)

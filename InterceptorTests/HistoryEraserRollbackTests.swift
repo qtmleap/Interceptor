@@ -46,9 +46,10 @@ final class HistoryEraserRollbackTests: XCTestCase {
     func testAFailedSaveOfADeletionKeepsEveryRecordWhole() throws {
         let container = try ModelContainer.open(at: makeStore())
         let lockURL = directory.appending(path: "store.lock")
+        let epochURL = directory.appending(path: "epoch.json")
         var failures = 0
 
-        XCTAssertThrowsError(try HistoryEraser.deleteAll(in: container, lockURL: lockURL, save: { context in
+        XCTAssertThrowsError(try HistoryEraser.deleteAll(in: container, lockURL: lockURL, epochURL: epochURL, save: { context in
             guard context.deletedModelsArray.isEmpty else {
                 failures += 1
                 throw SaveFailure()
@@ -67,7 +68,7 @@ final class HistoryEraserRollbackTests: XCTestCase {
             XCTAssertEqual(record.response.data, Data("body".utf8))
         }
 
-        try HistoryEraser.deleteAll(in: container, lockURL: lockURL)
+        try HistoryEraser.deleteAll(in: container, lockURL: lockURL, epochURL: epochURL)
 
         XCTAssertEqual(try count(Record.self, in: container), 0)
         XCTAssertEqual(try count(HTTP.Request.self, in: container), 0)

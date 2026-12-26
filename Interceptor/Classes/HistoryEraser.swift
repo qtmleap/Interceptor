@@ -17,19 +17,23 @@ enum HistoryEraser {
         }
     }
 
-    /// Deletes the records that exist when called; what a running tunnel captures meanwhile is kept.
+    /// Deletes the records that exist when called; what a running tunnel captures meanwhile is kept. An exchange that
+    /// was captured before but is still waiting to be saved is dropped: the erasure epoch advances before anything is
+    /// looked up, and nothing is deleted when it cannot.
     /// `shouldStop` is asked before every batch, while waiting for its lock and again once it is held; `Interrupted` is
     /// thrown when it says so. Throws `SharedStoreLockError.lockTimeout` when another holder keeps the lock for
-    /// `lockTimeout` seconds. `lockURL`, `save` and `afterBatch` exist for tests.
+    /// `lockTimeout` seconds. `lockURL`, `epochURL`, `save` and `afterBatch` exist for tests.
     static func deleteAll(
         in container: ModelContainer, batchSize: Int = batchSize, lockURL: URL? = nil,
-        lockTimeout: TimeInterval = lockTimeout,
+        lockTimeout: TimeInterval = lockTimeout, epochURL: URL? = nil,
         save: @escaping (ModelContext) throws -> Void = { try $0.save() },
         shouldStop: @escaping () -> Bool = { false }, afterBatch: () throws -> Void = {},
     ) throws {
         let store = Store(container: container, lockURL: lockURL, lockTimeout: lockTimeout, save: save, shouldStop: shouldStop)
         // IDs rather than a count or a date: the tunnel inserts and prunes meanwhile, and its clock may be wrong.
         let ids = try store.transaction { context in
+            // Under the lock the tunnel saves under, so no queued exchange can be saved after the lookup.
+            try HistoryErasureEpoch.advance(epochURL: epochURL)
             var descriptor = FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])
             descriptor.propertiesToFetch = [\.id]
             return try context.fetch(descriptor).map(\.id)

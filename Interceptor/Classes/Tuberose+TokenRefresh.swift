@@ -44,6 +44,25 @@ extension Tuberose {
         tokenRefreshTask = nil
     }
 
+    /// Refreshes tokens after a capture notification is tapped.
+    func setToken(recordID rawID: String?) async throws {
+        try requireConsent()
+        guard let rawID,
+              let recordID = UUID(uuidString: rawID) else { return }
+        let isRecorded: Bool
+        do {
+            isRecorded = try await historyStorage.withHistoryContainer { [historyLockURL] container, _ in
+                try await detachedCancellable { try TokenRecordScanner.isRecorded(recordID, in: container, lockURL: historyLockURL) }
+            }
+        } catch {
+            noteTokenRefreshFailure(error)
+            throw error
+        }
+        guard isRecorded else { return }
+        // A delayed notification must not overwrite a newer token with an older record.
+        try await refreshTokensFromRecords()
+    }
+
     /// `refreshTokensFromRecords` for callers that have no one to tell: a failure stays in `tokenRefreshError`. Also
     /// retries one.
     func refreshTokens() async {

@@ -119,6 +119,8 @@ public final class Tuberose: ObservableObject {
 
     /// Tests replace the lock shared with the tunnel; `nil` is the shared one.
     var historyLockURL: URL?
+    /// Tests replace the file that tells the tunnel of an erasure; `nil` is the shared one.
+    var historyEpochURL: URL?
     /// Tests shorten how long a deletion of the history waits for that lock.
     var historyLockTimeout = HistoryEraser.lockTimeout
     /// Tests expire the background time of a deletion.
@@ -143,6 +145,10 @@ public final class Tuberose: ObservableObject {
     let captureFailures: CaptureFailureSource
     /// The tunnel was up or starting, and nothing here has asked it to stop since.
     var isExpectingCapture = false
+    /// The stop of the tunnel being requested. Every stop joins it, and every start waits it out.
+    var activeStop: Task<Void, any Error>?
+    /// The user stopped capture, so Auto Connect leaves it off until a start or a trip to the background.
+    private(set) var isAutoConnectSuppressedByManualStop = false
 
     var enabledCaptureHosts: [String] {
         store.loadError == nil ? options.filter(\.capture).map(\.host) : []
@@ -170,6 +176,7 @@ public final class Tuberose: ObservableObject {
         historyStorage: @escaping @MainActor () -> HistoryStorage = { .shared },
         captureFailures: CaptureFailureSource = .live,
         observeLifecycle: Bool = true,
+        notifications: NotificationCenter = .default,
     ) {
         _activateOnForeground = AppStorage(wrappedValue: false, "ACTIVATE_ON_FOREGROUND", store: preferences)
         self.store = store ?? SSLProxyingListStore()
@@ -196,10 +203,12 @@ public final class Tuberose: ObservableObject {
         observeHistoryChanges()
         isExpectingCapture = vpnStatus.isCaptureRunning
         observeVPNStatus()
-        NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActiveNotification), name: UIApplication.didBecomeActiveNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(didBecomeActiveNotification), name: UIApplication.didBecomeActiveNotification, object: nil)
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(cancelTokenRefresh), name: name, object: nil)
+            notifications.addObserver(self, selector: #selector(cancelTokenRefresh), name: name, object: nil)
         }
+        let background = UIApplication.didEnterBackgroundNotification
+        notifications.addObserver(self, selector: #selector(didEnterBackgroundNotification), name: background, object: nil)
         // Consent is granted by the consent screen, which writes the shared defaults directly.
         consentObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
@@ -219,6 +228,7 @@ public final class Tuberose: ObservableObject {
         consentGeneration += 1
         cancelTokenRefresh()
         activateOnForeground = false
+        setAutoConnectSuppressed(false)
         lastConnectionError = nil
         lastProcessedRecordDate = [:]
         stopVPNTunnel()
@@ -228,6 +238,10 @@ public final class Tuberose: ObservableObject {
         tokenRefreshError = nil
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+    }
+
+    func setAutoConnectSuppressed(_ isSuppressed: Bool) {
+        isAutoConnectSuppressedByManualStop = isSuppressed
     }
 
     func historyDidChange() {
@@ -243,25 +257,6 @@ public final class Tuberose: ObservableObject {
     /// After a deletion, so that what is captured from now on is examined again.
     func forgetProcessedRecords() {
         lastProcessedRecordDate = [:]
-    }
-
-    /// Refreshes tokens after a capture notification is tapped.
-    func setToken(recordID rawID: String?) async throws {
-        try requireConsent()
-        guard let rawID,
-              let recordID = UUID(uuidString: rawID) else { return }
-        let isRecorded: Bool
-        do {
-            isRecorded = try await historyStorage.withHistoryContainer { [historyLockURL] container, _ in
-                try await detachedCancellable { try TokenRecordScanner.isRecorded(recordID, in: container, lockURL: historyLockURL) }
-            }
-        } catch {
-            noteTokenRefreshFailure(error)
-            throw error
-        }
-        guard isRecorded else { return }
-        // A delayed notification must not overwrite a newer token with an older record.
-        try await refreshTokensFromRecords()
     }
 
     /// Reads and parses records off the main actor, then stores what changed. A failure is also kept in
@@ -312,6 +307,7 @@ public final class Tuberose: ObservableObject {
         wasConsentGranted = isGranted
         guard isGranted else {
             consentGeneration += 1
+            setAutoConnectSuppressed(false)
             cancelTokenRefresh()
             tokens = []
             tokenRefreshError = nil
@@ -327,6 +323,12 @@ public final class Tuberose: ObservableObject {
         // Capture remains useful when notification permission is denied or no notification is tapped.
         scheduleTokenRefresh()
         Task { await autoConnect() }
+    }
+
+    /// Unlike Control Center or an alert, this is leaving the app, so the next return may connect again.
+    @objc
+    private func didEnterBackgroundNotification() {
+        setAutoConnectSuppressed(false)
     }
 }
 

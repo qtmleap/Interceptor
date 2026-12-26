@@ -212,6 +212,8 @@ final class TuberoseFixture {
     private let suites = (0 ..< 3).map { _ in "InterceptorTests.\(UUID().uuidString)" }
     /// Stands in for the lock shared with the tunnel.
     let lockURL = URL.temporaryDirectory.appending(path: "store-\(UUID().uuidString).lock")
+    /// Stands in for the file that tells the tunnel of an erasure.
+    let epochURL = URL.temporaryDirectory.appending(path: "epoch-\(UUID().uuidString).json")
     let pendingRevocations: PendingRevocationStore
     let diagnostics = PluginExecutionDiagnosticsStore(
         fileURL: URL.temporaryDirectory.appending(path: "diagnostics-\(UUID().uuidString)/diagnostics.json"),
@@ -244,7 +246,7 @@ final class TuberoseFixture {
         consentStore: UserDefaults? = nil, observeLifecycle: Bool = false,
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false }, vpnSource: VPNStatusSource? = nil,
-        connect: VPNStart? = nil,
+        connect: VPNStart? = nil, notifications: NotificationCenter = .default,
     ) -> Tuberose {
         let history = history
         let tuberose = Tuberose(
@@ -263,8 +265,10 @@ final class TuberoseFixture {
             historyStorage: { history },
             captureFailures: failures.source,
             observeLifecycle: observeLifecycle,
+            notifications: notifications,
         )
         tuberose.historyLockURL = lockURL
+        tuberose.historyEpochURL = epochURL
         return tuberose
     }
 

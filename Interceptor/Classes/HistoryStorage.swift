@@ -5,14 +5,17 @@ import SwiftData
 
 /// The capture history store. A store that cannot be opened is never reset without the user asking for it.
 ///
-/// Recovery is serialized by `state`: a retry and a reset never overlap.
+/// The store is opened off the main actor, as migrating a large one takes long enough for the launch watchdog. Opening
+/// and recovery are serialized by `state`: the first open, a retry and a reset never overlap.
 ///
 /// `Tuberose` reaches the history only through `withHistoryContainer`, so that recovery refuses its new readers and a
 /// reset waits for the ones already admitted. Screens use the published `container`, which exists only while ready.
 @MainActor @Observable
 final class HistoryStorage {
     enum State: Equatable {
-        case idle, retrying, resetting, ready, failed
+        /// The first open, started at launch, has not settled yet.
+        case opening
+        case retrying, resetting, ready, failed
     }
 
     enum ResetResult: Equatable {
@@ -34,33 +37,35 @@ final class HistoryStorage {
         }
     }
 
-    private(set) var state = State.idle
+    private(set) var state = State.opening
     private(set) var container: ModelContainer?
     private(set) var failure: String?
     /// Advances with every attempt to reset the store. What was read under an earlier one is obsolete.
     private(set) var storeGeneration = 0
     @ObservationIgnored private var activeReaders = 0
+    /// The latest open that `init` or `retry` started.
+    @ObservationIgnored private var opening: Task<Void, Never>?
     /// The reset waiting for the last reader. There is one reset at a time.
     @ObservationIgnored private var drain: CheckedContinuation<Void, Never>?
     /// Stands in behind the recovery screen so views always have a container.
     @ObservationIgnored private(set) lazy var fallback = HistoryStorage.inMemoryContainer()
 
-    private let openStore: @MainActor () throws -> ModelContainer
+    private let openStore: @Sendable () throws -> ModelContainer
     private let resetStore: @MainActor () async throws -> Void
     private let stopCapture: @MainActor () -> Void
     private let checkVPNStatus: @MainActor () async -> VPNStatusQueryResult
     private let waiter: VPNStopWaiter
 
     var canRetry: Bool {
-        state == .idle || state == .failed
+        state == .failed
     }
 
     var canReset: Bool {
-        state == .idle || state == .failed
+        state == .failed
     }
 
     init(
-        open: @escaping @MainActor () throws -> ModelContainer = { try ModelContainer.openShared() },
+        open: @escaping @Sendable () throws -> ModelContainer = { try ModelContainer.openShared() },
         reset: @escaping @MainActor () async throws -> Void = { try await HistoryStorage.erasePersistedHistory() },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
@@ -72,7 +77,7 @@ final class HistoryStorage {
         self.stopCapture = stopCapture
         self.checkVPNStatus = checkVPNStatus
         self.waiter = waiter
-        retry()
+        opening = Task { await self.open() }
     }
 
     /// What a reset erases. Erasing the store waits for the lock shared with the tunnel, so it runs off the main actor.
@@ -86,11 +91,23 @@ final class HistoryStorage {
         try await failures.clearAsync()
     }
 
+    /// Returns once the open started by `init` or `retry` has settled.
+    func waitForOpen() async {
+        await opening?.value
+    }
+
+    /// The open started at launch is not a recovery, so what needs the store then waits rather than be refused.
+    func waitForInitialOpen() async {
+        guard state == .opening else { return }
+        await waitForOpen()
+    }
+
     /// Lends the open store to `body`, along with the generation it belongs to. The container must not outlive the call,
-    /// and `body` must not reset the store. Throws `Unavailable` unless the store is ready.
+    /// and `body` must not reset the store. Throws `Unavailable` unless the store is ready once the first open settled.
     func withHistoryContainer<T>(
         _ body: @MainActor (ModelContainer, _ generation: Int) async throws -> T,
     ) async throws -> T {
+        await waitForInitialOpen()
         guard state == .ready, let container else { throw Unavailable() }
         activeReaders += 1
         defer { endRead() }
@@ -114,7 +131,7 @@ final class HistoryStorage {
     func retry() {
         guard canRetry else { return }
         state = .retrying
-        open()
+        opening = Task { await self.open() }
     }
 
     /// Destructive: stops capture, erases the history once the tunnel is down, then opens an empty store.
@@ -141,7 +158,7 @@ final class HistoryStorage {
             state = .failed
             return .failed
         }
-        open()
+        await open()
         return state == .ready ? .completed : .failed
     }
 
@@ -157,9 +174,10 @@ final class HistoryStorage {
         drain = nil
     }
 
-    private func open() {
+    /// Only for the one that moved `state` to `.opening`, `.retrying` or `.resetting`, which it leaves when done.
+    private func open() async {
         do {
-            container = try openStore()
+            container = try await detachedCancellable(openStore)
             failure = nil
             state = .ready
         } catch {

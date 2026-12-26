@@ -1,6 +1,7 @@
 import Mudmouth
 import NetworkExtension
 import SwiftUI
+import SwiftyLogger
 
 /// Starting and stopping the tunnel: every control goes through here.
 extension Tuberose {
@@ -12,6 +13,10 @@ extension Tuberose {
     ) async throws {
         let expectedGeneration = generation ?? consentGeneration
         try requireConsent()
+        // A stop still on its way would end the session started here.
+        await waitForStops()
+        // Consent withdrawn during that wait calls the start off; `decide` notices one that was granted again.
+        guard isConsentGranted else { throw CancellationError() }
         guard store.loadError == nil else { throw CaptureHostList.HostError.unavailable }
         // Validate before Mudmouth generates the certificate.
         let targets = try CaptureHostList.enabledTargets(in: options)
@@ -36,25 +41,50 @@ extension Tuberose {
 
     /// Only requests the stop, for callers that cannot wait or report.
     func stopVPNTunnel() {
+        requestTunnelStop()
+    }
+
+    /// The one way the tunnel is asked to stop. Joins the request being made, so that no stop goes unnoticed by
+    /// `waitForStops` and reaches a session started later.
+    @discardableResult
+    private func requestTunnelStop() -> Task<Void, any Error> {
         isExpectingCapture = false
-        if let disconnect {
-            disconnect()
-        } else {
-            mudmouth.stopVPNTunnel()
+        if let activeStop {
+            return activeStop
+        }
+        let task = Task {
+            // Nothing else replaces it while it runs.
+            defer { activeStop = nil }
+            do {
+                if let requestStop {
+                    try await requestStop()
+                } else if let disconnect {
+                    disconnect()
+                } else {
+                    try await mudmouth.stopVPNTunnelThrowing()
+                }
+            } catch {
+                SwiftyLogger.error("Failed to stop the VPN tunnel: \(error)")
+                throw error
+            }
+        }
+        activeStop = task
+        return task
+    }
+
+    /// Returns once no stop is being requested. How it went is for whoever asked for it.
+    func waitForStops() async {
+        while let activeStop {
+            _ = await activeStop.result
         }
     }
 
-    /// Stops the tunnel and returns only once it is down.
-    func stopVPNTunnelAndWait() async throws {
+    /// Stops the tunnel and returns only once it is down. `request` is a stop already asked for.
+    func stopVPNTunnelAndWait(following request: Task<Void, any Error>? = nil) async throws {
+        let request = request ?? requestTunnelStop()
         isExpectingCapture = false
         do {
-            if let requestStop {
-                try await requestStop()
-            } else if let disconnect {
-                disconnect()
-            } else {
-                try await mudmouth.stopVPNTunnelThrowing()
-            }
+            try await request.value
             var last = VPNStatusQueryResult.unavailable
             let isStopped = await stopWaiter.wait {
                 last = await vpn.query()
@@ -75,6 +105,7 @@ extension Tuberose {
         guard !isCaptureControlDisabled else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        setAutoConnectSuppressed(!enabled)
         guard !enabled else { return try await startVPNTunnel() }
         do {
             try await stopVPNTunnelAndWait()
@@ -97,6 +128,7 @@ extension Tuberose {
         guard !isCaptureControlDisabled else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        setAutoConnectSuppressed(false)
         // Taken before the stop, which a withdrawal may overlap.
         let generation = consentGeneration
         guard await reportingConnectionFailure(isStopping: true, { try await self.stopVPNTunnelAndWait() }) else { return }
@@ -108,6 +140,7 @@ extension Tuberose {
         guard !isUpdatingConnection else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        setAutoConnectSuppressed(true)
         await reportingConnectionFailure(isStopping: true) { try await self.stopVPNTunnelAndWait() }
     }
 
@@ -118,12 +151,15 @@ extension Tuberose {
 
     /// Starts capture on foreground when the user asked for it. `connect` exists for tests.
     func autoConnect(connect override: (@MainActor () async throws -> Void)? = nil) async {
-        // Nothing may write to a history that is being recovered.
-        guard activateOnForeground, isConsentGranted, !isUpdatingConnection, !isStorageRecoveryActive() else { return }
-        // Taken before the wait below, to notice a withdrawal or a revocation made during it.
+        guard activateOnForeground, isConsentGranted, !isAutoConnectSuppressedByManualStop else { return }
+        // Taken before the waits below, to notice a withdrawal or a revocation made during them.
         let generation = consentGeneration
         let revocationStamp = pendingRevocations.recordStamp
-        guard !reportingPendingRevocation() else { return }
+        // At launch the store may still be opening, and a stop may still be on its way. Neither is a reason to give up.
+        await historyStorage.waitForInitialOpen()
+        await waitForStops()
+        // Nothing may write to a history that is being recovered.
+        guard !isUpdatingConnection, !isStorageRecoveryActive(), !reportingPendingRevocation() else { return }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
         // Read again: at launch the observed status may not be loaded yet.
@@ -145,6 +181,7 @@ extension Tuberose {
     /// Whether a start nobody asked for may still go ahead, compared with what was true before the first wait.
     private func isAutoConnectAllowed(generation: Int, revocationStamp: String?) -> Bool {
         generation == consentGeneration && activateOnForeground && isConsentGranted && !isStorageRecoveryActive()
+            && !isAutoConnectSuppressedByManualStop
             // Checked last, as it publishes why. One settled during the wait still calls it off.
             && !reportingPendingRevocation() && revocationStamp == pendingRevocations.recordStamp
     }

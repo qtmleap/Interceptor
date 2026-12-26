@@ -89,7 +89,9 @@ final class TokenRecordScannerTests: XCTestCase {
             pages += 1
             guard pages == 1 else { return }
             // Takes the same lock, so this only returns because it is released between pages.
-            try HistoryEraser.deleteAll(in: other, batchSize: 5, lockURL: lockURL)
+            try HistoryEraser.deleteAll(
+                in: other, batchSize: 5, lockURL: lockURL, epochURL: lockURL.appendingPathExtension("epoch"),
+            )
         }.first)
 
         XCTAssertNil(result.match)

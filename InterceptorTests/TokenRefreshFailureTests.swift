@@ -165,6 +165,7 @@ final class TokenRefreshFailureTests: XCTestCase {
     func testAClosedHistoryIsNotReportedAsAFailedRefresh() async throws {
         let fixture = try TuberoseFixture(testCase: self)
         let tuberose = fixture.makeTuberose()
+        await fixture.history.waitForOpen()
         fixture.history.simulateStoreFailure()
 
         await tuberose.refreshTokens()

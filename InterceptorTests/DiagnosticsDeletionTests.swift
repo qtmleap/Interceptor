@@ -7,6 +7,7 @@
 
 @testable import Interceptor
 @testable import Mudmouth
+import os
 import SwiftData
 import XCTest
 
@@ -37,12 +38,13 @@ final class DiagnosticsDeletionTests: XCTestCase {
     }
 
     func testAFailureAfterRecoveryCompletedIsKeptUntilAcknowledged() async throws {
-        var failsToOpen = true
+        let failsToOpen = OSAllocatedUnfairLock(initialState: true)
         let fixture = try TuberoseFixture(testCase: self)
         let storage = HistoryStorage(open: { [container = fixture.container] in
-            if failsToOpen { throw OpenFailure() }
+            if failsToOpen.withLock({ $0 }) { throw OpenFailure() }
             return container
         })
+        await storage.waitForOpen()
         let tuberose = fixture.makeTuberose(isStorageRecoveryActive: { storage.state != .ready })
         recordOutcome(in: fixture)
         try holdLock(at: XCTUnwrap(fixture.diagnostics.lockURL))
@@ -56,8 +58,9 @@ final class DiagnosticsDeletionTests: XCTestCase {
         let duplicate = await tuberose.deletePluginDiagnostics(timeout: 1)
         XCTAssertFalse(duplicate)
 
-        failsToOpen = false
+        failsToOpen.withLock { $0 = false }
         storage.retry()
+        await storage.waitForOpen()
         XCTAssertEqual(storage.state, .ready)
         XCTAssertTrue(tuberose.isDeletingPluginDiagnostics, "Still in flight when the recovery screen goes away")
         XCTAssertNil(tuberose.nextPendingError, "The refused duplicate reports nothing")
