@@ -33,7 +33,7 @@ final class PendingRevocationStoreTests: XCTestCase {
     }
 
     /// A read-only directory keeps the list readable while every write of it fails.
-    private func setWritable(_ writable: Bool) throws {
+    func setWritable(_ writable: Bool) throws {
         let nested = directory.appending(path: "nested")
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: writable ? 0o700 : 0o500], ofItemAtPath: nested.path)

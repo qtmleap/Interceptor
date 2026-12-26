@@ -94,15 +94,16 @@ extension Tuberose {
         try await deleteTokens(forHosts: [host])
     }
 
-    /// Attempts every host before reporting the first failure.
-    func clearAllStoredTokens() async throws {
+    /// Attempts every host before reporting the first failure. Without `listingExcludedRecords`, no task is left to list
+    /// the records of the deleted tokens: the caller erases the history, or the next refresh lists them.
+    func clearAllStoredTokens(listingExcludedRecords: Bool = true) async throws {
         // Hosts the user removed from the list may still have a token, so include the defaults.
         var seen = Set<String>()
         let hosts = (SSLProxyingListStore.defaultOptions + options).map(\.host).filter { seen.insert($0).inserted }
-        try await deleteTokens(forHosts: hosts)
+        try await deleteTokens(forHosts: hosts, listingExcludedRecords: listingExcludedRecords)
     }
 
-    private func deleteTokens(forHosts hosts: [String]) async throws {
+    private func deleteTokens(forHosts hosts: [String], listingExcludedRecords: Bool = true) async throws {
         // What a scan already under way finds may be what is deleted here.
         cancelTokenRefresh()
         let outcome = await tokenKeychain.delete(hosts, shown: tokens, ledger: tokenLedger)
@@ -110,7 +111,7 @@ extension Tuberose {
             lastProcessedRecordDate[host] = nil
         }
         tokens.removeAll { outcome.deleted.contains($0.host) }
-        if outcome.deleted.contains(where: Self.tokenHosts.contains) { listExcludedRecordsSoon() }
+        if listingExcludedRecords, outcome.deleted.contains(where: Self.tokenHosts.contains) { listExcludedRecordsSoon() }
         if let failure = outcome.failure { throw failure }
     }
 
@@ -144,6 +145,19 @@ extension Tuberose {
             records: ledger.excludedRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
             tokenDigests: ledger.deletedDigests.mapValues(Set.init),
         )
+    }
+
+    /// Once the whole history was erased, no record is left to leave out for the deletions made by `dates`, and what is
+    /// captured from now on must not be listed for them. A later deletion has its own list to make.
+    func noteNoRecordsLeft(of dates: [String: Date]) async {
+        let ledger = tokenLedger
+        await tokenKeychain.perform { _ in
+            var listed = ledger.excludedRecordIDs
+            for (host, date) in dates where ledger.deletionDates[host] == date {
+                listed[host] = []
+            }
+            ledger.excludedRecordIDs = listed
+        }
     }
 
     /// Right away, so that what is captured from now on is not taken for what was there. A history that cannot be read now

@@ -110,7 +110,7 @@ final class CaptureFailureVisibilityTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let log = CaptureFailureLog(directory: directory)
         XCTAssertTrue(try log.append(failure("only-failures.example.com")))
-        let source = CaptureFailureSource(recent: { try ProxyRecorder.loadRecentFailures(in: log) }, clear: {})
+        let source = CaptureFailureSource(recent: { try ProxyRecorder.loadRecentFailures(in: log) }, clear: { _ in })
         var state = RecentFailuresState()
         await read(source, into: &state)
         XCTAssertNil(state.error)

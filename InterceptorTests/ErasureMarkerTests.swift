@@ -190,7 +190,7 @@ final class ErasureMarkerTests: XCTestCase {
         let erasures = fixture.makeErasureLedger()
         let refused = HistoryStorage(
             open: { [container = fixture.container] in container },
-            reset: { try await HistoryStorage.erasePersistedStore(in: $0) { XCTFail("Erased without background time") } },
+            reset: { try await HistoryStorage.erasePersistedStore(in: $0) { _ in XCTFail("Erased without background time") } },
             failures: fixture.failures.source, stopCapture: {}, erasures: erasures, backgroundTasks: task.source,
             checkVPNStatus: { .status(.disconnected) },
         )

@@ -101,7 +101,7 @@ final class HistoryStorage {
     /// Erasing the store waits for the lock shared with the tunnel, so it runs off the main actor. Tests replace it.
     static func erasePersistedStore(
         in session: ErasureSession,
-        _ store: @escaping @Sendable () throws -> Void = { try ModelContainer.resetSharedStore() },
+        _ store: @escaping ErasureSession.CancellableWork = { try ModelContainer.resetSharedStore(shouldCancel: $0) },
     ) async throws {
         try await session.run(store)
     }

@@ -139,7 +139,7 @@ final class FakeFailures: @unchecked Sendable {
                 if let loadError { throw loadError }
                 return stored
             }
-        }, clear: { [self] in
+        }, clear: { [self] _ in
             let number = lock.withLock {
                 clearCount += 1
                 if Thread.isMainThread { mainThreadClearCount += 1 }
@@ -221,7 +221,7 @@ final class TuberoseFixture {
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false }, vpnSource: VPNStatusSource? = nil,
         connect: VPNStart? = nil, notifications: NotificationCenter = .default,
-        diagnostics: PluginExecutionDiagnosticsStore? = nil,
+        diagnostics: PluginExecutionDiagnosticsStore? = nil, captureFailures: CaptureFailureSource? = nil,
     ) -> Tuberose {
         let history = history
         let tuberose = Tuberose(
@@ -238,7 +238,7 @@ final class TuberoseFixture {
             requestStop: requestStop,
             isStorageRecoveryActive: isStorageRecoveryActive,
             historyStorage: { history },
-            captureFailures: failures.source,
+            captureFailures: captureFailures ?? failures.source,
             observeLifecycle: observeLifecycle,
             notifications: notifications,
         )

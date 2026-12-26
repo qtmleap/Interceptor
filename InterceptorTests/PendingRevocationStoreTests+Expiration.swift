@@ -113,6 +113,28 @@ extension PendingRevocationStoreTests {
         XCTAssertFalse(controller.isCatalogRefreshDeferred)
     }
 
+    func testARefreshDeferredDuringAReadOutlivesThatRead() async throws {
+        let setup = try ActiveGrant(in: directory)
+        let database = HeldPackageCatalog()
+        let controller = try setup.controller(store: store, failing: SaveFailureSwitch(), packageCatalog: database)
+        await controller.load()
+        controller.isCatalogRefreshDeferred = true
+        database.hold()
+        defer { database.release() }
+        let read = Task { await controller.refreshActivation() }
+        await fulfillment(of: [database.held], timeout: 5)
+        let expired = GrantExpiration()
+        expired.expire()
+
+        await controller.refreshCatalog(after: expired)
+        database.release()
+        await read.value
+
+        XCTAssertTrue(controller.isCatalogRefreshDeferred)
+        await controller.refreshActivation()
+        XCTAssertFalse(controller.isCatalogRefreshDeferred, "Read since it was put off")
+    }
+
     /// Background time may be refused or already over when it is asked for.
     func testExpiryBeforeTheWorkerStartsCancelsItAtOnce() async throws {
         let expiration = GrantExpiration()

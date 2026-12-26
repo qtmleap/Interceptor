@@ -63,7 +63,7 @@ final class HistoryLockContentionTests: XCTestCase {
                 return container
             },
             reset: { session in
-                try await HistoryStorage.erasePersistedStore(in: session) {
+                try await HistoryStorage.erasePersistedStore(in: session) { _ in
                     XCTAssertFalse(Thread.isMainThread)
                     entered.fulfill()
                     try ModelContainer.resetSharedStore(in: SharedContainerCache(), directory: directory)

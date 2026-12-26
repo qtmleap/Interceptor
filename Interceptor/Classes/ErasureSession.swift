@@ -13,6 +13,9 @@ import os
 /// an App Group lock is one of `steps`, so the task is given back only once those under way have unwound.
 @MainActor
 final class ErasureSession {
+    /// What may wait for an App Group lock, given what says when to give that wait up without changing anything.
+    typealias CancellableWork = @Sendable (_ shouldCancel: @escaping @Sendable () -> Bool) throws -> Void
+
     nonisolated let steps = ExpiringSteps()
     /// Sampled on the main actor, as the time left can only be asked there.
     private nonisolated let remaining: OSAllocatedUnfairLock<TimeInterval>
@@ -40,6 +43,11 @@ final class ErasureSession {
         remaining.withLock { $0 }
     }
 
+    /// No further change may begin: expired, or less than `HistoryEraser.backgroundTimeMargin` is left.
+    nonisolated var isOutOfTime: Bool {
+        steps.isExpired || remainingTime < HistoryEraser.backgroundTimeMargin
+    }
+
     /// `work`, which may hold an App Group lock, on the calling thread, which is not the main one, as one of `steps`.
     /// Throws `HistoryEraser.Interrupted` instead of running it once expired, or when it gives up its wait for the lock.
     nonisolated func step(_ work: () throws -> Void) throws {
@@ -52,12 +60,11 @@ final class ErasureSession {
         }
     }
 
-    /// `step` off the main actor, for `work` whose wait for the lock cannot be called off: it is not begun either once
-    /// less than `HistoryEraser.backgroundTimeMargin` is left.
-    nonisolated func run(_ work: @escaping @Sendable () throws -> Void) async throws {
+    /// `step` off the main actor, not begun once `isOutOfTime`, which `work` also gives up its wait for the lock on.
+    nonisolated func run(_ work: @escaping CancellableWork) async throws {
         try await Task.detached(priority: .userInitiated) { [self] in
-            guard remainingTime >= HistoryEraser.backgroundTimeMargin else { throw HistoryEraser.Interrupted() }
-            try step(work)
+            guard !isOutOfTime else { throw HistoryEraser.Interrupted() }
+            try step { try work { self.isOutOfTime } }
         }.value
     }
 

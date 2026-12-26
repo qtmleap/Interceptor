@@ -22,8 +22,12 @@ extension Tuberose {
     func clearAllCapturedData(in context: ModelContext? = nil) async throws {
         try await erasing(.allSavedData) { session in
             var failures: [DataErasureFailure.Failure] = []
-            do { try await clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
-            failures += await eraseHistory(in: context, session: session)
+            // Nothing may go for the history lock outside `session`. Records left over are listed by the next refresh.
+            do { try await clearAllStoredTokens(listingExcludedRecords: false) } catch { failures.append((.tokens, error)) }
+            let deletionDates = tokenLedger.deletionDates
+            let historyFailures = await eraseHistory(in: context, session: session)
+            failures += historyFailures
+            if !historyFailures.contains(where: { $0.part == .history }) { await noteNoRecordsLeft(of: deletionDates) }
             do {
                 try await diagnostics.clearAsync(
                     shouldCancel: { session.steps.isExpired }, step: { try session.step($0) },
@@ -176,11 +180,11 @@ struct CaptureFailureSource: Sendable {
     /// Throws when they cannot be read, which is not the same as there being none.
     var recent: @Sendable () throws -> [CaptureFailure]
     /// Blocks while the tunnel holds the lock of the failures, so it is run through `ErasureSession.run`.
-    var clear: @Sendable () throws -> Void
+    var clear: ErasureSession.CancellableWork
 
     static let live = CaptureFailureSource(
         recent: { try ProxyRecorder.loadRecentFailures() },
-        clear: { try ProxyRecorder.clearRecentFailures() },
+        clear: { try ProxyRecorder.clearRecentFailures(shouldCancel: $0) },
     )
 }
 

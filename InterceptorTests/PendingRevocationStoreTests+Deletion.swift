@@ -72,6 +72,36 @@ extension PendingRevocationStoreTests {
         XCTAssertEqual(store.status(for: setup.revisionID), .confirmedRevoked)
     }
 
+    /// A list write that fails leaves a flag, and settling it must not put back what a later deletion has fulfilled.
+    func testARevocationSupersededByADeletionIsNotListedAgainOnceTheListCanBeWritten() async throws {
+        let setup = try ActiveGrant(in: directory)
+        let coordinator = HeldRevocationReceipt(base: setup.coordinator, isFailingDeletion: false)
+        defer { coordinator.release() }
+        let client = try FakeRepositoryClient(snapshot: AutomationFixtures.snapshot(packages: [setup.package]),
+                                              packages: [setup.package])
+        let controller = AutomationController(
+            store: AutomationStore(fileURL: setup.catalogURL), client: client, executor: FakeScriptRunner(),
+            installationCoordinator: coordinator, pendingRevocationStore: store, hasCaptureConsent: { true },
+        )
+        await controller.load()
+        try setWritable(false)
+        let revocation = Task { await controller.revokeActivation(id: setup.revisionID) }
+        await fulfillment(of: [coordinator.published], timeout: 5)
+        XCTAssertTrue(store.hasWriteFailure)
+        try setWritable(true)
+
+        await controller.deleteScript(id: setup.revisionID)
+        coordinator.release()
+        let isRevoked = await revocation.value
+
+        XCTAssertTrue(isRevoked)
+        XCTAssertTrue(controller.scripts.isEmpty)
+        XCTAssertEqual(try store.load(), [])
+        XCTAssertFalse(store.hasPending)
+        XCTAssertTrue(controller.pendingRevocations.isEmpty)
+        XCTAssertFalse(controller.needsRevocationReconciliation)
+    }
+
     /// Reconciling a deletion that failed for a plugin nobody enabled must not leave it listed for good.
     func testAFailedDeletionOfADisabledPluginIsSettledByTheNextRetry() async throws {
         let setup = try ActiveGrant(in: directory)
@@ -93,14 +123,16 @@ extension PendingRevocationStoreTests {
     }
 }
 
-/// The revocation is published, but its receipt is held until released. Every deletion fails.
+/// The revocation is published, but its receipt is held until released. Every deletion fails, unless told otherwise.
 private final class HeldRevocationReceipt: InstallationCoordinating, @unchecked Sendable {
     let published = XCTestExpectation(description: "revocation published")
     private let base: InstallationCoordinator
     private let resumed = DispatchSemaphore(value: 0)
+    private let isFailingDeletion: Bool
 
-    init(base: InstallationCoordinator) {
+    init(base: InstallationCoordinator, isFailingDeletion: Bool = true) {
         self.base = base
+        self.isFailingDeletion = isFailingDeletion
     }
 
     func release() {
@@ -115,8 +147,9 @@ private final class HeldRevocationReceipt: InstallationCoordinating, @unchecked 
         return receipt
     }
 
-    func delete(revisionID _: String, expectedSelectionGeneration _: UUID) throws -> InstallationState {
-        throw AutomationError.saveFailed
+    func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
+        if isFailingDeletion { throw AutomationError.saveFailed }
+        return try base.delete(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration)
     }
 
     func state() throws -> InstallationState {

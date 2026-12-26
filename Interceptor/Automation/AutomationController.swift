@@ -63,14 +63,17 @@ final class AutomationController {
     /// Main-actor presentation order. Durable UUIDs are CAS tokens, never ordering tokens.
     @ObservationIgnored private var projectionReceipt: UInt64 = 0
     @ObservationIgnored private var projectionFailureReceipt: UInt64?
-    @ObservationIgnored private var revocationAttempts: [String: UInt64] = [:]
     @ObservationIgnored private var deletionAttempts: [String: UInt64] = [:]
     @ObservationIgnored private var revocationIntentReceipt: UInt64 = 0
     /// Taken with the intent and retained for the pending entry's lifetime, after its in-flight attempt has finished.
     @ObservationIgnored private var pendingRevocationReceipts: [String: UInt64] = [:]
     private let backgroundTasks: BackgroundTaskSource
     /// The presentation is still to be read after a change whose background time ran out.
-    @ObservationIgnored var isCatalogRefreshDeferred = false
+    @ObservationIgnored var isCatalogRefreshDeferred = false {
+        didSet { if isCatalogRefreshDeferred { catalogDeferralGeneration += 1 } }
+    }
+
+    @ObservationIgnored private var catalogDeferralGeneration: UInt64 = 0
 
     init(store: any AutomationStoring, client: any RepositoryFetching, executor: any ScriptRunning,
          clock: @escaping @Sendable () -> Date = { Date() }, defaultRepository: DefaultRepository? = nil,
@@ -321,9 +324,9 @@ final class AutomationController {
         pendingRevocationStore.clearWriteFailure()
     }
 
-    /// Listed ahead of a revocation or deletion that may still be under way.
+    /// Listed ahead of a revocation or deletion that may still be under way. A superseded, fulfilled one has no receipt.
     private var intendedRevocations: Set<String> {
-        Set(revocationAttempts.keys).union(pendingRevocationReceipts.keys)
+        Set(pendingRevocationReceipts.keys)
     }
 
     var needsRevocationReconciliation: Bool {
@@ -635,8 +638,10 @@ final class AutomationController {
     }
 
     private func refreshActivationProjection() async -> Bool {
+        let deferral = catalogDeferralGeneration
         let applied = await refreshCatalog()
-        if applied { isCatalogRefreshDeferred = false } // What was put off has now been read.
+        // What was put off before this read began has now been read.
+        if applied, deferral == catalogDeferralGeneration { isCatalogRefreshDeferred = false }
         if !applied, projectionFailureReceipt == projectionReceipt,
            let error = storeError ?? installationError
         {
@@ -746,8 +751,6 @@ final class AutomationController {
     func revokeActivation(id: String) async -> Bool {
         guard installationCoordinator != nil || activationStore != nil else { return true }
         let attempt = nextRevocationIntentReceipt()
-        revocationAttempts[id] = attempt
-        defer { if revocationAttempts[id] == attempt { revocationAttempts.removeValue(forKey: id) } }
         // Listed before anything is awaited, so that the revocation outlives an app suspended or quit meanwhile. A
         // write that fails blocks everything until it is settled.
         pendingRevocationReceipts[id] = attempt
@@ -779,7 +782,6 @@ final class AutomationController {
                     try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
                 }
                 if ownsRevocationReceipt(id, attempt) {
-                    revocationAttempts.removeValue(forKey: id)
                     clearPendingRevocation(id)
                     if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
                 }
@@ -801,7 +803,6 @@ final class AutomationController {
                 })
             }
             guard ownsRevocationReceipt(id, attempt) else { return true }
-            revocationAttempts.removeValue(forKey: id)
             clearPendingRevocation(id)
             if pendingRevocations.isEmpty {
                 activationError = nil
