@@ -52,6 +52,10 @@ final class HistoryStorage {
 
     private let openStore: @Sendable () throws -> ModelContainer
     private let resetStore: @MainActor () async throws -> Void
+    /// The recent capture failures, kept apart from the store but part of the history all the same.
+    private let failures: CaptureFailureSource
+    /// Tells the app that a reset opened an empty store but could not erase everything.
+    private let onPartialResetFailure: @MainActor (String) -> Void
     private let stopCapture: @MainActor () -> Void
     private let checkVPNStatus: @MainActor () async -> VPNStatusQueryResult
     private let waiter: VPNStopWaiter
@@ -66,7 +70,10 @@ final class HistoryStorage {
 
     init(
         open: @escaping @Sendable () throws -> ModelContainer = { try ModelContainer.openShared() },
-        reset: @escaping @MainActor () async throws -> Void = { try await HistoryStorage.erasePersistedHistory() },
+        reset: @escaping @MainActor () async throws -> Void = { try await HistoryStorage.erasePersistedStore() },
+        failures: CaptureFailureSource = .live,
+        // To `Tuberose`, as the recovery screen is gone once the store is open.
+        onPartialResetFailure: @escaping @MainActor (String) -> Void = { Tuberose.default.pendingDataErasureError = $0 },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
         checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { await Mudmouth.default.queryVPNStatus() },
@@ -74,21 +81,19 @@ final class HistoryStorage {
     ) {
         openStore = open
         resetStore = reset
+        self.failures = failures
+        self.onPartialResetFailure = onPartialResetFailure
         self.stopCapture = stopCapture
         self.checkVPNStatus = checkVPNStatus
         self.waiter = waiter
         opening = Task { await self.open() }
     }
 
-    /// What a reset erases. Erasing the store waits for the lock shared with the tunnel, so it runs off the main actor.
-    /// Tests replace both steps.
-    static func erasePersistedHistory(
-        store: @escaping @Sendable () throws -> Void = { try ModelContainer.resetSharedStore() },
-        failures: CaptureFailureSource = .live,
+    /// Erasing the store waits for the lock shared with the tunnel, so it runs off the main actor. Tests replace it.
+    static func erasePersistedStore(
+        _ store: @escaping @Sendable () throws -> Void = { try ModelContainer.resetSharedStore() },
     ) async throws {
         try await detachedCancellable(store)
-        // Kept apart from the store, but part of the history all the same.
-        try await failures.clearAsync()
     }
 
     /// Returns once the open started by `init` or `retry` has settled.
@@ -158,7 +163,13 @@ final class HistoryStorage {
             state = .failed
             return .failed
         }
+        // The store is gone by now, so failing to clear these is reported without keeping the new one closed.
+        var failureLogError: (any Error)?
+        do { try await failures.clearAsync() } catch { failureLogError = error }
         await open()
+        if let failureLogError {
+            onPartialResetFailure(DataErasureFailure(failures: [(.failureLog, failureLogError)]).localizedDescription)
+        }
         return state == .ready ? .completed : .failed
     }
 

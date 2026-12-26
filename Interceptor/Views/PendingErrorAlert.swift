@@ -57,8 +57,8 @@ extension Tuberose {
             pendingWithdrawal = nil
         } else if pendingDataErasure?.id == id {
             pendingDataErasure = nil
-        } else if pendingTokenErasure?.id == id {
-            pendingTokenErasure = nil
+        } else if pendingTokenErasures.contains(where: { $0.id == id }) {
+            pendingTokenErasures.removeAll { $0.id == id }
         } else if pendingDiagnosticsErasure?.id == id {
             pendingDiagnosticsErasure = nil
         }

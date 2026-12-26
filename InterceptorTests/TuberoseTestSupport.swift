@@ -252,6 +252,8 @@ final class TuberoseFixture {
         HistoryStorage(
             open: { [container] in container },
             reset: reset,
+            failures: failures.source,
+            onPartialResetFailure: { XCTFail("Unexpected partial reset: \($0)") },
             stopCapture: {},
             checkVPNStatus: checkVPNStatus,
             waiter: vpn.waiter,

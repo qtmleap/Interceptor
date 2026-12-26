@@ -62,12 +62,13 @@ final class HistoryLockContentionTests: XCTestCase {
                 return container
             },
             reset: {
-                try await HistoryStorage.erasePersistedHistory(store: {
+                try await HistoryStorage.erasePersistedStore {
                     XCTAssertFalse(Thread.isMainThread)
                     entered.fulfill()
                     try ModelContainer.resetSharedStore(in: SharedContainerCache(), directory: directory)
-                }, failures: failures)
+                }
             },
+            failures: failures,
             stopCapture: {},
             checkVPNStatus: { .status(.disconnected) },
         )

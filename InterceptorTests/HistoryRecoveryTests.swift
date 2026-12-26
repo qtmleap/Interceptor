@@ -25,6 +25,8 @@ final class HistoryRecoveryTests: XCTestCase {
 
     private let store = Store()
     private let vpn = FakeVPN()
+    private let failures = FakeFailures()
+    private var partialFailures: [String] = []
     /// The status cannot be read for as long as this is set.
     private var isStatusUnavailable = false
 
@@ -41,6 +43,8 @@ final class HistoryRecoveryTests: XCTestCase {
                 store.resets += 1
                 store.failsToOpen = false
             },
+            failures: failures.source,
+            onPartialResetFailure: { [self] in partialFailures.append($0) },
             stopCapture: { [store] in store.stops += 1 },
             checkVPNStatus: { [self] in
                 isStatusUnavailable ? .unavailable : await .status(vpn.source.current())
@@ -97,6 +101,35 @@ final class HistoryRecoveryTests: XCTestCase {
         XCTAssertEqual(store.stops, 1)
         XCTAssertEqual(store.resets, 1)
         XCTAssertEqual(vpn.reads, 3)
+        XCTAssertEqual(failures.clears, 1)
+        XCTAssertEqual(partialFailures, [])
+    }
+
+    /// The store is already gone when the failures are cleared, so the app opens and only they are reported.
+    func testAResetThatCannotClearTheFailureLogStillOpensTheStore() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "partial-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appending(path: "Mudmouth.sqlite")
+        try Data("damaged".utf8).write(to: storeURL)
+        let storage = await makeStorage(reset: { [store] in
+            try ModelContainer.resetSharedStore(in: SharedContainerCache(), directory: directory)
+            store.failsToOpen = false
+        })
+        let clearError = CocoaError(.fileWriteNoPermission)
+        failures.clearError = clearError
+
+        let result = await storage.reset()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeURL.path))
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(storage.state, .ready)
+        XCTAssertNotNil(storage.container)
+        XCTAssertNil(storage.failure)
+        let expected = DataErasureFailure(failures: [(.failureLog, clearError)]).localizedDescription
+        XCTAssertEqual(partialFailures, [expected])
+        XCTAssertTrue(expected.contains(DataErasureFailure.Part.failureLog.title))
+        XCTAssertFalse(expected.contains(DataErasureFailure.Part.history.title))
     }
 
     func testResetProceedsWithoutAVPNConfiguration() async {
@@ -111,6 +144,7 @@ final class HistoryRecoveryTests: XCTestCase {
         let slow = HistoryStorage(
             open: { throw OpenFailure() },
             reset: {},
+            failures: failures.source,
             stopCapture: {},
             checkVPNStatus: {
                 await gate.wait()
@@ -187,5 +221,7 @@ final class HistoryRecoveryTests: XCTestCase {
         XCTAssertEqual(storage.state, .failed)
         XCTAssertTrue(storage.canRetry)
         XCTAssertNil(storage.container)
+        XCTAssertEqual(failures.clears, 0, "Nothing else is cleared while the store could not be erased")
+        XCTAssertEqual(partialFailures, [])
     }
 }

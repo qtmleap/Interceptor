@@ -72,7 +72,7 @@ extension Tuberose {
             return true
         } catch {
             let message = "\(DataErasureFailure.Part.tokens.title): \(error.localizedDescription)"
-            pendingTokenErasure = PendingError(source: .tokenErasure, message: message)
+            pendingTokenErasures.append(PendingError(source: .tokenErasure, message: message))
             return false
         }
     }
@@ -87,8 +87,8 @@ extension Tuberose {
             try await deleteToken(forHost: host)
             return true
         } catch {
-            let message = "\(DataErasureFailure.Part.tokens.title): \(error.localizedDescription)"
-            pendingTokenErasure = PendingError(source: .tokenErasure, message: message)
+            let message = "\(DataErasureFailure.Part.tokens.title) (\(host)): \(error.localizedDescription)"
+            pendingTokenErasures.append(PendingError(source: .tokenErasure, message: message))
             return false
         }
     }

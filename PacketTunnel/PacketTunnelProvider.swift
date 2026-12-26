@@ -20,11 +20,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     @MainActor private var outboundProbe: HTTPPluginOutboundProbe?
     #endif
     private let lifecycle = TunnelLifecycle()
-    // Shutdown budget. The app's `VPNStopWaiter` watches a stop for about 9.5 s, so the waits of `teardown` stay
-    // well below it: 2.0 s (`MITM.stopTunnel` saving its records) + 3.0 s (both plugin drains, together)
-    // + 1.5 s (diagnostics flush) = 6.5 s < 9.5 s.
-    private static let pluginDrainTimeout: TimeInterval = 3
-    private static let diagnosticsFlushTimeout = Duration.milliseconds(1_500)
 
     /// どういうときに呼ばれるの、これ
     /// NOTE: startVPNTunnelが実行されたときのオプションがここで渡される
@@ -119,13 +114,23 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             startingProcessor?.shutdown()
             await teardown(monitorID: nil)
             #if DEBUG
-            let drained = await startingProcessor?.waitUntilStopped() ?? true
-            _ = await startingProbe?.finish(drained: drained)
+            await finishFailedProbe(startingProbe, processor: startingProcessor)
             #endif
             try? await setTunnelNetworkSettings(nil)
             throw error
         }
     }
+
+    #if DEBUG
+    private func finishFailedProbe(_ probe: HTTPPluginOutboundProbe?, processor: HTTPPluginProcessor?) async {
+        let timeout = lifecycle.budget(TunnelLifecycle.pluginDrainTimeout, reserving: TunnelLifecycle.flushReserve)
+        // Apart from the cancellation of the start, as `teardown` is.
+        await Task {
+            let drained = await processor?.waitUntilStopped(timeout: timeout / .seconds(1)) ?? true
+            _ = await probe?.finish(drained: drained)
+        }.value
+    }
+    #endif
 
     private func requireCurrent(_ ticket: UUID) throws {
         guard lifecycle.isCurrent(ticket) else { throw CancellationError() }
@@ -176,12 +181,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     #endif
 
     override func stopTunnel(with reason: NEProviderStopReason) async {
-        let stop = lifecycle.stop { [self] in await teardown(monitorID: nil) }
-        await stop?.value
+        // Taken on entry: it covers a start that is still running as well as the cleanup.
+        let deadline = ContinuousClock.now + TunnelLifecycle.stopBudget
+        await lifecycle.stopAndWait(until: deadline, flushDiagnostics: Self.flushDiagnostics) { [self] in
+            await teardown(monitorID: nil)
+        }
     }
 
-    /// Runs serialized. `monitorID` nil clears any monitor (explicit stop).
+    /// A stop is waited for only so long, and the lock of the diagnostics may be held by a suspended app.
+    private static func flushDiagnostics(timeout: Duration) {
+        PluginExecutionDiagnosticsStore.shared.flush(timeout: timeout)
+    }
+
+    /// Runs serialized. `monitorID` nil clears any monitor (explicit stop). A stop cancels the start it interrupts, whose
+    /// cleanup must still wait for its records and plugins, so this runs apart from the cancellation of the caller.
     private func teardown(monitorID: UUID?) async {
+        await Task { await cleanUp(monitorID: monitorID) }.value
+    }
+
+    private func cleanUp(monitorID: UUID?) async {
         #if DEBUG
         let probe = await MainActor.run {
             let probe = outboundProbe
@@ -199,10 +217,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             pluginProcessor = nil
             return processor
         }
-        await MITM.stopTunnel()
-        let drained = await processor?.waitUntilStopped(timeout: Self.pluginDrainTimeout) ?? true
-        // A stop is waited for only so long, and the lock of the diagnostics may be held by a suspended app.
-        PluginExecutionDiagnosticsStore.shared.flush(timeout: Self.diagnosticsFlushTimeout)
+        let drained = await lifecycle.cleanUp(
+            stopProxy: { await MITM.stopTunnel() },
+            drainPlugins: { await processor?.waitUntilStopped(timeout: $0) ?? true },
+            flushDiagnostics: Self.flushDiagnostics,
+        )
         #if DEBUG
         _ = await probe?.finish(drained: drained)
         #else

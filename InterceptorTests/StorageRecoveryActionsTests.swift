@@ -210,9 +210,53 @@ final class StorageRecoveryActionsTests: XCTestCase {
         XCTAssertTrue(tuberose.deletingTokenHosts.isEmpty)
         let error = try XCTUnwrap(tuberose.pendingTokenErasure)
         XCTAssertEqual(error.source, .tokenErasure)
-        let expected = "\(DataErasureFailure.Part.tokens.title): \(MockTokenStorage.Failure.delete.localizedDescription)"
-        XCTAssertEqual(error.message, expected)
+        XCTAssertEqual(error.message, tokenFailureMessage(forHost: host))
         XCTAssertEqual(tuberose.tokens.map(\.host), [host])
+    }
+
+    private func tokenFailureMessage(forHost host: String) -> String {
+        "\(DataErasureFailure.Part.tokens.title) (\(host)): \(MockTokenStorage.Failure.delete.localizedDescription)"
+    }
+
+    func testTokenDeletionsThatFailForTwoHostsAreBothKeptInOrder() async throws {
+        let first = "app.splatoon2.nintendo.net", second = "app.smashbros.nintendo.net"
+        let fixture = try TuberoseFixture(testCase: self)
+        fixture.storage.local[first] = try TokenFixture.token(host: first)
+        fixture.storage.local[second] = try TokenFixture.token(host: second)
+        let tuberose = await fixture.makeLoadedTuberose()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        fixture.storage.deleteErrorHosts = [first, second]
+        // Both are in flight before either can fail. Bounded, so that a failure cannot hang.
+        fixture.storage.onDelete = { _ in
+            _ = release.wait(timeout: .now() + 5)
+            release.signal()
+        }
+        var deletions: [Task<Bool, Never>] = []
+        for host in [first, second] {
+            deletions.append(Task { await tuberose.deleteStoredToken(forHost: host) })
+            let deadline = Date.now.addingTimeInterval(5)
+            while !tuberose.deletingTokenHosts.contains(host), Date.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        XCTAssertEqual(tuberose.deletingTokenHosts, [first, second])
+
+        release.signal()
+        for deletion in deletions {
+            let succeeded = await deletion.value
+            XCTAssertFalse(succeeded)
+        }
+
+        let expected = [tokenFailureMessage(forHost: first), tokenFailureMessage(forHost: second)]
+        XCTAssertEqual(tuberose.pendingTokenErasures.map(\.message), expected)
+        let shown = try XCTUnwrap(tuberose.nextPendingError)
+        XCTAssertEqual(shown.message, expected[0])
+        tuberose.acknowledgePendingError(id: shown.id)
+        let following = try XCTUnwrap(tuberose.nextPendingError)
+        XCTAssertEqual(following.message, expected[1])
+        tuberose.acknowledgePendingError(id: following.id)
+        XCTAssertNil(tuberose.nextPendingError)
     }
 
     func testRecoveryStringsExistInBothLanguages() throws {

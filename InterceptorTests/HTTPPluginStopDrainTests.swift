@@ -80,7 +80,7 @@ final class HTTPPluginStopDrainTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(drainedShortly)
         XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(900), "one deadline, not one for each")
 
-        // The default is what `PacketTunnelProvider` budgets for.
+        // The default is what `TunnelLifecycle` budgets for.
         started = .now
         let drainedByDefault = await processor.waitUntilStopped()
 
@@ -102,5 +102,38 @@ final class HTTPPluginStopDrainTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(drained)
         XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, .milliseconds(250))
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(1.5))
+    }
+
+    /// A start that is slow to end and stages that take their time share the deadline of the stop.
+    func testAStopBehindADelayedStartDrainsWithinOneDeadline() async throws {
+        let outbound = Stall(), fetch = Stall()
+        defer {
+            outbound.release()
+            fetch.release()
+        }
+        let processor = try await stalledProcessor(outbound: outbound, fetch: fetch)
+        let lifecycle = TunnelLifecycle()
+        // Ignores cancellation, as the calls of the system do.
+        _ = lifecycle.start { _ in await Task { try? await Task.sleep(for: .seconds(1)) }.value }
+        let timeouts = OSAllocatedUnfairLock(initialState: (drain: TimeInterval?.none, flush: Duration?.none))
+        let started = ContinuousClock.now
+
+        let finished = await lifecycle.stopAndWait(until: started + .seconds(2), flushDiagnostics: { _ in }) {
+            _ = await lifecycle.cleanUp(
+                stopProxy: { try? await Task.sleep(for: .milliseconds(300)) },
+                drainPlugins: { timeout in
+                    timeouts.withLock { $0.drain = timeout }
+                    return await processor.waitUntilStopped(timeout: timeout)
+                },
+                flushDiagnostics: { timeout in timeouts.withLock { $0.flush = timeout } },
+            )
+        }
+
+        XCTAssertTrue(finished)
+        // Left to themselves, the stages would have taken 1 s + 0.3 s + 3 s.
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
+        let recorded = timeouts.withLock { $0 }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(recorded.drain), 0.2)
+        XCTAssertGreaterThan(try XCTUnwrap(recorded.flush), .zero)
     }
 }

@@ -86,9 +86,13 @@ public final class Tuberose: ObservableObject {
     @Published
     var isDeletingStoredTokens = false
 
-    /// Why they could not be deleted; kept apart, so that it never takes the place of another failure.
+    /// Why tokens could not be deleted, oldest first. Several hosts may fail before the first is acknowledged.
     @Published
-    var pendingTokenErasure: PendingError?
+    var pendingTokenErasures: [PendingError] = []
+
+    var pendingTokenErasure: PendingError? {
+        pendingTokenErasures.first
+    }
 
     /// The hosts whose token alone is being deleted.
     var deletingTokenHosts: Set<String> = []
