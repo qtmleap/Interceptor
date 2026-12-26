@@ -138,19 +138,24 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// `clear` without blocking the caller, for the main actor. Time queued behind earlier work of this store counts
     /// against `timeout`, but does not cut that work short: it may wait for the lock up to the store's own timeout
-    /// before this clear gets at least one attempt.
-    func clearAsync(timeout: TimeInterval = defaultLockTimeout) async throws {
+    /// before this clear gets at least one attempt. `step` is run around the part that takes the lock, on the thread
+    /// that does, and may keep it from beginning by throwing. `shouldCancel` calls off the wait for the lock.
+    func clearAsync(
+        timeout: TimeInterval = defaultLockTimeout,
+        shouldCancel: (@Sendable () -> Bool)? = nil,
+        step: @escaping @Sendable (() throws -> Void) throws -> Void = { try $0() },
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(timeout)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             queue.async(qos: .userInitiated, flags: .enforceQoS) { [self] in
                 let remaining = max(0, ContinuousClock.now.duration(to: deadline) / .seconds(1))
-                continuation.resume(with: Result { try erase(lockTimeout: remaining) })
+                continuation.resume(with: Result { try step { try erase(lockTimeout: remaining, shouldCancel: shouldCancel) } })
             }
         }
     }
 
     /// Confined to `queue`.
-    private func erase(lockTimeout: TimeInterval) throws {
+    private func erase(lockTimeout: TimeInterval, shouldCancel: (() -> Bool)? = nil) throws {
         // What still waits arrived before this clear, so it goes with the rest.
         ingress.discardWaiting()
         discardPending()
@@ -158,7 +163,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         // Reporting success here would claim a deletion that never happened.
         guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }
         guard case let .file(fileURL) = storage else { return }
-        try locked(fileURL, timeout: lockTimeout) {
+        try locked(fileURL, timeout: lockTimeout, shouldCancel: shouldCancel) {
             // A damaged marker is replaced, counting past whatever can still be read. The epoch is new either way, so
             // nothing recorded before comes back when the count starts over.
             chmod(Self.markerURL(of: fileURL).path, 0o600)

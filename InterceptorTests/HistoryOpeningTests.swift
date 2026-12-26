@@ -29,7 +29,7 @@ final class HistoryOpeningTests: XCTestCase {
                 if fails { throw OpenFailure() }
                 return container
             },
-            reset: { XCTFail("Nothing may be erased while the store is being opened") },
+            reset: { _ in XCTFail("Nothing may be erased while the store is being opened") },
             stopCapture: { XCTFail("Capture is left alone") },
             checkVPNStatus: { .status(.disconnected) },
         )

@@ -7,6 +7,7 @@
 
 @testable import Interceptor
 @testable import Mudmouth
+import os
 import SwiftData
 import UIKit
 import XCTest
@@ -61,8 +62,8 @@ final class HistoryLockContentionTests: XCTestCase {
                 if FileManager.default.fileExists(atPath: storeURL.path) { throw CocoaError(.fileReadCorruptFile) }
                 return container
             },
-            reset: {
-                try await HistoryStorage.erasePersistedStore {
+            reset: { session in
+                try await HistoryStorage.erasePersistedStore(in: session) {
                     XCTAssertFalse(Thread.isMainThread)
                     entered.fulfill()
                     try ModelContainer.resetSharedStore(in: SharedContainerCache(), directory: directory)
@@ -70,6 +71,7 @@ final class HistoryLockContentionTests: XCTestCase {
             },
             failures: failures,
             stopCapture: {},
+            erasures: fixture.makeErasureLedger(),
             checkVPNStatus: { .status(.disconnected) },
         )
         await storage.waitForOpen()
@@ -140,6 +142,70 @@ final class HistoryLockContentionTests: XCTestCase {
         XCTAssertEqual(saves, 1, "Only the list of what to delete was read")
         XCTAssertEqual(try count(Record.self, in: fixture), recorded)
         XCTAssertFalse(isHeld(lockURL))
+    }
+
+    /// The margin kept before the background time runs out holds during the wait for the lock too.
+    func testTimeRunningShortDuringTheWaitForTheLockBeginsNoTransaction() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        try fixture.insertSplatoon2Record(session: "one")
+        let recorded = try count(Record.self, in: fixture)
+        let (container, lockURL, epochURL) = (fixture.container, fixture.lockURL, fixture.epochURL)
+        let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        defer { close(descriptor) }
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        let remaining = OSAllocatedUnfairLock(initialState: HistoryEraser.backgroundTimeMargin + 1)
+        let (asked, saves) = (Counter(), Counter())
+        let deletion = Task.detached {
+            try HistoryEraser.deleteAll(
+                in: container, lockURL: lockURL, epochURL: epochURL,
+                save: { context in
+                    saves.increment()
+                    try context.save()
+                },
+                remainingTime: {
+                    asked.increment()
+                    return remaining.withLock { $0 }
+                },
+            )
+        }
+        // The first is asked before the wait; a later one means the lock is being waited for.
+        let began = ContinuousClock.now
+        while asked.value < 3, ContinuousClock.now - began < .seconds(2) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThanOrEqual(asked.value, 3)
+
+        remaining.withLock { $0 = HistoryEraser.backgroundTimeMargin - 1 }
+        flock(descriptor, LOCK_UN)
+
+        await assertThrowsErrorAsync { try await deletion.value } verify: {
+            XCTAssertTrue($0 is HistoryEraser.Interrupted, "\($0)")
+        }
+        XCTAssertEqual(saves.value, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: epochURL.path), "The transaction body never ran")
+        XCTAssertEqual(try count(Record.self, in: fixture), recorded)
+    }
+
+    /// As above, when the time runs short between the last attempt to take the lock and the transaction.
+    func testTimeRunningShortOnceTheLockIsTakenBeginsNoTransaction() throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        try fixture.insertSplatoon2Record(session: "one")
+        let lockURL = fixture.lockURL
+        var saves = 0
+
+        XCTAssertThrowsError(try HistoryEraser.deleteAll(
+            in: fixture.container, lockURL: lockURL, epochURL: fixture.epochURL,
+            save: { context in
+                saves += 1
+                try context.save()
+            },
+            remainingTime: { self.isHeld(lockURL) ? HistoryEraser.backgroundTimeMargin - 1 : .greatestFiniteMagnitude },
+        )) {
+            XCTAssertTrue($0 is HistoryEraser.Interrupted)
+        }
+
+        XCTAssertEqual(saves, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.epochURL.path))
     }
 
     /// UIKit requires the task to be ended inside its expiration handler, while the deletion may still be waiting.

@@ -101,6 +101,7 @@ extension AutomationController {
     func runDeferredCatalogRefresh() async {
         guard isCatalogRefreshDeferred else { return }
         isCatalogRefreshDeferred = false
-        await refreshCatalog()
+        // Kept for the next return when what it should show was not published.
+        if await !refreshCatalog() { isCatalogRefreshDeferred = true }
     }
 }

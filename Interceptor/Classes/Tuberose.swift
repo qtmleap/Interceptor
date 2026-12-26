@@ -154,8 +154,7 @@ public final class Tuberose: ObservableObject {
     var backgroundTasks = BackgroundTaskSource.live
     /// Tests hold a batch of a deletion while it has the lock.
     var historySave: @Sendable (ModelContext) throws -> Void = { try $0.save() }
-    let erasureMarker: HistoryErasureMarker
-    var runningHistoryErasures = 0
+    let erasureLedger: HistoryErasureLedger
     var hasReportedIncompleteErasure = false
     var historyObservation: AnyCancellable?
     let pendingRevocations: PendingRevocationStore
@@ -207,6 +206,7 @@ public final class Tuberose: ObservableObject {
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false },
         historyStorage: @escaping @MainActor () -> HistoryStorage = { .shared },
         captureFailures: CaptureFailureSource = .live,
+        erasureLedger: HistoryErasureLedger? = nil,
         observeLifecycle: Bool = true,
         notifications: NotificationCenter = .default,
     ) {
@@ -214,7 +214,7 @@ public final class Tuberose: ObservableObject {
         self.store = store ?? SSLProxyingListStore()
         tokenKeychain = TokenKeychainWorker(storage: storage)
         self.consentStore = consentStore
-        erasureMarker = HistoryErasureMarker(defaults: preferences)
+        self.erasureLedger = erasureLedger ?? HistoryErasureLedger(marker: HistoryErasureMarker(defaults: preferences))
         self.pendingRevocations = pendingRevocations
         self.mudmouth = mudmouth ?? .default
         self.diagnostics = diagnostics
@@ -343,5 +343,7 @@ public final class Tuberose: ObservableObject {
 }
 
 public extension Tuberose {
-    static let `default`: Tuberose = .init(isStorageRecoveryActive: { HistoryStorage.shared.state != .ready })
+    static let `default`: Tuberose = .init(
+        isStorageRecoveryActive: { HistoryStorage.shared.state != .ready }, erasureLedger: .shared,
+    )
 }

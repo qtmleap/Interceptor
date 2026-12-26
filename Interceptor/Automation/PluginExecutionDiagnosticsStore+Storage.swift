@@ -107,12 +107,13 @@ extension PluginExecutionDiagnosticsStore {
         }
 
         /// Whether nothing was cleared between the arrival and now, when `current` is the latest clear. Either the same
-        /// clear was seen already, or the outcome arrived once `current` had started. Where no start is known, that cannot
-        /// be told of an outcome that saw no clear or another one, and it is dropped: the files may have been lost since.
+        /// clear was seen already, or the outcome arrived after `current` had started, a shared tick not counting. Where
+        /// no start is known, that cannot be told of an outcome that saw no clear or another one, and it is dropped: the
+        /// files may have been lost since.
         func belongs(to current: ClearMarker) -> Bool {
             if let clear, clear == current { return true }
             guard let startedAt = current.startedAt else { return false }
-            return arrivedAt >= startedAt
+            return arrivedAt > startedAt
         }
     }
 

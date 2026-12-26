@@ -100,6 +100,13 @@ final class FakeFailures: @unchecked Sendable {
     private var error: (any Error)?
     private var stored: [CaptureFailure] = []
     private var loadError: (any Error)?
+    private var hook: (@Sendable (_ clear: Int) -> Void)?
+
+    /// Run by every `clear` with its number, ahead of the outcome, on the thread that clears.
+    var onClear: (@Sendable (_ clear: Int) -> Void)? {
+        get { lock.withLock { hook } }
+        set { lock.withLock { hook = newValue } }
+    }
 
     var recent: [CaptureFailure] {
         get { lock.withLock { stored } }
@@ -133,11 +140,13 @@ final class FakeFailures: @unchecked Sendable {
                 return stored
             }
         }, clear: { [self] in
-            try lock.withLock {
+            let number = lock.withLock {
                 clearCount += 1
                 if Thread.isMainThread { mainThreadClearCount += 1 }
-                if let error { throw error }
+                return clearCount
             }
+            onClear?(number)
+            if let clearError { throw clearError }
         })
     }
 }
@@ -212,6 +221,7 @@ final class TuberoseFixture {
         requestStop: (@MainActor () async throws -> Void)? = nil,
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false }, vpnSource: VPNStatusSource? = nil,
         connect: VPNStart? = nil, notifications: NotificationCenter = .default,
+        diagnostics: PluginExecutionDiagnosticsStore? = nil,
     ) -> Tuberose {
         let history = history
         let tuberose = Tuberose(
@@ -220,7 +230,7 @@ final class TuberoseFixture {
             consentStore: consentStore ?? self.consentStore,
             preferences: preferences,
             pendingRevocations: pendingRevocations,
-            diagnostics: diagnostics,
+            diagnostics: diagnostics ?? self.diagnostics,
             vpn: vpnSource ?? vpn.source,
             stopWaiter: vpn.waiter,
             connect: connect ?? { if $0?() != false { self.vpn.connect() } },
@@ -248,16 +258,26 @@ final class TuberoseFixture {
     func makeHistory(
         reset: @escaping @MainActor () throws -> Void = {},
         checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { .status(.disconnected) },
+        erasures: HistoryErasureLedger? = nil,
+        onPartialResetFailure: @escaping @MainActor (String) -> Void = { XCTFail("Unexpected partial reset: \($0)") },
+        backgroundTasks: BackgroundTaskSource = .live,
     ) -> HistoryStorage {
         HistoryStorage(
             open: { [container] in container },
-            reset: reset,
+            reset: { _ in try reset() },
             failures: failures.source,
-            onPartialResetFailure: { XCTFail("Unexpected partial reset: \($0)") },
+            onPartialResetFailure: onPartialResetFailure,
             stopCapture: {},
+            erasures: erasures ?? makeErasureLedger(),
+            backgroundTasks: backgroundTasks,
             checkVPNStatus: checkVPNStatus,
             waiter: vpn.waiter,
         )
+    }
+
+    /// The erasures of one launch over the preferences of this fixture.
+    func makeErasureLedger() -> HistoryErasureLedger {
+        HistoryErasureLedger(marker: HistoryErasureMarker(defaults: preferences))
     }
 
     /// Mudmouth's preview group is the only public way to build related models. Its host is unique, so rename it.

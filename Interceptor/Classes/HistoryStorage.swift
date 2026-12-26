@@ -51,13 +51,14 @@ final class HistoryStorage {
     @ObservationIgnored private(set) lazy var fallback = HistoryStorage.inMemoryContainer()
 
     private let openStore: @Sendable () throws -> ModelContainer
-    private let resetStore: @MainActor () async throws -> Void
+    private let resetStore: @MainActor (ErasureSession) async throws -> Void
     /// The recent capture failures, kept apart from the store but part of the history all the same.
     private let failures: CaptureFailureSource
     /// Tells the app that a reset opened an empty store but could not erase everything.
     private let onPartialResetFailure: @MainActor (String) -> Void
-    /// The store was reset, which leaves nothing of an earlier erasure that was cut short.
-    private let onErased: @MainActor () -> Void
+    /// A reset is an erasure of the history, which the screens have to be told of when cut short.
+    private let erasures: HistoryErasureLedger
+    private let backgroundTasks: BackgroundTaskSource
     private let stopCapture: @MainActor () -> Void
     private let checkVPNStatus: @MainActor () async -> VPNStatusQueryResult
     private let waiter: VPNStopWaiter
@@ -72,13 +73,16 @@ final class HistoryStorage {
 
     init(
         open: @escaping @Sendable () throws -> ModelContainer = { try ModelContainer.openShared() },
-        reset: @escaping @MainActor () async throws -> Void = { try await HistoryStorage.erasePersistedStore() },
+        reset: @escaping @MainActor (ErasureSession) async throws -> Void = {
+            try await HistoryStorage.erasePersistedStore(in: $0)
+        },
         failures: CaptureFailureSource = .live,
         // To `Tuberose`, as the recovery screen is gone once the store is open.
         onPartialResetFailure: @escaping @MainActor (String) -> Void = { Tuberose.default.pendingDataErasureError = $0 },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
-        onErased: @escaping @MainActor () -> Void = { HistoryErasureMarker().clear() },
+        erasures: HistoryErasureLedger? = nil,
+        backgroundTasks: BackgroundTaskSource = .live,
         checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { await Mudmouth.default.queryVPNStatus() },
         waiter: VPNStopWaiter = VPNStopWaiter(),
     ) {
@@ -87,7 +91,8 @@ final class HistoryStorage {
         self.failures = failures
         self.onPartialResetFailure = onPartialResetFailure
         self.stopCapture = stopCapture
-        self.onErased = onErased
+        self.erasures = erasures ?? .shared
+        self.backgroundTasks = backgroundTasks
         self.checkVPNStatus = checkVPNStatus
         self.waiter = waiter
         opening = Task { await self.open() }
@@ -95,9 +100,10 @@ final class HistoryStorage {
 
     /// Erasing the store waits for the lock shared with the tunnel, so it runs off the main actor. Tests replace it.
     static func erasePersistedStore(
+        in session: ErasureSession,
         _ store: @escaping @Sendable () throws -> Void = { try ModelContainer.resetSharedStore() },
     ) async throws {
-        try await detachedCancellable(store)
+        try await session.run(store)
     }
 
     /// Returns once the open started by `init` or `retry` has settled.
@@ -160,17 +166,22 @@ final class HistoryStorage {
         container = nil
         // Counted before the attempt: a reset that fails may already have deleted a part.
         storeGeneration += 1
+        // Held until the new store is open.
+        let session = ErasureSession(backgroundTasks)
+        defer { session.end() }
+        let erasure = erasures.begin(.history)
         do {
-            try await resetStore()
+            try await resetStore(session)
         } catch {
+            erasures.finish(erasure, succeeded: false)
             failure = error.localizedDescription
             state = .failed
             return .failed
         }
-        onErased()
         // The store is gone by now, so failing to clear these is reported without keeping the new one closed.
         var failureLogError: (any Error)?
-        do { try await failures.clearAsync() } catch { failureLogError = error }
+        do { try await session.run(failures.clear) } catch { failureLogError = error }
+        erasures.finish(erasure, succeeded: failureLogError == nil)
         await open()
         if let failureLogError {
             onPartialResetFailure(DataErasureFailure(failures: [(.failureLog, failureLogError)]).localizedDescription)

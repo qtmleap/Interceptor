@@ -298,6 +298,11 @@ final class AutomationController {
         return revocationIntentReceipt
     }
 
+    /// Whether no later revocation or deletion has taken over `id`: only then may one say how it ended.
+    private func ownsRevocationReceipt(_ id: String, _ receipt: UInt64?) -> Bool {
+        pendingRevocationReceipts[id] == receipt
+    }
+
     private func clearPendingRevocation(_ id: String) {
         pendingRevocations.remove(id)
         pendingRevocationReceipts.removeValue(forKey: id)
@@ -571,7 +576,7 @@ final class AutomationController {
         var isRecorded = false
         func recordFailure(_ error: Error) {
             // A later intent for the revision has its own outcome to tell.
-            guard isListed, !isRecorded, pendingRevocationReceipts[id] == attempt else { return }
+            guard isListed, !isRecorded, ownsRevocationReceipt(id, attempt) else { return }
             isRecorded = true
             let newlyPending = markRevocationPending(id)
             recordActivationFailure(error, preservesStore: true)
@@ -594,7 +599,7 @@ final class AutomationController {
             }
             // The historical delete fulfilled only the pending intent it observed or listed at admission.
             // Identical bytes can have been reinstalled and revoked again before receipt delivery.
-            if pendingRevocationReceipts[id] == ownedPendingReceipt {
+            if ownsRevocationReceipt(id, ownedPendingReceipt) {
                 clearPendingRevocation(id)
                 if isListed, pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
             }
@@ -631,6 +636,7 @@ final class AutomationController {
 
     private func refreshActivationProjection() async -> Bool {
         let applied = await refreshCatalog()
+        if applied { isCatalogRefreshDeferred = false } // What was put off has now been read.
         if !applied, projectionFailureReceipt == projectionReceipt,
            let error = storeError ?? installationError
         {
@@ -752,7 +758,7 @@ final class AutomationController {
         if installationCoordinator != nil {
             var isRecorded = false
             func recordFailure(_ error: Error) {
-                guard !isRecorded, revocationAttempts[id] == attempt else { return }
+                guard !isRecorded, ownsRevocationReceipt(id, attempt) else { return }
                 isRecorded = true
                 let newlyPending = markRevocationPending(id)
                 recordActivationFailure(error, preservesStore: true)
@@ -772,7 +778,7 @@ final class AutomationController {
                 _ = try await performInstallationMutation(background: background, onFailure: recordFailure) {
                     try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
                 }
-                if revocationAttempts[id] == attempt {
+                if ownsRevocationReceipt(id, attempt) {
                     revocationAttempts.removeValue(forKey: id)
                     clearPendingRevocation(id)
                     if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
@@ -794,9 +800,8 @@ final class AutomationController {
                     try expiration.check()
                 })
             }
-            if revocationAttempts[id] == attempt {
-                revocationAttempts.removeValue(forKey: id)
-            }
+            guard ownsRevocationReceipt(id, attempt) else { return true }
+            revocationAttempts.removeValue(forKey: id)
             clearPendingRevocation(id)
             if pendingRevocations.isEmpty {
                 activationError = nil
@@ -804,6 +809,7 @@ final class AutomationController {
             }
             return true
         } catch {
+            guard ownsRevocationReceipt(id, attempt) else { return false }
             let newlyPending = markRevocationPending(id)
             recordActivationFailure(error, preservesStore: true)
             // One shutdown request for this pending operation. Passive retries must not repeatedly

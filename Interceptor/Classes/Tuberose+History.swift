@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import Mudmouth
-import os
 import SwiftData
 import SwiftyLogger
 
@@ -18,19 +17,22 @@ extension Tuberose {
             }
     }
 
-    /// Deletes the capture history, all stored tokens and plugin diagnostics. Each is attempted even when another fails.
+    /// Deletes all stored tokens, the recent failures, the capture history and plugin diagnostics, in that order: the
+    /// tokens are the most sensitive and need no lock. Each is attempted even when another fails.
     func clearAllCapturedData(in context: ModelContext? = nil) async throws {
-        var failures: [DataErasureFailure.Failure] = []
-        do {
-            try await clearAllHistory(in: context)
-        } catch let error as DataErasureFailure {
-            failures += error.failures
-        } catch {
-            failures.append((.history, error))
+        try await erasing(.allSavedData) { session in
+            var failures: [DataErasureFailure.Failure] = []
+            do { try await clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
+            failures += await eraseHistory(in: context, session: session)
+            do {
+                try await diagnostics.clearAsync(
+                    shouldCancel: { session.steps.isExpired }, step: { try session.step($0) },
+                )
+            } catch {
+                failures.append((.diagnostics, error))
+            }
+            if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
         }
-        do { try await clearAllStoredTokens() } catch { failures.append((.tokens, error)) }
-        do { try await diagnostics.clearAsync() } catch { failures.append((.diagnostics, error)) }
-        if !failures.isEmpty { throw DataErasureFailure(failures: failures) }
     }
 
     /// `clearAllCapturedData` for the screens: one at a time, with the failure kept until acknowledged.
@@ -112,67 +114,59 @@ extension Tuberose {
     /// Deletes the capture history and recent failures only; stored tokens are kept. Batches already saved stay deleted
     /// if a later one fails.
     func clearAllHistory(in context: ModelContext? = nil) async throws {
-        // First, so they go even when the history cannot be deleted. Neither failing keeps the other from being tried.
-        var failureLogError: (any Error)?
-        do { try await captureFailures.clearAsync() } catch { failureLogError = error }
-        do {
-            try await deleteHistory(in: context)
-        } catch {
-            guard let failureLogError else { throw error }
-            throw DataErasureFailure(failures: [(.failureLog, failureLogError), (.history, error)])
-        }
-        if let failureLogError { throw DataErasureFailure(failures: [(.failureLog, failureLogError)]) }
-    }
-
-    private func deleteHistory(in context: ModelContext?) async throws {
-        // Held until the deletion ends, so that a reset never removes the files under it.
-        try await historyStorage.withHistoryContainer { container, _ in
-            try await deleteHistory(from: context?.container ?? container)
-        }
-    }
-
-    private func deleteHistory(from container: ModelContainer) async throws {
-        let (lockURL, lockTimeout, epochURL, save) = (historyLockURL, historyLockTimeout, historyEpochURL, historySave)
-        // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out, and
-        // the time is given back once the batch under way has let go of it.
-        let steps = ExpiringSteps()
-        let source = backgroundTasks
-        let backgroundTask = BackgroundTaskHandle(source, name: "HistoryDeletion") {
-            steps.expire()
-            steps.waitUntilIdle()
-        }
-        // Sampled here, as the time left can only be asked on the main actor.
-        let remaining = OSAllocatedUnfairLock(initialState: source.remainingTime())
-        let sampler = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
-                let time = source.remainingTime()
-                remaining.withLock { $0 = time }
+        try await erasing(.history) { session in
+            let failures = await eraseHistory(in: context, session: session)
+            guard let last = failures.last else { return }
+            // Alone, or when time ran out for both, the error says it all without naming what it was.
+            if last.part == .history, failures.count == 1 || failures.allSatisfy({ $0.error is HistoryEraser.Interrupted }) {
+                throw last.error
             }
+            throw DataErasureFailure(failures: failures)
         }
-        runningHistoryErasures += 1
-        erasureMarker.set()
-        defer {
-            sampler.cancel()
-            backgroundTask.endOnce()
-            runningHistoryErasures -= 1
-            // Also after a failure, which may have deleted a part.
-            historyDidChange()
-        }
+    }
+
+    /// Runs one erasure under its own background time, marked as incomplete until `body` returns.
+    private func erasing(_ scope: ErasureScope, _ body: (ErasureSession) async throws -> Void) async throws {
+        let session = ErasureSession(backgroundTasks)
+        let erasure = erasureLedger.begin(scope)
+        defer { session.end() }
         do {
-            try await Task.detached(priority: .userInitiated) {
-                try HistoryEraser.deleteAll(
-                    in: container, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL, save: save,
-                    shouldStop: { steps.isExpired }, steps: steps, remainingTime: { remaining.withLock { $0 } },
-                )
-            }.value
+            try await body(session)
         } catch {
-            // Also when another erasure completed meanwhile and removed the marker.
-            erasureMarker.set()
+            erasureLedger.finish(erasure, succeeded: false)
             hasReportedIncompleteErasure = false
             throw error
         }
-        erasureMarker.clear()
+        erasureLedger.finish(erasure, succeeded: true)
+    }
+
+    /// The recent failures and then the history. Neither failing keeps the other from being tried.
+    private func eraseHistory(in context: ModelContext?, session: ErasureSession) async -> [DataErasureFailure.Failure] {
+        var failures: [DataErasureFailure.Failure] = []
+        // First, so they go even when the history cannot be deleted.
+        do { try await session.run(captureFailures.clear) } catch { failures.append((.failureLog, error)) }
+        do {
+            // Held until the deletion ends, so that a reset never removes the files under it.
+            try await historyStorage.withHistoryContainer { container, _ in
+                try await deleteHistory(from: context?.container ?? container, session: session)
+            }
+        } catch {
+            failures.append((.history, error))
+        }
+        return failures
+    }
+
+    private func deleteHistory(from container: ModelContainer, session: ErasureSession) async throws {
+        let (lockURL, lockTimeout, epochURL, save) = (historyLockURL, historyLockTimeout, historyEpochURL, historySave)
+        // Also after a failure, which may have deleted a part.
+        defer { historyDidChange() }
+        // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
+        try await Task.detached(priority: .userInitiated) {
+            try HistoryEraser.deleteAll(
+                in: container, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL, save: save,
+                shouldStop: { session.steps.isExpired }, steps: session.steps, remainingTime: { session.remainingTime },
+            )
+        }.value
         forgetProcessedRecords()
     }
 }
@@ -181,18 +175,13 @@ extension Tuberose {
 struct CaptureFailureSource: Sendable {
     /// Throws when they cannot be read, which is not the same as there being none.
     var recent: @Sendable () throws -> [CaptureFailure]
-    /// Blocks while the tunnel holds the lock of the failures, so it is run through `clearAsync`.
+    /// Blocks while the tunnel holds the lock of the failures, so it is run through `ErasureSession.run`.
     var clear: @Sendable () throws -> Void
 
     static let live = CaptureFailureSource(
         recent: { try ProxyRecorder.loadRecentFailures() },
         clear: { try ProxyRecorder.clearRecentFailures() },
     )
-
-    /// `clear` away from the caller's actor. Mudmouth gives up on a lock that stays taken.
-    func clearAsync() async throws {
-        try await Task.detached(priority: .userInitiated) { [clear] in try clear() }.value
-    }
 }
 
 /// What `clearAllCapturedData` could not delete.

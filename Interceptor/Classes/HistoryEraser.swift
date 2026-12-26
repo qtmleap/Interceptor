@@ -25,10 +25,10 @@ enum HistoryEraser {
     /// Deletes the records that exist when called; what a running tunnel captures meanwhile is kept. An exchange that
     /// was captured before but is still waiting to be saved is dropped: the erasure epoch advances before anything is
     /// looked up, and nothing is deleted when it cannot.
-    /// `shouldStop` is asked before every batch, around the pause before it, while waiting for its lock and again once it
-    /// is held; `Interrupted` is thrown when it says so. Throws `SharedStoreLockError.lockTimeout` when another holder
-    /// keeps the lock for `lockTimeout` seconds. No transaction is begun, and `Interrupted` is thrown, once
-    /// `remainingTime` is below `backgroundTimeMargin`. Each one, from its wait for the lock on, is one of `steps`.
+    /// `shouldStop` and whether `remainingTime` is below `backgroundTimeMargin` are asked before every batch, around the
+    /// pause before it, while waiting for its lock and again once it is held; `Interrupted` is thrown, and no transaction
+    /// is begun, when either says so. Throws `SharedStoreLockError.lockTimeout` when another holder keeps the lock for
+    /// `lockTimeout` seconds. Each transaction, from its wait for the lock on, is one of `steps`.
     /// `lockURL`, `epochURL`, `save` and `afterBatch` exist for tests.
     static func deleteAll(
         in container: ModelContainer, batchSize: Int = batchSize, lockURL: URL? = nil,
@@ -144,10 +144,12 @@ enum HistoryEraser {
             // From here on the lock may be held, so an expiration waits until this returns.
             guard steps?.enter() != false else { throw Interrupted() }
             defer { steps?.leave() }
+            // The time left too, or a long wait would be followed by a transaction begun with next to none.
+            let isCalledOff = { self.isOutOfTime }
             do {
-                return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldStop) {
+                return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout, shouldCancel: isCalledOff) {
                     // The wait for the lock may have outlasted the time there was.
-                    guard !shouldStop() else { throw Interrupted() }
+                    guard !isOutOfTime else { throw Interrupted() }
                     return try autoreleasepool {
                         let context = ModelContext(container)
                         context.autosaveEnabled = false

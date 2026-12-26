@@ -269,4 +269,16 @@ extension PluginExecutionDiagnosticsStoreTests {
             XCTAssertEqual(try store.loadEntries(), [], "\(hasMarker)")
         }
     }
+
+    /// The clock is coarse enough for an arrival and a clear to share a tick, and which was first cannot be told then.
+    func testAnOutcomeSharingTheTickAClearStartedOnIsDropped() {
+        let clear = PluginExecutionDiagnosticsStore.ClearMarker(clearGeneration: 1, clearEpoch: "epoch", startedAt: 100)
+        func belongs(arrivedAt: UInt64) -> Bool {
+            PluginExecutionDiagnosticsStore.Arrival(clear: nil, arrivedAt: arrivedAt).belongs(to: clear)
+        }
+
+        XCTAssertFalse(belongs(arrivedAt: 99))
+        XCTAssertFalse(belongs(arrivedAt: 100))
+        XCTAssertTrue(belongs(arrivedAt: 101))
+    }
 }

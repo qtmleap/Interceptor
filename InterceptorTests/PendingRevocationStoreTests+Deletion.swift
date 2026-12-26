@@ -44,6 +44,34 @@ extension PendingRevocationStoreTests {
         XCTAssertFalse(store.hasPending)
     }
 
+    func testAnEarlierRevocationCompletingLateKeepsThePendingEntryOfAFailedDeletion() async throws {
+        let setup = try ActiveGrant(in: directory)
+        let coordinator = HeldRevocationReceipt(base: setup.coordinator)
+        defer { coordinator.release() }
+        let client = try FakeRepositoryClient(snapshot: AutomationFixtures.snapshot(packages: [setup.package]),
+                                              packages: [setup.package])
+        let controller = AutomationController(
+            store: AutomationStore(fileURL: setup.catalogURL), client: client, executor: FakeScriptRunner(),
+            installationCoordinator: coordinator, pendingRevocationStore: store, hasCaptureConsent: { true },
+        )
+        await controller.load()
+        let revocation = Task { await controller.revokeActivation(id: setup.revisionID) }
+        await fulfillment(of: [coordinator.published], timeout: 5)
+
+        await controller.deleteScript(id: setup.revisionID)
+
+        XCTAssertEqual(controller.pendingRevocations, [setup.revisionID])
+        XCTAssertEqual(try store.load(), [setup.revisionID])
+
+        coordinator.release()
+        let isRevoked = await revocation.value
+
+        XCTAssertTrue(isRevoked)
+        XCTAssertEqual(controller.pendingRevocations, [setup.revisionID])
+        XCTAssertEqual(try store.load(), [setup.revisionID])
+        XCTAssertEqual(store.status(for: setup.revisionID), .confirmedRevoked)
+    }
+
     /// Reconciling a deletion that failed for a plugin nobody enabled must not leave it listed for good.
     func testAFailedDeletionOfADisabledPluginIsSettledByTheNextRetry() async throws {
         let setup = try ActiveGrant(in: directory)
@@ -62,6 +90,59 @@ extension PendingRevocationStoreTests {
         XCTAssertTrue(controller.pendingRevocations.isEmpty)
         XCTAssertFalse(store.hasPending)
         XCTAssertEqual(controller.scripts.map(\.id), [setup.revisionID], "still installed")
+    }
+}
+
+/// The revocation is published, but its receipt is held until released. Every deletion fails.
+private final class HeldRevocationReceipt: InstallationCoordinating, @unchecked Sendable {
+    let published = XCTestExpectation(description: "revocation published")
+    private let base: InstallationCoordinator
+    private let resumed = DispatchSemaphore(value: 0)
+
+    init(base: InstallationCoordinator) {
+        self.base = base
+    }
+
+    func release() {
+        resumed.signal()
+    }
+
+    func deactivate(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState {
+        let receipt = try base.deactivate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration)
+        published.fulfill()
+        // Bounded, so that a failure cannot hang.
+        _ = resumed.wait(timeout: .now() + 10)
+        return receipt
+    }
+
+    func delete(revisionID _: String, expectedSelectionGeneration _: UUID) throws -> InstallationState {
+        throw AutomationError.saveFailed
+    }
+
+    func state() throws -> InstallationState {
+        try base.state()
+    }
+
+    func batch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID, now: Date) throws -> InstallationState {
+        try base.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: now)
+    }
+
+    func importLocal(_ bytes: Data, operation: InstallationOperation, expectedSelectionGeneration: UUID) throws -> InstallationState {
+        try base.importLocal(bytes, operation: operation, expectedSelectionGeneration: expectedSelectionGeneration)
+    }
+
+    func activate(revisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval,
+                  captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    {
+        try base.activate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration,
+                          approval: approval, captureConsent: captureConsent)
+    }
+
+    func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID,
+                approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState
+    {
+        try base.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration,
+                        approval: approval, now: now, captureConsent: captureConsent)
     }
 }
 

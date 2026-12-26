@@ -30,6 +30,13 @@ final class HistoryRecoveryTests: XCTestCase {
     /// The status cannot be read for as long as this is set.
     private var isStatusUnavailable = false
 
+    /// Over defaults of its own, so that no test leaves a marker in the app's.
+    private func makeErasureLedger() -> HistoryErasureLedger {
+        let suite = "InterceptorTests.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        return HistoryErasureLedger(marker: HistoryErasureMarker(defaults: UserDefaults(suiteName: suite) ?? .standard))
+    }
+
     /// Returns once the first open has settled.
     private func makeStorage(reset: (@MainActor () throws -> Void)? = nil) async -> HistoryStorage {
         let storage = HistoryStorage(
@@ -38,7 +45,8 @@ final class HistoryRecoveryTests: XCTestCase {
                 let configuration = ModelConfiguration(isStoredInMemoryOnly: true, groupContainer: .none, cloudKitDatabase: .none)
                 return try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
             },
-            reset: reset ?? { [store] in
+            reset: { [store] _ in
+                if let reset { return try reset() }
                 store.onReset()
                 store.resets += 1
                 store.failsToOpen = false
@@ -46,6 +54,7 @@ final class HistoryRecoveryTests: XCTestCase {
             failures: failures.source,
             onPartialResetFailure: { [self] in partialFailures.append($0) },
             stopCapture: { [store] in store.stops += 1 },
+            erasures: makeErasureLedger(),
             checkVPNStatus: { [self] in
                 isStatusUnavailable ? .unavailable : await .status(vpn.source.current())
             },
@@ -143,9 +152,10 @@ final class HistoryRecoveryTests: XCTestCase {
         let gate = MainActorGate()
         let slow = HistoryStorage(
             open: { throw OpenFailure() },
-            reset: {},
+            reset: { _ in },
             failures: failures.source,
             stopCapture: {},
+            erasures: makeErasureLedger(),
             checkVPNStatus: {
                 await gate.wait()
                 return .status(.disconnected)

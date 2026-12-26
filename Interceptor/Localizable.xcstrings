@@ -7135,6 +7135,22 @@
         }
       }
     },
+    "SAVED_DATA_ERASURE_INCOMPLETE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An earlier deletion of saved data did not complete, so some of it may remain. Delete saved data again in Data Use & Consent to remove the rest."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前の保存データの削除が完了していないため、一部が残っている可能性があります。残りを削除するには、「データ利用と同意」で保存データをもう一度削除してください。"
+          }
+        }
+      }
+    },
     "HISTORY_DELETION_INTERRUPTED": {
       "localizations": {
         "en": {
