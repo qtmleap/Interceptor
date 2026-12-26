@@ -69,7 +69,8 @@ extension PluginExecutionDiagnosticsStore {
         /// A random value that no other clear has. `nil` only on disk, before one was established or from earlier versions;
         /// an outcome is never buffered under `nil`, which the files being lost would bring back.
         let clearEpoch: String?
-        /// When `clear` made it, see `Arrival.now()`. `nil` for an epoch no clear started. Not part of its identity.
+        /// When the epoch was started by a clear or established, see `Arrival.now()`. `nil` only on disk, from earlier
+        /// versions. Not part of its identity.
         var startedAt: UInt64?
 
         static func == (lhs: Self, rhs: Self) -> Bool {
@@ -84,7 +85,12 @@ extension PluginExecutionDiagnosticsStore {
         /// The next clear. The count starts over instead of overflowing: only the epoch has to be new.
         static func after(_ clearGeneration: Int) -> Self {
             let next = clearGeneration >= .max ? 1 : max(0, clearGeneration) + 1
-            return Self(clearGeneration: next, clearEpoch: UUID().uuidString, startedAt: Arrival.now())
+            return starting(next)
+        }
+
+        /// A new epoch, which starts now: taken when it is made, so that nothing that arrived before counts as later.
+        static func starting(_ clearGeneration: Int) -> Self {
+            Self(clearGeneration: clearGeneration, clearEpoch: UUID().uuidString, startedAt: Arrival.now())
         }
     }
 
@@ -92,7 +98,7 @@ extension PluginExecutionDiagnosticsStore {
     struct Arrival: Sendable {
         /// The latest clear seen by then, which another process may have followed with one of its own.
         let clear: ClearMarker?
-        let instant: UInt64
+        let arrivedAt: UInt64
 
         /// Nanoseconds of a clock that is the same for all processes, runs while the device sleeps and cannot be set.
         /// It starts again with the device.
@@ -101,12 +107,12 @@ extension PluginExecutionDiagnosticsStore {
         }
 
         /// Whether nothing was cleared between the arrival and now, when `current` is the latest clear. Either the same
-        /// clear was seen already, or the outcome arrived after `current` started. Where no start is known, only an
-        /// outcome that saw no clear at all is taken.
+        /// clear was seen already, or the outcome arrived once `current` had started. Where no start is known, that cannot
+        /// be told of an outcome that saw no clear or another one, and it is dropped: the files may have been lost since.
         func belongs(to current: ClearMarker) -> Bool {
-            if clear == current { return true }
-            guard let startedAt = current.startedAt else { return clear == nil }
-            return instant > startedAt
+            if let clear, clear == current { return true }
+            guard let startedAt = current.startedAt else { return false }
+            return arrivedAt >= startedAt
         }
     }
 
@@ -182,7 +188,7 @@ extension PluginExecutionDiagnosticsStore {
         guard isRecordingAllowed() else { return nil }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if marker == nil, !FileManager.default.fileExists(atPath: fileURL.path) {
-            let first = ClearMarker(clearGeneration: 0, clearEpoch: UUID().uuidString)
+            let first = ClearMarker.starting(0)
             if try createMarker(first, of: fileURL) { return first }
         }
         return try locked(fileURL, timeout: 0) { try establishEpoch(of: fileURL).clear }
@@ -194,7 +200,7 @@ extension PluginExecutionDiagnosticsStore {
     func establishEpoch(of fileURL: URL) throws -> Published {
         let found = try published(at: fileURL)
         guard found.clear.clearEpoch == nil else { return found }
-        let clear = ClearMarker(clearGeneration: found.clear.clearGeneration, clearEpoch: UUID().uuidString)
+        let clear = ClearMarker.starting(found.clear.clearGeneration)
         if !found.entries.isEmpty { try write(Envelope(clear: clear, entries: found.entries), to: fileURL) }
         if found.marker != nil {
             try writeMarker(clear, of: fileURL)

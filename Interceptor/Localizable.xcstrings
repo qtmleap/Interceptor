@@ -7119,6 +7119,22 @@
         }
       }
     },
+    "HISTORY_ERASURE_INCOMPLETE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An earlier deletion of the history did not complete, so some of it may remain. Delete the history again to remove the rest."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前の履歴の削除が完了していないため、一部が残っている可能性があります。残りを削除するには、もう一度履歴を削除してください。"
+          }
+        }
+      }
+    },
     "HISTORY_DELETION_INTERRUPTED": {
       "localizations": {
         "en": {

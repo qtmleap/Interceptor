@@ -84,7 +84,7 @@ final class CancelledReadTests: XCTestCase {
     }
 
     private func makeStore() -> PluginExecutionDiagnosticsStore {
-        PluginExecutionDiagnosticsStore(fileURL: directory.appending(path: "diagnostics.json"), flushDelay: 60)
+        PluginExecutionDiagnosticsStore(fileURL: directory.appending(path: "diagnostics.json"), flushDelay: 60).warmed()
     }
 
     func testCancellingADiagnosticsReadEndsItsWaitForTheLock() async throws {

@@ -4,7 +4,6 @@ import Mudmouth
 import os
 import SwiftData
 import SwiftyLogger
-import UIKit
 
 /// Erasing captured data, and following what the tunnel writes to the history.
 extension Tuberose {
@@ -133,61 +132,48 @@ extension Tuberose {
     }
 
     private func deleteHistory(from container: ModelContainer) async throws {
-        let (lockURL, lockTimeout, epochURL) = (historyLockURL, historyLockTimeout, historyEpochURL)
-        // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out.
-        let isExpired = OSAllocatedUnfairLock(initialState: false)
-        let backgroundTask = BackgroundTaskHandle(backgroundTasks, name: "HistoryDeletion") {
-            isExpired.withLock { $0 = true }
+        let (lockURL, lockTimeout, epochURL, save) = (historyLockURL, historyLockTimeout, historyEpochURL, historySave)
+        // iOS kills an app suspended while it holds the lock, so deletion ends between batches when time runs out, and
+        // the time is given back once the batch under way has let go of it.
+        let steps = ExpiringSteps()
+        let source = backgroundTasks
+        let backgroundTask = BackgroundTaskHandle(source, name: "HistoryDeletion") {
+            steps.expire()
+            steps.waitUntilIdle()
         }
+        // Sampled here, as the time left can only be asked on the main actor.
+        let remaining = OSAllocatedUnfairLock(initialState: source.remainingTime())
+        let sampler = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                let time = source.remainingTime()
+                remaining.withLock { $0 = time }
+            }
+        }
+        runningHistoryErasures += 1
+        erasureMarker.set()
         defer {
+            sampler.cancel()
             backgroundTask.endOnce()
+            runningHistoryErasures -= 1
             // Also after a failure, which may have deleted a part.
             historyDidChange()
         }
-        try await Task.detached(priority: .userInitiated) {
-            try HistoryEraser.deleteAll(
-                in: container, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL,
-                shouldStop: { isExpired.withLock { $0 } },
-            )
-        }.value
-        forgetProcessedRecords()
-    }
-}
-
-/// UIKit's background time; tests replace it.
-struct BackgroundTaskSource {
-    var begin: @MainActor (_ name: String, _ expiration: @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
-    var end: @MainActor (UIBackgroundTaskIdentifier) -> Void
-
-    static let live = BackgroundTaskSource(
-        begin: { UIApplication.shared.beginBackgroundTask(withName: $0, expirationHandler: $1) },
-        end: { UIApplication.shared.endBackgroundTask($0) },
-    )
-}
-
-/// A background task that is ended exactly once: inside its expiration handler, as UIKit requires, or when the work
-/// is done, whichever comes first.
-@MainActor
-final class BackgroundTaskHandle {
-    private let source: BackgroundTaskSource
-    private var identifier = UIBackgroundTaskIdentifier.invalid
-    private var isEndRequested = false
-
-    init(_ source: BackgroundTaskSource, name: String, onExpiration: @escaping @MainActor @Sendable () -> Void) {
-        self.source = source
-        identifier = source.begin(name) { [weak self] in
-            onExpiration()
-            self?.endOnce()
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try HistoryEraser.deleteAll(
+                    in: container, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL, save: save,
+                    shouldStop: { steps.isExpired }, steps: steps, remainingTime: { remaining.withLock { $0 } },
+                )
+            }.value
+        } catch {
+            // Also when another erasure completed meanwhile and removed the marker.
+            erasureMarker.set()
+            hasReportedIncompleteErasure = false
+            throw error
         }
-        // It may have expired before the identifier was known.
-        if isEndRequested { endOnce() }
-    }
-
-    func endOnce() {
-        isEndRequested = true
-        guard identifier != .invalid else { return }
-        source.end(identifier)
-        identifier = .invalid
+        erasureMarker.clear()
+        forgetProcessedRecords()
     }
 }
 

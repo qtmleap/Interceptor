@@ -22,8 +22,8 @@ extension PluginExecutionDiagnosticsStoreTests {
 
     /// A writer that still buffers an outcome from before a clear, and the store that cleared.
     private func makeStoresWithAStaleBuffer() throws -> (tunnel: PluginExecutionDiagnosticsStore, app: PluginExecutionDiagnosticsStore) {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         tunnel.record(subject("stale.example.com"), .executed)
         tunnel.waitForBufferedRecords()
         try app.clear()
@@ -87,7 +87,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testTheFirstRecordEstablishesAnEpochAndNeverReplacesIt() throws {
-        let first = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let first = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         first.record(subject("a.example.com"), .executed)
         first.waitForBufferedRecords()
 
@@ -138,7 +138,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testAClearCountsPastTheFileWhenTheMarkerIsDamaged() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         try store.clear()
         try store.clear()
         try Data("{".utf8).write(to: markerURL)
@@ -189,8 +189,8 @@ extension PluginExecutionDiagnosticsStoreTests {
     func testAnOutcomeFromBeforeAClearStaysErasedAfterBothFilesWereDamaged() throws {
         for clears in [1, 2] {
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
-            let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-            let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+            let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+            let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
             for _ in 0 ..< clears {
                 try app.clear()
             }
@@ -217,8 +217,8 @@ extension PluginExecutionDiagnosticsStoreTests {
 
     /// Outcomes of the same subject from both sides of such a clear are kept apart while buffered.
     func testOutcomesOfDifferentClearsAreNeverMerged() throws {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         try app.clear()
         tunnel.record(subject("a.example.com"), .failed)
         tunnel.waitForBufferedRecords()
@@ -233,7 +233,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testALostMarkerIsRestoredFromTheFileWithItsEpoch() throws {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         try tunnel.clear()
         let cleared = try XCTUnwrap(epoch(in: markerURL))
         try FileManager.default.removeItem(at: markerURL)
@@ -255,7 +255,7 @@ extension PluginExecutionDiagnosticsStoreTests {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try legacy.write(to: fileURL)
             if hasMarker { try Data(#"{"clearGeneration":2}"#.utf8).write(to: markerURL) }
-            let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+            let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
 
             XCTAssertEqual(try store.loadEntries().map(\.host), ["legacy.example.com"], "\(hasMarker)")
             store.record(subject("new.example.com"), .executed)

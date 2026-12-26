@@ -12,6 +12,8 @@ enum HistoryEraser {
     /// Seconds the lock is left free between two transactions. A waiting writer only looks for a free lock every 10 ms,
     /// so it would miss a release that is taken back at once.
     static let interBatchPause: TimeInterval = 0.02
+    /// Seconds of background time below which no further transaction is begun.
+    static let backgroundTimeMargin: TimeInterval = 5
 
     /// Stopped on request between two batches. The batches before it stay deleted.
     struct Interrupted: LocalizedError {
@@ -25,17 +27,20 @@ enum HistoryEraser {
     /// looked up, and nothing is deleted when it cannot.
     /// `shouldStop` is asked before every batch, around the pause before it, while waiting for its lock and again once it
     /// is held; `Interrupted` is thrown when it says so. Throws `SharedStoreLockError.lockTimeout` when another holder
-    /// keeps the lock for `lockTimeout` seconds. `lockURL`, `epochURL`, `save` and `afterBatch` exist for tests.
+    /// keeps the lock for `lockTimeout` seconds. No transaction is begun, and `Interrupted` is thrown, once
+    /// `remainingTime` is below `backgroundTimeMargin`. Each one, from its wait for the lock on, is one of `steps`.
+    /// `lockURL`, `epochURL`, `save` and `afterBatch` exist for tests.
     static func deleteAll(
         in container: ModelContainer, batchSize: Int = batchSize, lockURL: URL? = nil,
         lockTimeout: TimeInterval = lockTimeout, epochURL: URL? = nil,
         save: @escaping (ModelContext) throws -> Void = { try $0.save() },
-        shouldStop: @escaping () -> Bool = { false }, interBatchPause: TimeInterval = interBatchPause,
-        afterBatch: () throws -> Void = {},
+        shouldStop: @escaping () -> Bool = { false }, steps: ExpiringSteps? = nil,
+        remainingTime: @escaping () -> TimeInterval = { .greatestFiniteMagnitude },
+        interBatchPause: TimeInterval = interBatchPause, afterBatch: () throws -> Void = {},
     ) throws {
         let store = Store(
             container: container, lockURL: lockURL, lockTimeout: lockTimeout, interBatchPause: interBatchPause,
-            save: save, shouldStop: shouldStop,
+            save: save, shouldStop: shouldStop, steps: steps, remainingTime: remainingTime,
         )
         // IDs rather than a count or a date: the tunnel inserts and prunes meanwhile, and its clock may be wrong.
         let ids = try store.transaction { context in
@@ -104,11 +109,14 @@ enum HistoryEraser {
         private let interBatchPause: TimeInterval
         private let save: (ModelContext) throws -> Void
         private let shouldStop: () -> Bool
+        private let steps: ExpiringSteps?
+        private let remainingTime: () -> TimeInterval
         private var hasHeldLock = false
 
         init(
             container: ModelContainer, lockURL: URL?, lockTimeout: TimeInterval, interBatchPause: TimeInterval,
-            save: @escaping (ModelContext) throws -> Void, shouldStop: @escaping () -> Bool,
+            save: @escaping (ModelContext) throws -> Void, shouldStop: @escaping () -> Bool, steps: ExpiringSteps?,
+            remainingTime: @escaping () -> TimeInterval,
         ) {
             self.container = container
             self.lockURL = lockURL
@@ -116,17 +124,26 @@ enum HistoryEraser {
             self.interBatchPause = interBatchPause
             self.save = save
             self.shouldStop = shouldStop
+            self.steps = steps
+            self.remainingTime = remainingTime
+        }
+
+        private var isOutOfTime: Bool {
+            shouldStop() || remainingTime() < HistoryEraser.backgroundTimeMargin
         }
 
         /// Runs `body` in a fresh context and saves it while holding the shared store lock.
         func transaction<T>(_ body: (ModelContext) throws -> T) throws -> T {
-            guard !shouldStop() else { throw Interrupted() }
+            guard !isOutOfTime else { throw Interrupted() }
             // Outside the lock, and before every transaction but the first, so that no two are held back to back.
             if hasHeldLock, interBatchPause > 0 {
                 Thread.sleep(forTimeInterval: interBatchPause)
-                guard !shouldStop() else { throw Interrupted() }
+                guard !isOutOfTime else { throw Interrupted() }
             }
             hasHeldLock = true
+            // From here on the lock may be held, so an expiration waits until this returns.
+            guard steps?.enter() != false else { throw Interrupted() }
+            defer { steps?.leave() }
             do {
                 return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldStop) {
                     // The wait for the lock may have outlasted the time there was.

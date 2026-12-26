@@ -152,6 +152,11 @@ public final class Tuberose: ObservableObject {
     var historyLockTimeout = HistoryEraser.lockTimeout
     /// Tests expire the background time of a deletion.
     var backgroundTasks = BackgroundTaskSource.live
+    /// Tests hold a batch of a deletion while it has the lock.
+    var historySave: @Sendable (ModelContext) throws -> Void = { try $0.save() }
+    let erasureMarker: HistoryErasureMarker
+    var runningHistoryErasures = 0
+    var hasReportedIncompleteErasure = false
     var historyObservation: AnyCancellable?
     let pendingRevocations: PendingRevocationStore
     let tokenKeychain: TokenKeychainWorker
@@ -209,6 +214,7 @@ public final class Tuberose: ObservableObject {
         self.store = store ?? SSLProxyingListStore()
         tokenKeychain = TokenKeychainWorker(storage: storage)
         self.consentStore = consentStore
+        erasureMarker = HistoryErasureMarker(defaults: preferences)
         self.pendingRevocations = pendingRevocations
         self.mudmouth = mudmouth ?? .default
         self.diagnostics = diagnostics
@@ -226,6 +232,7 @@ public final class Tuberose: ObservableObject {
             loadStoredTokensSoon()
         }
         guard observeLifecycle else { return }
+        reportIncompleteErasure()
         reloadRecordingError()
         observeHistoryChanges()
         isExpectingCapture = vpnStatus.isCaptureRunning

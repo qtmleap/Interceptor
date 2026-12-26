@@ -56,6 +56,8 @@ final class HistoryStorage {
     private let failures: CaptureFailureSource
     /// Tells the app that a reset opened an empty store but could not erase everything.
     private let onPartialResetFailure: @MainActor (String) -> Void
+    /// The store was reset, which leaves nothing of an earlier erasure that was cut short.
+    private let onErased: @MainActor () -> Void
     private let stopCapture: @MainActor () -> Void
     private let checkVPNStatus: @MainActor () async -> VPNStatusQueryResult
     private let waiter: VPNStopWaiter
@@ -76,6 +78,7 @@ final class HistoryStorage {
         onPartialResetFailure: @escaping @MainActor (String) -> Void = { Tuberose.default.pendingDataErasureError = $0 },
         // Through `Tuberose`, so a requested stop is not reported as a dropped tunnel.
         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
+        onErased: @escaping @MainActor () -> Void = { HistoryErasureMarker().clear() },
         checkVPNStatus: @escaping @MainActor () async -> VPNStatusQueryResult = { await Mudmouth.default.queryVPNStatus() },
         waiter: VPNStopWaiter = VPNStopWaiter(),
     ) {
@@ -84,6 +87,7 @@ final class HistoryStorage {
         self.failures = failures
         self.onPartialResetFailure = onPartialResetFailure
         self.stopCapture = stopCapture
+        self.onErased = onErased
         self.checkVPNStatus = checkVPNStatus
         self.waiter = waiter
         opening = Task { await self.open() }
@@ -163,6 +167,7 @@ final class HistoryStorage {
             state = .failed
             return .failed
         }
+        onErased()
         // The store is gone by now, so failing to clear these is reported without keeping the new one closed.
         var failureLogError: (any Error)?
         do { try await failures.clearAsync() } catch { failureLogError = error }

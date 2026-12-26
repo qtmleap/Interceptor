@@ -271,6 +271,9 @@ final class SharedStorageRecoveryTests: XCTestCase {
 
         container.url = activationURL
         XCTAssertTrue(store.entries().isEmpty, "What was recorded without the container is dropped")
+        // The first one has the clear established, and is dropped: it cannot be told from one a lost clear erased.
+        store.record(subject, .executed)
+        store.waitForBufferedRecords()
         store.record(subject, .failed)
         XCTAssertEqual(store.entries().map(\.lastOutcome), [.failed])
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))

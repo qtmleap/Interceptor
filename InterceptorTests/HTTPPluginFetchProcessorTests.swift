@@ -317,7 +317,7 @@ extension HTTPPluginFetchProcessorTests {
     private func diagnosticsStore() -> PluginExecutionDiagnosticsStore {
         let url = URL.temporaryDirectory.appending(path: "FetchDiagnostics-\(UUID().uuidString)/diagnostics.json")
         addTeardownBlock { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        return PluginExecutionDiagnosticsStore(fileURL: url, flushDelay: 60)
+        return PluginExecutionDiagnosticsStore(fileURL: url, flushDelay: 60).warmed()
     }
 
     func testASuccessAfterAFailureUpdatesTheRevisionsLastOutcome() async throws {

@@ -69,6 +69,8 @@ final class AutomationController {
     /// Taken with the intent and retained for the pending entry's lifetime, after its in-flight attempt has finished.
     @ObservationIgnored private var pendingRevocationReceipts: [String: UInt64] = [:]
     private let backgroundTasks: BackgroundTaskSource
+    /// The presentation is still to be read after a change whose background time ran out.
+    @ObservationIgnored var isCatalogRefreshDeferred = false
 
     init(store: any AutomationStoring, client: any RepositoryFetching, executor: any ScriptRunning,
          clock: @escaping @Sendable () -> Date = { Date() }, defaultRepository: DefaultRepository? = nil,
@@ -272,7 +274,8 @@ final class AutomationController {
         guard installationAvailable, let coordinator = installationCoordinator else { throw InstallationError.activationUnavailable }
         let worker = Task.detached(priority: .userInitiated) {
             if honorCancellation { try Task.checkCancellation() }
-            return try body(coordinator)
+            guard let expiration else { return try body(coordinator) }
+            return try expiration.step { try body(coordinator) }
         }
         expiration?.onExpiration { worker.cancel() }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: {
@@ -325,6 +328,7 @@ final class AutomationController {
 
     /// Run again on each return to the app; Auto Connect and plugins stay blocked until it succeeds.
     func retryPendingRevocations() async {
+        await runDeferredCatalogRefresh()
         guard needsRevocationReconciliation else { return }
         // The grants to revoke must be known first.
         if hasUnknownRevocations, activationSnapshot == nil {
@@ -436,14 +440,14 @@ final class AutomationController {
                 }
             }
             background.end()
-            await refreshCatalog()
+            await refreshCatalog(after: expiration)
             return receipt // No cancellation check after confirmed publication.
         } catch {
             // The permits stay closed meanwhile, also after a failure that followed a publication that took effect.
             onFailure(error)
             permits?.endGrantPublication(unended.withLock { $0 })
             background.end()
-            await refreshCatalog()
+            await refreshCatalog(after: expiration)
             throw error
         }
     }
@@ -548,22 +552,20 @@ final class AutomationController {
         await prunePackageCatalog()
     }
 
-    /// A revision that may be granted is revoked for as long as its deletion is not confirmed, as in
-    /// `revokeActivation`: listed before anything is awaited, and kept listed by a failure.
+    /// A revision that can be granted is revoked for as long as its deletion is not confirmed, as in
+    /// `revokeActivation`: listed before anything is awaited, and kept listed by a failure. Also one that reads as
+    /// disabled, as another window may enable it before the deletion gets the lock.
     private func deleteSelection(id: String) async {
         let attempt = nextRevocationIntentReceipt()
         deletionAttempts[id] = attempt
         defer { if deletionAttempts[id] == attempt { deletionAttempts.removeValue(forKey: id) } }
-        var ownedPendingReceipt = pendingRevocationReceipts[id]
-        var isListed = false
-        func listRevocation() {
-            isListed = true
-            ownedPendingReceipt = attempt
+        // Only a known v1 revision can never be granted. An unknown one counts as one that can.
+        let isListed = scripts.first { $0.id == id }?.package.manifest.schemaVersion != 1
+        let ownedPendingReceipt = isListed ? attempt : pendingRevocationReceipts[id]
+        if isListed {
             pendingRevocationReceipts[id] = attempt
             try? pendingRevocationStore?.insert(id)
         }
-        // A grant state that is not known counts as granted.
-        if activationSnapshot?.contains(revisionID: id) ?? true { listRevocation() }
         let background = beginGrantBackgroundTask()
         defer { background.end() }
         var isRecorded = false
@@ -583,11 +585,9 @@ final class AutomationController {
             recordFailure(error)
             if deletionAttempts[id] == attempt { actionError = error }
             background.end()
-            await refreshCatalog()
+            await refreshCatalog(after: background.expiration)
             return
         }
-        // Granted since the last read.
-        if !isListed, current.activation.contains(revisionID: id) { listRevocation() }
         do {
             _ = try await performInstallationMutation(background: background, onFailure: recordFailure) {
                 try $0.delete(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
@@ -614,7 +614,8 @@ final class AutomationController {
                 guard await refreshActivationProjection() else { return }
                 guard pendingRevocations.contains(id) else { continue }
                 if installationState?.installed.contains(where: { $0.id == id }) == true {
-                    guard await revokeActivation(id: id) else { return }
+                    // Out of background time, reading for the next one would take the locks without it.
+                    guard await revokeActivation(id: id), !isCatalogRefreshDeferred else { return }
                 } else { clearPendingRevocation(id) }
             }
             if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
@@ -764,7 +765,7 @@ final class AutomationController {
             } catch {
                 recordFailure(error) // The read failed, before any publication began.
                 background.end()
-                await refreshCatalog()
+                await refreshCatalog(after: expiration)
                 return false
             }
             do {

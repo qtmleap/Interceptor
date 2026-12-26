@@ -9,6 +9,7 @@ extension Tuberose {
         foregroundSession += 1
         let previous = autoConnectTask
         previous?.cancel()
+        reportIncompleteErasure()
         guard isConsentGranted else { return }
         // Capture remains useful when notification permission is denied or no notification is tapped.
         scheduleTokenRefresh()

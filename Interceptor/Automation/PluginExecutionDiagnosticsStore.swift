@@ -49,6 +49,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         let subject: PluginDiagnosticSubject
     }
 
+    /// What `record` leaves for `queue` to take in.
+    private let ingress = PluginDiagnosticsIngress()
     // Both are confined to `queue`. Outcomes not yet written.
     private var pending: [Buffered: PluginDiagnosticEntry] = [:]
     private var isFlushScheduled = false
@@ -149,6 +151,8 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// Confined to `queue`.
     private func erase(lockTimeout: TimeInterval) throws {
+        // What still waits arrived before this clear, so it goes with the rest.
+        ingress.discardWaiting()
         discardPending()
         let storage = resolveStorage()
         // Reporting success here would claim a deletion that never happened.
@@ -177,33 +181,57 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
     /// submitted before a `clear` stays erased however late the queue gets to it: it is taken only under the clear known
     /// here, or under one that started before it arrived. Nothing is recorded while the marker is damaged, or while
     /// recording is not allowed: asked here as well as at publication, which cannot tell an outcome from before consent
-    /// was granted again.
+    /// was granted again. Dropped while `PluginDiagnosticsIngress.capacity` earlier ones are still waiting.
     func record(_ subject: PluginDiagnosticSubject, _ outcome: PluginExecutionOutcome, at date: Date = .now) {
         guard isRecordingAllowed() else { return }
-        let arrival = Arrival(clear: knownClear.withLock { $0 }, instant: Arrival.now())
+        let arrival = Arrival(clear: knownClear.withLock { $0 }, arrivedAt: Arrival.now())
+        let submission = PluginDiagnosticsIngress.Submission(subject: subject, outcome: outcome, date: date, arrival: arrival)
+        if ingress.submit(submission) { startDrainWorker() }
+    }
+
+    /// How many outcomes `record` accepted that are not taken in yet. Tests only.
+    var pendingSubmissionCount: Int {
+        ingress.count
+    }
+
+    private func startDrainWorker() {
         queue.async { [self] in
-            guard let clear = readRecordingClear(), arrival.belongs(to: clear) else { return }
-            let subject = PluginDiagnosticSubject(
-                host: String(subject.host.prefix(253)),
-                pluginID: subject.pluginID.map(Self.key(forRevision:)),
-            )
-            let entry = PluginDiagnosticEntry(
-                host: subject.host, pluginID: subject.pluginID,
-                counts: [outcome.rawValue: 1], lastAt: date, lastOutcome: outcome,
-            )
-            let key = Buffered(clear: clear, subject: subject)
-            if pending[key] != nil {
-                pending[key]?.merge(entry)
-            } else {
-                if pending.count >= Self.maxEntries,
-                   let oldest = pending.min(by: { $0.value.lastAt < $1.value.lastAt })
-                {
-                    pending[oldest.key] = nil
-                }
-                pending[key] = entry
-            }
-            scheduleFlush(after: flushDelay)
+            drain()
+            // Behind whatever was queued meanwhile, so that a steady stream does not keep a clear or a read waiting.
+            if !ingress.retireWorker() { startDrainWorker() }
         }
+    }
+
+    /// Takes in what is waiting now; what arrives meanwhile is left for the worker. Confined to `queue`.
+    private func drain() {
+        for _ in 0 ..< ingress.count {
+            guard let submission = ingress.take() else { return }
+            buffer(submission)
+            ingress.finishTaken()
+        }
+    }
+
+    /// Confined to `queue`.
+    private func buffer(_ submission: PluginDiagnosticsIngress.Submission) {
+        guard let clear = readRecordingClear(), submission.arrival.belongs(to: clear) else { return }
+        let subject = PluginDiagnosticSubject(
+            host: String(submission.subject.host.prefix(253)),
+            pluginID: submission.subject.pluginID.map(Self.key(forRevision:)),
+        )
+        let entry = PluginDiagnosticEntry(
+            host: subject.host, pluginID: subject.pluginID,
+            counts: [submission.outcome.rawValue: 1], lastAt: submission.date, lastOutcome: submission.outcome,
+        )
+        let key = Buffered(clear: clear, subject: subject)
+        if pending[key] != nil {
+            pending[key]?.merge(entry)
+        } else {
+            if pending.count >= Self.maxEntries, let oldest = pending.min(by: { $0.value.lastAt < $1.value.lastAt }) {
+                pending[oldest.key] = nil
+            }
+            pending[key] = entry
+        }
+        scheduleFlush(after: flushDelay)
     }
 
     /// Confined to `queue`.
@@ -216,12 +244,15 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
 
     /// Returns once earlier `record` calls are buffered, without writing them. Tests only.
     func waitForBufferedRecords() {
-        queue.sync {}
+        queue.sync { drain() }
     }
 
     /// Writes anything still buffered before returning.
     func flush() {
-        queue.sync { write() }
+        queue.sync {
+            drain()
+            write()
+        }
     }
 
     /// `flush` for a process being stopped. Returns within `timeout`, however long the queue or the files are stuck. The
@@ -231,6 +262,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         flushDeadline.withLock { $0 = (id, .now + timeout) }
         let finished = DispatchSemaphore(value: 0)
         queue.async(qos: .userInitiated, flags: .enforceQoS) { [self] in
+            drain()
             write()
             // A later flush has its own deadline by now, which stays.
             flushDeadline.withLock { if $0?.id == id { $0 = nil } }
@@ -253,6 +285,7 @@ final class PluginExecutionDiagnosticsStore: @unchecked Sendable {
         try withUnsafeCurrentTask { task in
             let isCancelled = { shouldCancel?() == true || task?.isCancelled == true }
             return try queue.sync {
+                drain()
                 write(shouldCancel: isCancelled)
                 let storage = resolveStorage()
                 guard storage != .unavailable else { throw PluginExecutionDiagnosticsError.storageUnavailable }

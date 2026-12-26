@@ -183,7 +183,7 @@ final class TuberoseFixture {
     let diagnostics = PluginExecutionDiagnosticsStore(
         fileURL: URL.temporaryDirectory.appending(path: "diagnostics-\(UUID().uuidString)/diagnostics.json"),
         flushDelay: 60,
-    )
+    ).warmed()
     let vpn = FakeVPN()
     /// Stands in for the failures the tunnel keeps in the App Group.
     let failures = FakeFailures()

@@ -33,7 +33,7 @@ final class OffMainErasureTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         return PluginExecutionDiagnosticsStore(
             fileURL: directory.appending(path: "diagnostics.json"), flushDelay: 60, lockTimeout: lockTimeout,
-        )
+        ).warmed()
     }
 
     private let subject = PluginDiagnosticSubject(host: "a.example.com", pluginID: nil)

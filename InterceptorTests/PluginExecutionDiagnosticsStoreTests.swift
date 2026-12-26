@@ -11,6 +11,15 @@ import Mudmouth
 import os
 import XCTest
 
+extension PluginExecutionDiagnosticsStore {
+    /// Once it has read the latest clear, as a store that has been running for a moment has. An outcome recorded before
+    /// that cannot be told from one a lost clear erased, and is dropped.
+    func warmed() -> Self {
+        waitForBufferedRecords()
+        return self
+    }
+}
+
 final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     var fileURL: URL!
 
@@ -28,12 +37,12 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
 
     func testAggregatesPerHostAndPluginAcrossInstances() throws {
         let start = Date(timeIntervalSince1970: 1_750_000_000)
-        let first = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let first = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         first.record(subject("a.example.com"), .executed, at: start)
         first.record(subject("a.example.com"), .executed, at: start.addingTimeInterval(1))
         first.record(subject("a.example.com", "plugin|1"), .failed, at: start)
         first.flush()
-        let second = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let second = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         second.record(subject("a.example.com"), .timedOut, at: start.addingTimeInterval(2))
 
         let entries = second.entries()
@@ -48,10 +57,12 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testEntryCountAndNameLengthAreBounded() {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         let start = Date(timeIntervalSince1970: 1_750_000_000)
         for index in 0 ..< PluginExecutionDiagnosticsStore.maxEntries + 20 {
             store.record(subject("h\(index).example.com"), .failed, at: start.addingTimeInterval(Double(index)))
+            // No more than the ingress holds are submitted at once.
+            store.waitForBufferedRecords()
         }
         store.flush()
         store.record(subject(String(repeating: "x", count: 1_000)), .failed, at: start.addingTimeInterval(1_000))
@@ -64,12 +75,12 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testPersistedFileHoldsOnlyAggregates() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         store.record(subject("a.example.com", "plugin|1"), .rejectedBusy)
         store.flush()
 
         let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-        XCTAssertEqual(Set(envelope.keys), ["clearGeneration", "clearEpoch", "entries"])
+        XCTAssertEqual(Set(envelope.keys), ["clearGeneration", "clearEpoch", "clearStartedAt", "entries"])
         let persisted = try XCTUnwrap(envelope["entries"] as? [[String: Any]])
 
         XCTAssertEqual(persisted.count, 1)
@@ -106,7 +117,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         let first = prefix + String(repeating: "a", count: 64)
         let second = prefix + String(repeating: "b", count: 64)
         XCTAssertGreaterThan(first.count, 128)
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         store.record(subject("a.example.com", first), .executed)
         store.record(subject("a.example.com", second), .failed)
 
@@ -118,8 +129,8 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testClearAlsoDiscardsWhatAnotherWriterStillBuffers() throws {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         let start = Date(timeIntervalSince1970: 1_750_000_000)
         tunnel.record(subject("written.example.com"), .executed, at: start)
         tunnel.flush()
@@ -135,8 +146,8 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testSameSubjectEventsSpanningAClearKeepOnlyTheLaterOnes() throws {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         // Stamped ahead of the clear, as by a clock that was set back later: comparing dates would keep it.
         tunnel.record(subject("a.example.com"), .failed, at: .now.addingTimeInterval(3_600))
         tunnel.waitForBufferedRecords()
@@ -155,7 +166,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     func testAnEventSubmittedBeforeAClearIsErasedEvenWhenItIsProcessedAfterwards() throws {
         let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStoreTests")
         let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, queue: queue)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         queue.suspend()
         tunnel.record(subject("a.example.com"), .failed)
         let cleared = Result { try app.clear() }
@@ -169,8 +180,8 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
 
     /// Both stores are stopped at the lock another process would hold, so the clear and the publication overlap.
     func testAClearAndAnOverlappingPublicationNeverRepublishWhatWasCleared() throws {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         tunnel.record(subject("written.example.com"), .executed)
         tunnel.flush()
         tunnel.record(subject("buffered.example.com"), .executed)
@@ -193,8 +204,8 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
 
     /// As left by a publication that was prepared before the clear and reached the disk after it.
     func testAPublicationFromBeforeAClearIsNeitherReadNorMerged() throws {
-        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
-        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let tunnel = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
+        let app = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         tunnel.record(subject("old.example.com"), .executed)
         tunnel.flush()
         let stale = try Data(contentsOf: fileURL)
@@ -212,7 +223,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         let legacy = try JSONEncoder().encode([entry("legacy.example.com", nil, at: 10)])
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try legacy.write(to: fileURL)
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
 
         XCTAssertEqual(store.entries().map(\.host), ["legacy.example.com"])
         try store.clear()
@@ -243,7 +254,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testADisabledStoreKeepsNothingAndErasesNothing() {
-        let store = PluginExecutionDiagnosticsStore(storage: .disabled, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(storage: .disabled, flushDelay: 60).warmed()
         store.record(subject("a.example.com"), .executed)
 
         XCTAssertNoThrow(try store.clear())
@@ -272,7 +283,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
         let isAllowed = OSAllocatedUnfairLock(initialState: true)
         let store = PluginExecutionDiagnosticsStore(
             fileURL: fileURL, flushDelay: 60, isRecordingAllowed: { isAllowed.withLock { $0 } },
-        )
+        ).warmed()
         try store.clear()
         XCTAssertTrue(FileManager.default.fileExists(atPath: PluginExecutionDiagnosticsStore.markerURL(of: fileURL).path))
 
@@ -287,7 +298,7 @@ final class PluginExecutionDiagnosticsStoreTests: XCTestCase {
     }
 
     func testNothingIsWrittenWhileRecordingIsNotAllowed() {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, isRecordingAllowed: { false })
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, isRecordingAllowed: { false }).warmed()
         store.record(subject("a.example.com"), .executed)
         XCTAssertTrue(store.entries().isEmpty)
     }

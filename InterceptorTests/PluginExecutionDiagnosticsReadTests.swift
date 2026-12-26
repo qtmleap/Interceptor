@@ -32,7 +32,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testOutcomesStayBufferedUntilAPublicationSucceeds() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, lockTimeout: 0.2)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, lockTimeout: 0.2).warmed()
         store.record(subject("a.example.com"), .executed)
         store.waitForBufferedRecords()
         let release = try holdReleasableLock(of: store)
@@ -49,7 +49,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testOutcomesSurviveAWriteThatFailsUnderTheLock() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         store.record(subject("a.example.com"), .executed)
         store.flush()
         store.record(subject("b.example.com"), .executed)
@@ -70,7 +70,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testAPublicationNeverReplacesAFileItCannotRead() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         store.record(subject("published.example.com"), .executed)
         store.flush()
         let published = try Data(contentsOf: fileURL)
@@ -101,7 +101,7 @@ extension PluginExecutionDiagnosticsStoreTests {
 
     func testAFailedPublicationIsRetriedWithoutAnotherRecord() throws {
         // Retried 0.4, 0.8 and 1.6 seconds after the failures before.
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 0.2, lockTimeout: 0.1)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 0.2, lockTimeout: 0.1).warmed()
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let release = try holdReleasableLock(of: store)
         store.record(subject("a.example.com"), .executed)
@@ -115,7 +115,7 @@ extension PluginExecutionDiagnosticsStoreTests {
 
     /// A stop cannot wait out the lock, not even behind a publication that is already waiting for it.
     func testAFlushWithATimeoutCutsShortAQueuedPublicationsWaitForTheLock() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 0.05)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 0.05).warmed()
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let release = try holdReleasableLock(of: store)
         store.record(subject("a.example.com"), .executed)
@@ -145,7 +145,7 @@ extension PluginExecutionDiagnosticsStoreTests {
             let isAllowed = consent.withLock { $0 }
             if isWatched.withLock({ $0 }) { asked.signal() }
             return isAllowed
-        })
+        }).warmed()
         store.record(subject("a.example.com"), .executed)
         store.waitForBufferedRecords()
         let release = try holdReleasableLock(of: store)
@@ -172,7 +172,7 @@ extension PluginExecutionDiagnosticsStoreTests {
 
     func testAFlushWithATimeoutReturnsWhileTheQueueIsStalled() throws {
         let queue = DispatchQueue(label: "PluginExecutionDiagnosticsStoreTests.stalled")
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, queue: queue)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, queue: queue).warmed()
         store.record(subject("a.example.com"), .executed)
         store.waitForBufferedRecords()
         let stall = DispatchSemaphore(value: 0)
@@ -191,7 +191,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testAFlushWithATimeoutReturnsWhileTheFilesystemIsSlow() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
         let stall = DispatchSemaphore(value: 0)
         defer { stall.signal() }
         // Only the first publication is slow: it takes 2 seconds under the lock.
@@ -231,7 +231,7 @@ extension PluginExecutionDiagnosticsStoreTests {
     }
 
     func testALockTimeoutThrowsRatherThanReadAsEmpty() throws {
-        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, lockTimeout: 0.2)
+        let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60, lockTimeout: 0.2).warmed()
         store.record(subject("a.example.com"), .executed)
         store.flush()
         try holdLock(at: XCTUnwrap(store.lockURL))
@@ -248,7 +248,7 @@ extension PluginExecutionDiagnosticsStoreTests {
         for (name, damage) in damages {
             for hasMarker in [true, false] {
                 try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
-                let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60)
+                let store = PluginExecutionDiagnosticsStore(fileURL: fileURL, flushDelay: 60).warmed()
                 try store.clear()
                 if !hasMarker { try FileManager.default.removeItem(at: marker) }
                 try damage.write(to: fileURL)
@@ -256,7 +256,9 @@ extension PluginExecutionDiagnosticsStoreTests {
                 XCTAssertThrowsError(try store.loadEntries(), "\(name) \(hasMarker)") {
                     XCTAssertEqual($0 as? PluginExecutionDiagnosticsError, .damagedFile, "\(name) \(hasMarker)")
                 }
-                // A publication still replaces it.
+                // A publication still replaces it. Without the marker, the first one only has a new epoch started.
+                store.record(subject("later.example.com"), .executed)
+                store.waitForBufferedRecords()
                 store.record(subject("later.example.com"), .executed)
                 XCTAssertEqual(try store.loadEntries().map(\.host), ["later.example.com"], "\(name) \(hasMarker)")
             }
