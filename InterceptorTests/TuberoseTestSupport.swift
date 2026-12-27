@@ -320,6 +320,43 @@ final class TuberoseFixture {
     }
 }
 
+/// Single looks for assertions, each a read of its own. The app takes one `snapshot` per decision instead.
+extension TokenDeletionJournal {
+    var entries: Entries {
+        if case let .loaded(entries) = load() { entries } else { .damaged }
+    }
+}
+
+extension TokenDeletionLedger {
+    var deletionDates: [String: Date] {
+        (try? snapshot().deletionDates) ?? [:]
+    }
+
+    var pendingDeletions: Set<String> {
+        (try? snapshot().pendingDeletions) ?? Set(Tuberose.tokenHosts)
+    }
+
+    var excludedRecordIDs: [String: [String]] {
+        (try? snapshot().excludedRecordIDs) ?? [:]
+    }
+
+    var deletedDigests: [String: [String]] {
+        (try? snapshot().deletedDigests) ?? [:]
+    }
+
+    func excludedRecordIDs(forHost host: String) -> [String]? {
+        excludedRecordIDs[host]
+    }
+
+    func generation(forHost host: String) -> Int {
+        (try? snapshot().generation(forHost: host)) ?? 0
+    }
+
+    func isDeleted(_ token: AccessToken, forHost host: String) -> Bool {
+        (try? snapshot().isDeleted(token, forHost: host)) == true
+    }
+}
+
 extension XCTestCase {
     /// Another open of the lock file excludes the app just as another process does. Held until the test ends.
     func holdLock(at url: URL) throws {

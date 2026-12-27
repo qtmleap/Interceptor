@@ -19,6 +19,16 @@ struct TokenDeletionJournal: Sendable {
         var provisionalDigests: [String: [String]] = [:]
     }
 
+    /// What one read of the journal found.
+    enum LoadResult: Sendable {
+        /// Empty when there is no file yet.
+        case loaded(Entries)
+        /// Read, but no journal can be made of it.
+        case damaged
+        /// Not read, so nothing is known of it, and it may well be sound.
+        case unavailable(any Error)
+    }
+
     static let shared = TokenDeletionJournal(url: .applicationSupportDirectory.appending(path: "token-deletions.plist"))
 
     let url: URL
@@ -30,44 +40,46 @@ struct TokenDeletionJournal: Sendable {
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    /// One that is there but cannot be read counts every token host as being deleted, so that none is restored before the
-    /// Keychain was asked.
-    var entries: Entries {
+    /// Reading the file and decoding it fail apart. What a decoder throws for a damaged file is not only `DecodingError`,
+    /// so any error of it means that the file is damaged.
+    func load() -> LoadResult {
+        let data: Data
         do {
-            return try load()
+            data = try read(url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .loaded(Entries())
         } catch {
             SwiftyLogger.error("Failed to read the token deletions: \(error)")
-            return .unreadable
+            return .unavailable(error)
+        }
+        do {
+            return try .loaded(PropertyListDecoder().decode(Entries.self, from: data))
+        } catch {
+            SwiftyLogger.error("The token deletions are damaged: \(error)")
+            return .damaged
         }
     }
 
     /// Only for the operations of `TokenKeychainWorker`, so that no write is lost to another. A damaged file is started
-    /// over; one that only could not be read now is left as it is, and this throws.
-    func update(_ change: (inout Entries) -> Void) throws {
+    /// over; one that only could not be read now is left as it is, and this throws. Returns what was written.
+    @discardableResult
+    func update(_ change: (inout Entries) -> Void) throws -> Entries {
         var entries: Entries
-        do {
-            entries = try load()
-        } catch let error as DecodingError {
-            SwiftyLogger.error("Starting the damaged token deletions over: \(error)")
-            entries = .unreadable
+        switch load() {
+            case let .loaded(found): entries = found
+            case .damaged: entries = .damaged
+            case let .unavailable(error): throw error
         }
         change(&entries)
         try write(PropertyListEncoder().encode(entries), url)
-    }
-
-    /// Empty when there is no file yet.
-    private func load() throws -> Entries {
-        do {
-            return try PropertyListDecoder().decode(Entries.self, from: read(url))
-        } catch CocoaError.fileReadNoSuchFile {
-            return Entries()
-        }
+        return entries
     }
 }
 
 extension TokenDeletionJournal.Entries {
-    /// What stands for a file that is there but cannot be read.
-    static var unreadable: Self {
+    /// What stands for a damaged file: every token host counts as being deleted, so that none is restored before the
+    /// Keychain was asked.
+    static var damaged: Self {
         Self(pending: Set(Tuberose.tokenHosts))
     }
 

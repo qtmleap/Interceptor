@@ -10,15 +10,19 @@ struct StoredTokenRead: Sendable {
     /// Synced by an old version, for hosts with no token on this device and none deleted here.
     var legacy: [String: AccessToken] = [:]
     var unreadable: Set<String> = []
+    /// What was deleted could not be read, so no synced copy was looked for.
+    var isDeletionUnknown = false
 
-    /// An unreadable item is not a missing one, and is not to be replaced with older synced data.
-    init(hosts: [String], deleted: Set<String>, from storage: any TokenStorage) {
+    /// An unreadable item is not a missing one, and is not to be replaced with older synced data. `deleted` is `nil` when
+    /// it is not known.
+    init(hosts: [String], deleted: Set<String>?, from storage: any TokenStorage) {
         self.hosts = hosts
+        isDeletionUnknown = deleted == nil
         for host in hosts {
             do {
                 if let token = try storage.token(forHost: host) {
                     local[host] = token
-                } else if !deleted.contains(host), let token = try? storage.legacyToken(forHost: host) {
+                } else if let deleted, !deleted.contains(host), let token = try? storage.legacyToken(forHost: host) {
                     legacy[host] = token
                 }
             } catch {
@@ -57,47 +61,61 @@ final class TokenKeychainWorker {
 
     func read(_ hosts: [String], ledger: TokenDeletionLedger) async -> StoredTokenRead {
         await perform { [deletions] storage in
-            Self.settleDeletions(in: storage, ledger: ledger, advancing: deletions)
+            // One view for both. Settling only moves a host from being deleted to deleted, or withdraws the intent of a
+            // token that is still here and so is shown from this device.
+            let snapshot = try? ledger.snapshot()
+            if let snapshot { _ = Self.settle(snapshot.pendingDeletions, in: storage, ledger: ledger, advancing: deletions) }
             // A token deleted here must not come back from iCloud.
-            return StoredTokenRead(hosts: hosts, deleted: ledger.deletedHosts, from: storage)
+            return StoredTokenRead(hosts: hosts, deleted: snapshot?.deletedHosts, from: storage)
         }
     }
 
-    /// `settleDeletions`, for a reader of the ledger that reads no token. Returns the hosts that could not be settled.
+    /// Settles what a stopped process left, for a reader of the ledger that reads no token. Returns the hosts that could
+    /// not be settled, which is every token host, with nothing written, when the journal cannot be read now.
     @discardableResult
     func settleDeletions(ledger: TokenDeletionLedger) async -> Set<String> {
         await perform { [deletions] storage in
-            Self.settleDeletions(in: storage, ledger: ledger, advancing: deletions)
-            return ledger.pendingDeletions
+            guard let snapshot = try? ledger.snapshot() else { return Set(Tuberose.tokenHosts) }
+            return Self.settle(snapshot.pendingDeletions, in: storage, ledger: ledger, advancing: deletions)
         }
     }
 
-    /// Operations run one at a time and a deletion withdraws its own intent, so what one finds was left by a process that
-    /// stopped meanwhile. A token that cannot be read leaves its intent. A deletion established here advances
-    /// `deletions`, as what is being read or scanned meanwhile may hold the deleted token.
-    private nonisolated static func settleDeletions(
-        in storage: any TokenStorage, ledger: TokenDeletionLedger, advancing deletions: OSAllocatedUnfairLock<Int>,
-    ) {
-        for host in ledger.pendingDeletions {
+    /// Operations run one at a time and a deletion withdraws its own intent, so what one finds `pending` was left by a
+    /// process that stopped meanwhile. A token that cannot be read leaves its intent. A deletion established here advances
+    /// `deletions`, as what is being read or scanned meanwhile may hold the deleted token. Returns what stays pending.
+    private nonisolated static func settle(
+        _ pending: Set<String>, in storage: any TokenStorage, ledger: TokenDeletionLedger,
+        advancing deletions: OSAllocatedUnfairLock<Int>,
+    ) -> Set<String> {
+        var unsettled: Set<String> = []
+        for host in pending {
             do {
                 if try storage.token(forHost: host) == nil {
-                    if ledger.noteDeleted(host) { deletions.withLock { $0 += 1 } }
-                } else {
+                    if ledger.noteDeleted(host) {
+                        deletions.withLock { $0 += 1 }
+                    } else {
+                        unsettled.insert(host)
+                    }
+                } else if !ledger.withdrawIntent(host) {
                     // Still stored, so it was not deleted.
-                    ledger.withdrawIntent(host)
+                    unsettled.insert(host)
                 }
             } catch {
                 SwiftyLogger.error("Failed to read the token of \(host): \(error)")
+                unsettled.insert(host)
             }
         }
+        return unsettled
     }
 
     /// Copies tokens synced by an old version to this device, without deleting the cloud/other-device copy.
     func migrate(_ legacy: [String: AccessToken], after generation: Int, ledger: TokenDeletionLedger) async {
         await perform { [deletions] storage in
+            // Copied by a later load, should what was deleted not be readable now.
+            guard let deleted = try? ledger.snapshot().deletedHosts else { return }
             for (host, token) in legacy {
                 guard deletions.withLock({ $0 }) == generation, CaptureAuthorization.isGranted(in: ledger.defaults) else { return }
-                guard !ledger.deletedHosts.contains(host) else { continue }
+                guard !deleted.contains(host) else { continue }
                 // A token stored since the read is newer than the synced one.
                 do {
                     if try storage.token(forHost: host) == nil { try storage.setToken(token, forHost: host) }
@@ -113,13 +131,16 @@ final class TokenKeychainWorker {
         _ results: [TokenRecordScanner.Result], after generation: Int, ledger: TokenDeletionLedger,
     ) async -> (handled: Set<String>, failure: (any Error)?) {
         await perform { [deletions] storage in
+            let snapshot: TokenDeletionLedger.Snapshot
+            // Nothing is stored without knowing what was deleted, and what is not handled is looked at again.
+            do { snapshot = try ledger.snapshot() } catch { return ([], error) }
             var handled: Set<String> = []
             for result in results {
                 guard deletions.withLock({ $0 }) == generation, CaptureAuthorization.isGranted(in: ledger.defaults) else { break }
                 // Not settled yet, so it is looked at again.
-                guard !ledger.pendingDeletions.contains(result.host) else { continue }
+                guard !snapshot.pendingDeletions.contains(result.host) else { continue }
                 // The scan left out what was deleted, whenever the clock says it was captured. Asked again before storing.
-                if let token = result.match?.token, !ledger.isDeleted(token, forHost: result.host),
+                if let token = result.match?.token, !snapshot.isDeleted(token, forHost: result.host),
                    (try? storage.token(forHost: result.host)) != token
                 {
                     do { try storage.setToken(token, forHost: result.host) } catch { return (handled, error) }
@@ -140,12 +161,11 @@ final class TokenKeychainWorker {
             var deleted: Set<String> = []
             var firstFailure: (any Error)?
             for host in hosts {
-                let remembered = ledger.journal.entries.provisionalDigests[host]
                 // Before the token goes. One that cannot be read is deleted all the same.
                 let stored = try? storage.token(forHost: host)
-                let wasPending = ledger.pendingDeletions.contains(host)
+                let earlier: TokenDeletionLedger.EarlierIntent
                 do {
-                    try ledger.recordIntent(host, of: [stored, shown.first { $0.host == host }].compactMap(\.self))
+                    earlier = try ledger.recordIntent(host, of: [stored, shown.first { $0.host == host }].compactMap(\.self))
                 } catch {
                     firstFailure = firstFailure ?? error
                     continue
@@ -154,7 +174,7 @@ final class TokenKeychainWorker {
                     try storage.deleteToken(forHost: host)
                 } catch {
                     // It is still stored, so it is not a deleted one.
-                    ledger.abandonIntent(host, restoring: remembered, keepingPending: wasPending)
+                    ledger.abandonIntent(host, restoring: earlier)
                     firstFailure = firstFailure ?? error
                     continue
                 }

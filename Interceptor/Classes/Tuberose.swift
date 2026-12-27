@@ -302,7 +302,10 @@ public final class Tuberose: ObservableObject {
     func refreshTokensFromRecords(in context: ModelContext? = nil) async throws {
         try requireConsent()
         // Settled ahead, so that what this refresh settles does not make its own scan stale.
-        if !tokenLedger.pendingDeletions.isEmpty { await tokenKeychain.settleDeletions(ledger: tokenLedger) }
+        // A journal that cannot be read now is reported by the refresh below.
+        if let pending = try? tokenLedger.snapshot().pendingDeletions, !pending.isEmpty {
+            await tokenKeychain.settleDeletions(ledger: tokenLedger)
+        }
         // Withdrawn meanwhile.
         try requireConsent()
         let since = lastProcessedRecordDate

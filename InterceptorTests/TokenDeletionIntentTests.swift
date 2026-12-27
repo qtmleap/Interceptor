@@ -162,6 +162,9 @@ extension TokenDeletionIntentTests {
         XCTAssertNil(fixture.storage.local[splatoon2])
         XCTAssertEqual(tuberose.tokens, [])
         XCTAssertEqual(ledger(fixture).pendingDeletions, [splatoon2])
+        // Nothing is noted of a deletion the journal has not taken.
+        XCTAssertNil(fixture.consentStore.object(forKey: "TokenDeletionDates"))
+        XCTAssertNil(fixture.consentStore.object(forKey: "DeletedTokenDigests"))
 
         let relaunched = await fixture.makeLoadedTuberose()
 

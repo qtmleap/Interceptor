@@ -23,7 +23,8 @@ extension Tuberose {
             guard deletions == tokenDeletionGeneration else { continue }
             show(read)
             if !read.legacy.isEmpty { await tokenKeychain.migrate(read.legacy, after: deletions, ledger: tokenLedger) }
-            if !read.unreadable.isEmpty { throw TokenStorageUnreadable() }
+            // Thrown, so that it is asked again: a synced copy may still be missing.
+            if !read.unreadable.isEmpty || read.isDeletionUnknown { throw TokenStorageUnreadable() }
             return
         }
     }
@@ -121,12 +122,9 @@ extension Tuberose {
     @discardableResult
     func updateTokenDeletionBoundaries(in container: ModelContainer) async throws -> TokenRecordScanner.Exclusions {
         let ledger = tokenLedger
-        // One left by a stopped process has its records listed here too.
-        let unsettled = ledger.pendingDeletions.isEmpty ? [] : await tokenKeychain.settleDeletions(ledger: ledger)
-        // Ahead of the lists, so that one made across a deletion is not taken for that deletion's.
-        let generations = Dictionary(uniqueKeysWithValues: Self.tokenHosts.map { ($0, ledger.generation(forHost: $0)) })
-        let dates = ledger.deletionDates
-        let listed = ledger.excludedRecordIDs
+        let before = try await settledTokenDeletions(ledger)
+        let dates = before.deletionDates
+        let listed = before.excludedRecordIDs
         // `nil` for a host whose records are still to be listed.
         let wanted = Self.tokenHosts.filter { dates[$0] != nil && listed[$0]?.isEmpty != true }
             .map { (host: $0, ids: listed[$0]?.compactMap(UUID.init(uuidString:))) }
@@ -138,22 +136,37 @@ extension Tuberose {
             }
             let failure: (any Error)? = await tokenKeychain.perform { _ in
                 var failure: (any Error)?
-                for (host, ids) in found {
-                    // A later deletion has its own list to make, and a list made meanwhile stays.
-                    guard ledger.generation(forHost: host) == generations[host], ledger.deletionDates[host] == dates[host],
-                          listed[host] != nil || ledger.excludedRecordIDs(forHost: host) == nil else { continue }
-                    do { try ledger.setExcludedRecordIDs(ids.map(\.uuidString), forHost: host) } catch { failure = failure ?? error }
+                do {
+                    let now = try ledger.snapshot()
+                    for (host, ids) in found {
+                        // A later deletion has its own list to make, and a list made meanwhile stays.
+                        guard now.generation(forHost: host) == before.generation(forHost: host),
+                              now.deletionDates[host] == dates[host],
+                              listed[host] != nil || now.excludedRecordIDs[host] == nil else { continue }
+                        do { try ledger.setExcludedRecordIDs(ids.map(\.uuidString), forHost: host) } catch { failure = failure ?? error }
+                    }
+                } catch {
+                    failure = error
                 }
                 return failure
             }
             // Without its list, a scan could restore the deleted token.
             if let failure { throw failure }
         }
+        let after = try wanted.isEmpty ? before : ledger.snapshot()
         return TokenRecordScanner.Exclusions(
-            records: ledger.excludedRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
-            tokenDigests: ledger.deletedDigests.mapValues(Set.init),
-            hosts: unsettled,
+            records: after.excludedRecordIDs.mapValues { Set($0.compactMap(UUID.init(uuidString:))) },
+            tokenDigests: after.deletedDigests.mapValues(Set.init),
+            hosts: before.pendingDeletions.union(after.pendingDeletions),
         )
+    }
+
+    /// What was deleted, once what a stopped process left was settled, so that its records are listed too.
+    private func settledTokenDeletions(_ ledger: TokenDeletionLedger) async throws -> TokenDeletionLedger.Snapshot {
+        let snapshot = try ledger.snapshot()
+        guard !snapshot.pendingDeletions.isEmpty else { return snapshot }
+        await tokenKeychain.settleDeletions(ledger: ledger)
+        return try ledger.snapshot()
     }
 
     /// Once the whole history was erased, no record is left to leave out for the deletions made by `dates`, and what is
@@ -161,7 +174,9 @@ extension Tuberose {
     func noteNoRecordsLeft(of dates: [String: Date]) async {
         let ledger = tokenLedger
         await tokenKeychain.perform { _ in
-            for (host, date) in dates where ledger.deletionDates[host] == date {
+            // Should the journal not be readable now, the next refresh lists what is recorded by then.
+            guard let current = try? ledger.snapshot().deletionDates else { return }
+            for (host, date) in dates where current[host] == date {
                 // Should this not be written, the next refresh lists what is recorded by then.
                 do { try ledger.setExcludedRecordIDs([], forHost: host) } catch {
                     SwiftyLogger.error("Failed to note that no record of \(host) is left: \(error)")

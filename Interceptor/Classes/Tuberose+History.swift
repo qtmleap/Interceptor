@@ -24,7 +24,7 @@ extension Tuberose {
             var failures: [DataErasureFailure.Failure] = []
             // Nothing may go for the history lock outside `session`. Records left over are listed by the next refresh.
             do { try await clearAllStoredTokens(listingExcludedRecords: false) } catch { failures.append((.tokens, error)) }
-            let deletionDates = tokenLedger.deletionDates
+            let deletionDates = (try? tokenLedger.snapshot().deletionDates) ?? tokenLedger.notedDeletionDates
             let historyFailures = await eraseHistory(in: context, session: session)
             failures += historyFailures
             if !historyFailures.contains(where: { $0.part == .history }) { await noteNoRecordsLeft(of: deletionDates) }
