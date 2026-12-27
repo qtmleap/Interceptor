@@ -11,6 +11,12 @@ public struct JavaScriptFetchRequest: Sendable {
     public let maxResponseBytes: Int
 }
 
+/// Thrown by a transport to refuse a destination that the manifest does not declare. The script's `fetch` promise
+/// rejects with a message naming `manifest.outbound`, unlike the generic network failure.
+public struct JavaScriptFetchUndeclaredDestination: Error, Equatable, Sendable {
+    public init() {}
+}
+
 public struct JavaScriptFetchResponse: Sendable {
     public let status: Int
     public let body: Data
@@ -141,6 +147,9 @@ private let fetchCallback: QJSFetchCallback = { opaque, json, length, timeoutMs,
             }
             return ok == 0 ? 0 : 1
         case let .failure(error):
+            if error is JavaScriptFetchUndeclaredDestination {
+                return 3
+            }
             return error is CancellationError && !timedOut ? 2 : 1
     }
 }

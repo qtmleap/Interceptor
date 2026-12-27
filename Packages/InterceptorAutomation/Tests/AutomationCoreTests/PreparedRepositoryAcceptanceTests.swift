@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import CryptoKit
 import XCTest
-@testable import AutomationCore
 
 final class PreparedRepositoryAcceptanceTests: AutomationTestCase {
     func testPreparedAddDoesNotOverwriteAConcurrentAcceptance() async throws {
@@ -56,11 +56,12 @@ final class PreparedRepositoryAcceptanceTests: AutomationTestCase {
         let store = AutomationStore(fileURL: tempFile())
         let initial = try await store.accept(snap(indexJSON()), acknowledgeUnverified: true, now: now, expecting: .absent)
         let updated = try await store.accept(snap(indexJSON(sequence: 2)), acknowledgeUnverified: true, now: now,
-                                              expecting: .generation(initial.generation))
+                                             expecting: .generation(initial.generation))
         XCTAssertEqual(updated.sequence, 2)
         let catalog = try await store.load()
         XCTAssertTrue(catalog.revisions.isEmpty)
     }
+
     func testCancelledPreparedAddDoesNotPublishAuthority() async throws {
         let file = tempFile(), store = AutomationStore(fileURL: file)
         let snapshot = try snap(indexJSON()), clock = now
@@ -90,5 +91,4 @@ final class PreparedRepositoryAcceptanceTests: AutomationTestCase {
         let catalog = try await store.load()
         XCTAssertEqual(catalog.record(for: url()), original)
     }
-
 }

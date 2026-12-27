@@ -21,7 +21,7 @@ enum ActivationInitialization {
         let initialized = try exists(file)
         // The first bytes may predate the unchanged v2 barrier whose marker we just observed.
         // Take one bounded post-marker read so initialization cannot reject unchanged live grants.
-        if initialized { return (try reader(file), true) }
+        if initialized { return try (reader(file), true) }
         return (shared, false)
     }
 
@@ -39,7 +39,7 @@ enum ActivationInitialization {
         guard info.st_mode & S_IFMT == S_IFREG,
               let data = try markerFile.read(maximumBytes: maximumBytes) else { throw AutomationError.corruptStore }
         do {
-            let fields = try JSONFields(try StrictJSON.parse(data), required: ["version"], error: .corruptStore)
+            let fields = try JSONFields(StrictJSON.parse(data), required: ["version"], error: .corruptStore)
             guard try fields.int("version") == 1 else { throw AutomationError.corruptStore }
             return true
         } catch { throw AutomationError.corruptStore }
@@ -49,7 +49,8 @@ enum ActivationInitialization {
     /// Sync both directory entries before staging or changing logical state. Nothing fallible runs
     /// here after the authoritative final publication.
     static func prepare(_ file: CatalogFile, barrier: Data? = nil,
-                        writer: (CatalogFile, Data) throws -> Void) throws {
+                        writer: (CatalogFile, Data) throws -> Void) throws
+    {
         if let barrier { try writer(file, barrier) }
         if try !exists(file) { try marker(file).replace(with: bytes) }
         try file.synchronizeParentDirectory()

@@ -1,33 +1,212 @@
-name: Traffic Fixture Integration
+name: Integration
 
+# `Commit Lint`, `Workflow & Policy` and `Unit Tests` are the checks the TestFlight merge verifier
+# requires on the PR head (fastlane/lib/release_config.rb). Keep the job names in step with it.
 on:
-  push:
-    paths:
-      - 'tools/traffic-fixture/**'
-      - '.github/workflows/integration.yaml'
-      - '.github/workflows/deployment.yaml'
   pull_request:
-    paths:
-      - 'tools/traffic-fixture/**'
-      - '.github/workflows/integration.yaml'
-      - '.github/workflows/deployment.yaml'
+  push:
+    branches: [develop, master]
+  workflow_dispatch:
+
+env:
+  # Keep unit-test verification and the signing build on the same package commit.
+  MUDMOUTH_REV: dc8ede7a177727d3ae9b3b76ca54ae4a05fc315e
+
+concurrency:
+  # Pushes are keyed by SHA so a docs-only push cannot cancel the tests of the code push before it.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: traffic-fixture-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  commitlint:
+    name: Commit Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name != 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      # Installed outside the repository so it never touches a package.json or lockfile.
+      - name: Install commitlint (isolated)
+        run: |
+          set -euo pipefail
+          CL_DIR="$RUNNER_TEMP/commitlint"
+          mkdir -p "$CL_DIR"
+          bun add --cwd "$CL_DIR" @commitlint/cli @commitlint/config-conventional conventional-changelog-conventionalcommits
+          cp commitlint.config.mjs "$CL_DIR/commitlint.config.mjs"
+          echo "NODE_PATH=$CL_DIR/node_modules" >> "$GITHUB_ENV"
+
+      - name: Validate PR commits
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bun "$RUNNER_TEMP/commitlint/node_modules/.bin/commitlint" \
+            --config "$RUNNER_TEMP/commitlint/commitlint.config.mjs" \
+            --cwd "$GITHUB_WORKSPACE" \
+            --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+      - name: Validate last commit
+        if: github.event_name != 'pull_request'
+        run: |
+          bun "$RUNNER_TEMP/commitlint/node_modules/.bin/commitlint" \
+            --config "$RUNNER_TEMP/commitlint/commitlint.config.mjs" \
+            --cwd "$GITHUB_WORKSPACE" \
+            --last --verbose
+
+  policy:
+    name: Workflow & Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows (actionlint)
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/work:ro" -w /work \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -color
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4.10'
+
+      - name: Validate Fastlane syntax and release contract
+        run: |
+          set -euo pipefail
+          for f in fastlane/Fastfile fastlane/Appfile fastlane/Matchfile; do
+            ruby -c "$f"
+          done
+          ruby fastlane/test/run_all.rb
+          bash -n scripts/ci-release.sh scripts/ci-release-cleanup.sh scripts/verify-toolchain.sh
+
+      - name: Verify the vendored QuickJS sources
+        run: python3 scripts/verify-quickjs-vendor.py
+
+      - name: Validate plists and AppIcon alpha channel
+        run: |
+          python3 - <<'PY'
+          import pathlib, plistlib, sys
+
+          failed = False
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if ".git" in p.parts or ".build" in p.parts or not p.is_file():
+                  continue
+              if p.name == "Info.plist" or p.suffix in {".xcprivacy", ".entitlements"}:
+                  try:
+                      with p.open("rb") as f:
+                          plistlib.load(f)
+                  except Exception as exc:
+                      print(f"::error file={p}::Invalid plist: {exc}")
+                      failed = True
+              elif "AppIcon.appiconset" in p.parts and p.suffix == ".png":
+                  data = p.read_bytes()
+                  if len(data) < 26 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                      print(f"::error file={p}::Not a valid PNG file")
+                      failed = True
+                  elif data[25] in (4, 6) or b"tRNS" in data[:4096]:
+                      print(f"::error file={p}::AppIcon contains an alpha channel (App Store rejects it)")
+                      failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
+      # File length is enforced by `file_length` in .swiftlint.yml.
+      - name: SwiftLint
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/work:ro" -w /work \
+            ghcr.io/realm/swiftlint:0.65.1@sha256:f47e083201e47a136cda5ae847595bfe00226c444ca226fa74fa5dc648a9b057 \
+            swiftlint lint --strict --no-cache --reporter github-actions-logging
+
+      - name: SwiftFormat
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/work:ro" -w /work \
+            ghcr.io/nicklockwood/swiftformat:0.64.8@sha256:92c0604a382324aa0df61abb3fbc006cc629c6da85580ae9eb5f1fe883cac3b8 \
+            --lint --cache ignore .
+
+  # Documentation-only changes skip the macOS job. Fails open: a manual run, an unreachable base,
+  # a git error or an empty diff runs everything. Skip at job level, never with `paths-ignore`.
+  change-scope:
+    name: Change Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code_changed: ${{ steps.scope.outputs.code_changed }}
+      fixture_changed: ${{ steps.scope.outputs.fixture_changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # A file is skippable only if it matches DOCS_REGEX and not CODE_REGEX.
+          DOCS_REGEX: '^(docs/|\.github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)/|LICENSE[^/]*$)|\.(md|markdown)$'
+          CODE_REGEX: '\.swift$|^(Interceptor|InterceptorTests|InterceptorUITests|PacketTunnel|Packages|fixtures|examples|scripts)/'
+          FIXTURE_REGEX: '^(tools/traffic-fixture/|\.github/workflows/(integration|deployment)\.yaml$)'
+        run: |
+          set -euo pipefail
+          decide() {
+            {
+              echo "code_changed=$1"
+              echo "fixture_changed=$2"
+            } >> "$GITHUB_OUTPUT"
+            echo "code_changed=$1 fixture_changed=$2 ($3)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) RANGE="$BASE_SHA...$HEAD_SHA" ;;
+            push) RANGE="$BASE_SHA..$HEAD_SHA" ;;
+            *) decide true true "$GITHUB_EVENT_NAME runs every gate" ;;
+          esac
+          LIST="$RUNNER_TEMP/changed-files"
+          # --no-renames: moving a source file into docs/ must still list the old path.
+          git diff --name-only --no-renames -z "$RANGE" -- > "$LIST" || decide true true "cannot diff $RANGE"
+          [ -s "$LIST" ] || decide true true "empty diff"
+          code=false
+          fixture=false
+          reason="documentation files only"
+          while IFS= read -r -d '' file; do
+            if [[ "$file" =~ $FIXTURE_REGEX ]]; then fixture=true; fi
+            if [[ "$file" =~ $CODE_REGEX ]] || ! [[ "$file" =~ $DOCS_REGEX ]]; then
+              code=true
+              reason="code file changed"
+            fi
+          done < "$LIST"
+          decide "$code" "$fixture" "$reason"
+
   fixture:
     name: Traffic Fixture
+    needs: change-scope
+    if: ${{ !cancelled() && (needs.change-scope.result != 'success' || needs.change-scope.outputs.fixture_changed == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: tools/traffic-fixture
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.2
@@ -37,3 +216,182 @@ jobs:
       - run: bun run lint
       - run: bun run test:runtime
       - run: bun run bundle
+
+  unit-tests:
+    name: Unit Tests
+    needs: change-scope
+    runs-on: xcode-27
+    timeout-minutes: 45
+    # Fork PRs get no secrets, so they cannot resolve the private package.
+    if: ${{ !cancelled() && (needs.change-scope.result != 'success' || needs.change-scope.outputs.code_changed == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: Interceptor
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: Interceptor
+          persist-credentials: false
+
+      - name: Check out local Mudmouth dependency
+        uses: actions/checkout@v7
+        with:
+          repository: qtmleap/Mudmouth
+          ref: ${{ env.MUDMOUTH_REV }}
+          path: Mudmouth
+          persist-credentials: false
+
+      - name: Select latest Xcode
+        run: |
+          set -euo pipefail
+          shopt -s nullglob nocasematch
+          CANDIDATES=()
+          for app in /Applications/Xcode_27*.app; do
+            resolved=$(cd "$app" && pwd -P)
+            [[ "$resolved" == *beta* || "$resolved" == *release_candidate* ]] && continue
+            CANDIDATES+=("$app")
+          done
+          if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+            for app in /Applications/Xcode_*.app; do
+              resolved=$(cd "$app" && pwd -P)
+              [[ "$resolved" == *beta* || "$resolved" == *release_candidate* ]] && continue
+              CANDIDATES+=("$app")
+            done
+          fi
+          if [ "${#CANDIDATES[@]}" -eq 0 ] && [ -d /Applications/Xcode.app ]; then
+            CANDIDATES=(/Applications/Xcode.app)
+          fi
+          if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+            echo "::error::No Xcode installation found under /Applications."
+            exit 1
+          fi
+          XCODE_APP=$(printf '%s\n' "${CANDIDATES[@]}" | sort -V | tail -n 1)
+          echo "Selected Xcode: $XCODE_APP"
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          {
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+            echo "XCODE_ID=$(basename "$XCODE_APP" .app)"
+          } >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+
+      # The repository is public, so caches are readable from fork PRs: cache only the local
+      # package's build products, never the SwiftPM clone cache that holds the private dependency.
+      - name: Cache SwiftPM
+        uses: actions/cache@v6
+        with:
+          path: Interceptor/Packages/*/.build
+          key: spm-unit-${{ runner.os }}-${{ env.XCODE_ID }}-${{ hashFiles('Interceptor/Packages/*/Package.swift') }}
+          restore-keys: |
+            spm-unit-${{ runner.os }}-${{ env.XCODE_ID }}-
+
+      - name: Test the automation package
+        run: swift test --package-path Packages/InterceptorAutomation
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Verify native repository contract
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile --ignore-scripts --cwd tools/traffic-fixture
+          swift build --package-path Packages/InterceptorAutomation --product interceptor-repository
+          publisher="$(swift build --package-path Packages/InterceptorAutomation --show-bin-path)/interceptor-repository"
+          test -x "$publisher"
+          bun run --cwd tools/traffic-fixture test:native-contract --publisher "$publisher"
+
+      # Authentication is restored before anything is built, so build scripts never see the token.
+      - name: Resolve private package dependencies
+        env:
+          QUANTUMLEAP_READ_TOKEN: ${{ secrets.QUANTUMLEAP_READ_TOKEN }}
+          PLL_SOURCE_PACKAGES_PATH: ${{ runner.temp }}/SourcePackages
+        run: ruby scripts/ci-simulator-resolve.rb
+
+      - name: Restore dependency authentication
+        if: always()
+        env:
+          RELEASE_WORK: ${{ runner.temp }}/simulator-resolution
+        run: ruby fastlane/adapter.rb cleanup
+
+      - name: Run unit tests on iOS Simulator
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/unit-test.log"
+          RESULT="$RUNNER_TEMP/Interceptor.xcresult"
+          rm -rf "$RESULT"
+
+          SELECTED=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          found = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              match = re.search(r"\.iOS-(\d+)-(\d+)", runtime)
+              if not match or (int(match[1]), int(match[2])) < (17, 0):
+                  continue
+              for device in devices:
+                  if device.get("isAvailable") and ".iPhone-" in device.get("deviceTypeIdentifier", ""):
+                      found.append(((int(match[1]), int(match[2])), device["udid"], device["state"], device["name"]))
+          if not found:
+              sys.exit("No available iPhone simulator")
+          best = max(found, key=lambda item: item[0])
+          print("\t".join(best[1:]))
+          ')
+          IFS=$'\t' read -r SIM_ID SIM_STATE SIM_NAME <<< "$SELECTED"
+          echo "Using Simulator: $SIM_NAME ($SIM_ID, state=$SIM_STATE)"
+
+          BOOTED_BY_US=""
+          cleanup() {
+            local status=$?
+            trap - EXIT INT TERM
+            if [ -n "$BOOTED_BY_US" ]; then
+              xcrun simctl shutdown "$BOOTED_BY_US" >/dev/null 2>&1 || true
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if [ "$SIM_STATE" != "Booted" ]; then
+            BOOTED_BY_US="$SIM_ID"
+          fi
+
+          # Ad-hoc signing keeps the App Group entitlement; an unsigned app cannot open its store.
+          CI=true NSUnbufferedIO=YES xcodebuild test \
+            -project Interceptor.xcodeproj \
+            -scheme Interceptor \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -destination-timeout 60 \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -resultBundlePath "$RESULT" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -disableAutomaticPackageResolution \
+            -skipPackageUpdates \
+            -scmProvider system \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            -only-testing:InterceptorTests \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- 2>&1 | tee "$LOG"
+
+          xcrun xcresulttool get test-results summary --path "$RESULT" --compact | python3 -c '
+          import json, sys
+          summary = json.load(sys.stdin)
+          print(json.dumps({key: summary.get(key) for key in ("totalTestCount", "passedTests", "failedTests", "skippedTests")}))
+          if (summary.get("totalTestCount") or 0) <= 0 or (summary.get("failedTests") or 0) != 0:
+              sys.exit("Unit test summary check failed")
+          '
+
+      # Upload only on failure: the organization artifact quota is small.
+      - name: Save test results and build log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-results-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/unit-test.log
+            ${{ runner.temp }}/Interceptor.xcresult
+          if-no-files-found: ignore
+          retention-days: 1

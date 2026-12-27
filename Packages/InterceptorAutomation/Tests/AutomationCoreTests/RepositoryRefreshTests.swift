@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import CryptoKit
 import XCTest
-@testable import AutomationCore
 
 private final class FailSwitch: @unchecked Sendable {
     private let lock = NSLock()
@@ -21,7 +21,7 @@ final class RepositoryRefreshTests: AutomationTestCase {
         return (AutomationStore(fileURL: f, writer: { file, data in c.bump(); try file.replace(with: data) }), c)
     }
 
-    private func expect<T>(_ e: AutomationError, _ body: () async throws -> T, file: StaticString = #filePath, line: UInt = #line) async {
+    private func expect(_ e: AutomationError, _ body: () async throws -> some Any, file: StaticString = #filePath, line: UInt = #line) async {
         do { _ = try await body(); XCTFail("expected \(e)", file: file, line: line) }
         catch { XCTAssertEqual(error as? AutomationError, e, file: file, line: line) }
     }
@@ -76,7 +76,7 @@ final class RepositoryRefreshTests: AutomationTestCase {
         XCTAssertEqual(unchanged.record(for: url()), r1)
         let r2 = try await st.refresh(signed, expectedGeneration: r1.generation, acknowledgeUnverified: true, now: now)
         XCTAssertNotEqual(r2.generation, r1.generation)
-        XCTAssertEqual(r2.trust, .signedUnverified(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!))
+        XCTAssertEqual(r2.trust, try .signedUnverified(XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation))))
     }
 
     func testRejectionsLeaveRecordUnchanged() async throws {
@@ -109,11 +109,11 @@ final class RepositoryRefreshTests: AutomationTestCase {
         await expect(.staleSnapshot) { try await st.refresh(s, expectedGeneration: hidden!.generation, acknowledgeUnverified: true, now: now) }
         let after = try await st.load().record(for: url())
         XCTAssertEqual(after, hidden)
-        XCTAssertFalse(after!.visible)
+        XCTAssertFalse(try XCTUnwrap(after?.visible))
         // re-adding after removal issues a new generation, so the pre-removal (hidden) generation stays stale
         let r2 = try await st.accept(s, acknowledgeUnverified: true, now: now)
         await expect(.staleSnapshot) { try await st.refresh(s, expectedGeneration: hidden!.generation, acknowledgeUnverified: true, now: now) }
-        XCTAssertNotEqual(r2.generation, hidden!.generation)
+        XCTAssertNotEqual(r2.generation, try XCTUnwrap(hidden?.generation))
     }
 
     func testSeparateActorSeesRefreshedRecord() async throws {
@@ -174,7 +174,7 @@ final class RepositoryRefreshTests: AutomationTestCase {
         let k = Curve25519.Signing.PrivateKey()
         let f = tempFile(), a = AutomationStore(fileURL: f), b = AutomationStore(fileURL: f)
         let r1 = try await a.accept(snap(indexJSON(sequence: 1), key: k), acknowledgeUnverified: true, now: now)
-        let fingerprint = PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)!.hex
+        let fingerprint = try XCTUnwrap(PublicKeyFingerprint(rawKey: k.publicKey.rawRepresentation)?.hex)
         let pinned = try await b.pin(url(), fingerprint: fingerprint)
         XCTAssertNotEqual(pinned.generation, r1.generation)
         let before = try Data(contentsOf: f)
@@ -191,17 +191,17 @@ final class RepositoryRefreshTests: AutomationTestCase {
         let g = r1.generation
 
         async let ra: Result<RepositoryRecord, Error> = {
-            do { return .success(try await a.refresh(s2, expectedGeneration: g, acknowledgeUnverified: false, now: now)) }
+            do { return try await .success(a.refresh(s2, expectedGeneration: g, acknowledgeUnverified: false, now: now)) }
             catch { return .failure(error) }
         }()
         async let rb: Result<RepositoryRecord, Error> = {
-            do { return .success(try await b.refresh(s3, expectedGeneration: g, acknowledgeUnverified: false, now: now)) }
+            do { return try await .success(b.refresh(s3, expectedGeneration: g, acknowledgeUnverified: false, now: now)) }
             catch { return .failure(error) }
         }()
         let results = await [ra, rb]
 
         let winners = results.compactMap { try? $0.get() }
-        let losers = results.compactMap { r -> Error? in if case .failure(let e) = r { return e } else { return nil } }
+        let losers = results.compactMap { r -> Error? in if case let .failure(e) = r { e } else { nil } }
         XCTAssertEqual(winners.count, 1)
         XCTAssertEqual(losers.count, 1)
         XCTAssertEqual(losers.first as? AutomationError, .staleSnapshot)

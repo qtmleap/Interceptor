@@ -82,7 +82,7 @@ typedef struct {
 #define OUT_MAX_VALUE 4096u
 #define OUT_MAX_TOTAL 8192u
 
-typedef struct { Str name; Str *headers; size_t nheaders; } OutDecl;
+typedef struct { Str name; Str *headers; size_t nheaders; int is_get; } OutDecl;
 // Snapshot copy of one validated Interceptor.send call; never references JS memory.
 typedef struct { Str binding; Str *names; Str *values; size_t n; } Intent;
 
@@ -1318,7 +1318,7 @@ static JSValue js_send(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     if (!get_str(ctx, argv[0], &it.binding, 32)) goto done;
 
     for (int i = 0; i < st->nout; i++) if (str_cmp(&st->out[i].name, &it.binding) == 0) decl = &st->out[i];
-    if (!decl) goto done;
+    if (!decl || !decl->is_get) goto done; // send is dispatched as GET; POST/PUT declarations are for fetch
     if (!read_obj(st, ctx, argv[1], ok_keys, 1, 1u, opt)) goto done;
     hv = opt[0];
     if (JS_GetClassID(hv) != st->cls_object) goto done;
@@ -1733,7 +1733,7 @@ static void out_free(OutDecl *d) {
     memset(d, 0, sizeof(*d));
 }
 
-// `v` -> optional strict {binding:{url,method:'GET',headers:[...]}} (<= 4 bindings). Takes copies into st->out.
+// `v` -> optional strict {binding:{url,method:GET|POST|PUT,headers:[...]}} (<= 4 bindings). Takes copies into st->out.
 static int parse_outbound(RunState *st, JSContext *ctx, JSValueConst v) {
     static const char *const ok_keys[] = {"url", "method", "headers"};
     if (JS_GetClassID(v) != st->cls_object) return 0;
@@ -1751,7 +1751,9 @@ static int parse_outbound(RunState *st, JSContext *ctx, JSValueConst v) {
         if (good) {
             good = read_obj(st, ctx, val, ok_keys, 3, 7u, f);
             if (good) {
-                good = str_eq(ctx, f[1], "GET") && get_str(ctx, f[0], &url, 2048) && out_url_ok(&url) &&
+                d->is_get = str_eq(ctx, f[1], "GET");
+                good = (d->is_get || str_eq(ctx, f[1], "POST") || str_eq(ctx, f[1], "PUT")) &&
+                       get_str(ctx, f[0], &url, 2048) && out_url_ok(&url) &&
                        get_list(st, ctx, f[2], 0, 8, &d->headers, &d->nheaders);
                 for (size_t h = 0; good && h < d->nheaders; h++) good = out_header_ok(&d->headers[h]);
                 for (int k = 0; k < 3; k++) JS_FreeValue(ctx, f[k]);
@@ -2502,6 +2504,8 @@ static JSValue js_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     } else if (reply.overflow || (rc == 0 && reply.has && st->response_total + reply.len > FETCH_MAX_TOTAL)) {
         st->stop = QJS_MEMORY_OR_STACK;
         out = JS_ThrowTypeError(ctx, "fetch response too large");
+    } else if (rc == 3) {
+        out = reject_error(ctx, 0, "fetch destination is not declared in manifest.outbound");
     } else if (rc != 0 || !reply.has || !utf8_valid(reply.body, reply.len)) {
         out = reject_error(ctx, 0, "network error");
     } else {

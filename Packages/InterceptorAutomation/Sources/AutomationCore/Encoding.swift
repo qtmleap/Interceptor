@@ -5,7 +5,7 @@ public enum Digest {
     /// Lowercase 64-hex SHA-256.
     public static func sha256Hex(_ data: Data) -> String { hex(SHA256.hash(data: data)) }
 
-    static func hex<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
+    static func hex(_ bytes: some Sequence<UInt8>) -> String {
         let table = Array("0123456789abcdef".utf8)
         var out = [UInt8]()
         for b in bytes { out.append(table[Int(b >> 4)]); out.append(table[Int(b & 15)]) }
@@ -39,12 +39,12 @@ enum DateCodec {
             for k in r { guard u[k] >= 0x30, u[k] <= 0x39 else { return nil }; v = v * 10 + Int(u[k] - 0x30) }
             return v
         }
-        guard let y = num(0..<4), let mo = num(5..<7), let d = num(8..<10),
-              let h = num(11..<13), let mi = num(14..<16), let sec = num(17..<19),
-              y >= 1, (1...12).contains(mo), h < 24, mi < 60, sec < 60 else { return nil }
+        guard let y = num(0 ..< 4), let mo = num(5 ..< 7), let d = num(8 ..< 10),
+              let h = num(11 ..< 13), let mi = num(14 ..< 16), let sec = num(17 ..< 19),
+              y >= 1, (1 ... 12).contains(mo), h < 24, mi < 60, sec < 60 else { return nil }
         let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
         let dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1]
-        guard (1...dim).contains(d) else { return nil }
+        guard (1 ... dim).contains(d) else { return nil }
         let days = daysFromCivil(y, mo, d)
         return Date(timeIntervalSince1970: TimeInterval(days * 86_400 + h * 3600 + mi * 60 + sec))
     }
@@ -86,7 +86,7 @@ struct JSONFields {
     let error: AutomationError
 
     init(_ v: JSONValue, required: Set<String>, optional: Set<String> = [], error: AutomationError = .invalidJSON) throws {
-        guard case .object(let o) = v else { throw error }
+        guard case let .object(o) = v else { throw error }
         let keys = Set(o.keys)
         guard required.isSubset(of: keys), keys.isSubset(of: required.union(optional)) else { throw error }
         d = o
@@ -95,31 +95,32 @@ struct JSONFields {
 
     func has(_ k: String) -> Bool { d[k] != nil }
     func value(_ k: String) throws -> JSONValue { guard let v = d[k] else { throw error }; return v }
-    func string(_ k: String) throws -> String { guard case .string(let s)? = d[k] else { throw error }; return s }
-    func int(_ k: String) throws -> Int64 { guard case .integer(let n)? = d[k] else { throw error }; return n }
-    func bool(_ k: String) throws -> Bool { guard case .bool(let b)? = d[k] else { throw error }; return b }
-    func array(_ k: String) throws -> [JSONValue] { guard case .array(let a)? = d[k] else { throw error }; return a }
+    func string(_ k: String) throws -> String { guard case let .string(s)? = d[k] else { throw error }; return s }
+    func int(_ k: String) throws -> Int64 { guard case let .integer(n)? = d[k] else { throw error }; return n }
+    func bool(_ k: String) throws -> Bool { guard case let .bool(b)? = d[k] else { throw error }; return b }
+    func array(_ k: String) throws -> [JSONValue] { guard case let .array(a)? = d[k] else { throw error }; return a }
     func strings(_ k: String) throws -> [String] {
-        try array(k).map { guard case .string(let s) = $0 else { throw error }; return s }
+        try array(k).map { guard case let .string(s) = $0 else { throw error }; return s }
     }
-    func uuid(_ k: String) throws -> UUID { guard let u = UUID(uuidString: try string(k)) else { throw error }; return u }
+
+    func uuid(_ k: String) throws -> UUID { guard let u = try UUID(uuidString: string(k)) else { throw error }; return u }
 }
 
 enum Text {
     /// 1...max characters, no control characters.
     static func isOptionalText(_ s: String, maxCharacters: Int, maxBytes: Int) -> Bool {
-        guard !s.unicodeScalars.allSatisfy({ $0.properties.isWhitespace }) else { return false }
+        guard !s.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { return false }
         return isDisplayName(s, max: maxCharacters, maxBytes: maxBytes)
     }
 
     /// Like `isOptionalText` but bounded in Unicode scalars (not grapheme clusters), matching the C runtime and SDK.
     static func isScalarBoundedText(_ s: String, maxScalars: Int, maxBytes: Int) -> Bool {
         guard !s.isEmpty, s.utf8.count <= maxBytes, s.unicodeScalars.count <= maxScalars,
-              !s.unicodeScalars.allSatisfy({ $0.properties.isWhitespace }) else { return false }
+              !s.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { return false }
         return !s.unicodeScalars.contains { scalar in
             switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator: return true
-            default: return false
+                case .control, .format, .lineSeparator, .paragraphSeparator: true
+                default: false
             }
         }
     }
@@ -128,8 +129,8 @@ enum Text {
         guard !s.isEmpty, s.utf8.count <= maxBytes, s.count <= max else { return false }
         return !s.unicodeScalars.contains { scalar in
             switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator: return true
-            default: return false
+                case .control, .format, .lineSeparator, .paragraphSeparator: true
+                default: false
             }
         }
     }

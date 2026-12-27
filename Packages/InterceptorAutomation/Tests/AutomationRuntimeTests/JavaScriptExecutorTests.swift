@@ -1,6 +1,6 @@
-import XCTest
 import AutomationCore
 @testable import AutomationRuntime
+import XCTest
 
 /// Exercises the real runtime only. Pathological scripts rely on the runtime's own 50 ms deadline;
 /// run the suite under an external process timeout so a runtime bug cannot hang XCTest forever.
@@ -14,12 +14,14 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
     // MARK: helpers
 
     private func run(_ source: String, hook: JavaScriptHook = .request, event: Data? = nil, config: Data? = nil,
-                     executor: JavaScriptExecutor = JavaScriptExecutor()) async throws -> Data {
+                     executor: JavaScriptExecutor = JavaScriptExecutor()) async throws -> Data
+    {
         try await executor.run(source: source, hook: hook, eventJSON: event ?? self.event, configJSON: config ?? self.config)
     }
 
     private func expectError(_ expected: JavaScriptExecutionError, _ source: String, hook: JavaScriptHook = .request,
-                             maxWall: TimeInterval? = nil, file: StaticString = #filePath, line: UInt = #line) async {
+                             maxWall: TimeInterval? = nil, file: StaticString = #filePath, line: UInt = #line) async
+    {
         let start = ContinuousClock.now
         do {
             let data = try await run(source, hook: hook)
@@ -178,7 +180,8 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
         let executor = JavaScriptExecutor()
         for fixture in fixtures {
             for operation in ["indexOf(n)", "lastIndexOf(n)", "includes(n)",
-                              "replace(n,'x')", "replaceAll(n,'x')", "split(n)"] {
+                              "replace(n,'x')", "replaceAll(n,'x')", "split(n)"]
+            {
                 let start = ContinuousClock.now
                 do {
                     _ = try await run(handler("\(fixture) h.\(operation); return {actions:[]};"), executor: executor)
@@ -265,6 +268,7 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
     }
 
     // MARK: native-heavy builtins (a single builtin call does the work; only interrupt polling in the
+
     // engine's native loops can stop it)
 
     func testNativeHeavyBuiltinsAreBounded() async {
@@ -441,7 +445,7 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testAtomicsCannotBlock() async throws {
+    func testAtomicsCannotBlock() async {
         // Either Atomics is absent or wait cannot block; never hangs past the deadline.
         let src = handler("""
         if (typeof Atomics === 'undefined' || typeof SharedArrayBuffer === 'undefined') return {actions:[]};
@@ -465,7 +469,7 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
         let src = "globalThis.counter = (globalThis.counter || 0) + 1; Object.prototype.polluted = (Object.prototype.polluted||0)+1;\n"
             + handler("return {actions:[\(action("{c:globalThis.counter,p:({}).polluted}"))]};")
         let executor = JavaScriptExecutor()
-        for _ in 0..<3 {
+        for _ in 0 ..< 3 {
             let result = try await actions(run(src, executor: executor))
             let json = try XCTUnwrap(result[0]["json"] as? [String: Any])
             XCTAssertEqual(json["c"] as? Int, 1)
@@ -479,7 +483,8 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
         let executor = JavaScriptExecutor()
         for source in ["for(;;){}", handler("new Array(4294967295).indexOf(1);"),
                        handler("try{let n='a'.repeat(1000000)+'b',h='a'.repeat(2000000);h.replace(n,'x')}catch(e){} return {actions:[]};"),
-                       handler("'abc'.replaceAll('',()=>{while(true){}});return {actions:[]};")] {
+                       handler("'abc'.replaceAll('',()=>{while(true){}});return {actions:[]};")]
+        {
             let task = Task { try await self.run(source, executor: executor) }
             try await Task.sleep(for: .milliseconds(5))
             executor.cancel()
@@ -542,13 +547,13 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
         _ = try await run(atLimit, executor: executor)
     }
 
-// MARK: repeated-run and cancel races
+    // MARK: repeated-run and cancel races
 
     func testRepeatedRunsStayFastAndIsolated() async throws {
         let executor = JavaScriptExecutor()
         let src = handler("return {actions:[\(action("{n:config.threshold}"))]};")
         let start = ContinuousClock.now
-        for _ in 0..<200 {
+        for _ in 0 ..< 200 {
             let result = try await actions(run(src, executor: executor))
             XCTAssertEqual((result[0]["json"] as? [String: Any])?["n"] as? Int, 3)
         }
@@ -558,7 +563,7 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
     func testCancelRaceNeverCrashesOrPoisonsLaterRuns() async throws {
         let executor = JavaScriptExecutor()
         let ok = handler("return {actions:[]};")
-        for round in 0..<60 {
+        for round in 0 ..< 60 {
             let source = round % 2 == 0 ? "for(;;){}" : ok
             let task = Task { try await self.run(source, executor: executor) }
             // Vary the cancel point: before start, mid-flight, and after completion.
@@ -614,14 +619,14 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
     }
 
     func testStrictDTOEdgeCases() async throws {
-        await expectError(.invalidResult, handler("return {actions:[\(action("{a:[1,,3]}"))]};"))               // holes
-        await expectError(.invalidResult, handler("var a=[1]; a.x=1; return {actions:[\(action("a"))]};"))       // extra array prop
+        await expectError(.invalidResult, handler("return {actions:[\(action("{a:[1,,3]}"))]};")) // holes
+        await expectError(.invalidResult, handler("var a=[1]; a.x=1; return {actions:[\(action("a"))]};")) // extra array prop
         await expectError(.invalidResult, handler("var o={}; o[Symbol('k')]=1; return {actions:[\(action("o"))]};"))
         await expectError(.invalidResult, handler("return {actions:[\(action("new Date(0)"))]};"))
         await expectError(.invalidResult, handler("return {actions:[\(action("new Map()"))]};"))
         await expectError(.invalidResult, handler("return {actions:[\(action("new Error('x')"))]};"))
         await expectError(.invalidResult, handler("return {actions:[\(action("/re/"))]};"))
-        await expectError(.invalidResult, handler("return {actions:[\(action("'\\ud800'"))]};"))               // lone surrogate
+        await expectError(.invalidResult, handler("return {actions:[\(action("'\\ud800'"))]};")) // lone surrogate
         await expectError(.invalidResult, handler("var a={}; var b={a:a}; a.b=b; return {actions:[\(action("a"))]};"))
         // Shared (non-cyclic) DAG that expands beyond the byte cap must fail fast, not hang.
         await expectError(.invalidResult, handler("var l={s:'x'.repeat(1000)}; for(var i=0;i<30;i++){ l={a:l,b:l}; } return {actions:[\(action("l"))]};"), maxWall: 0.3)
@@ -639,7 +644,7 @@ final class JavaScriptExecutorTests: XCTestCase, @unchecked Sendable {
         let executor = JavaScriptExecutor()
         let start = ContinuousClock.now
         let outcomes = await withTaskGroup(of: JavaScriptExecutionError?.self) { group in
-            for _ in 0..<8 {
+            for _ in 0 ..< 8 {
                 group.addTask {
                     do { _ = try await self.run("for(;;){}", executor: executor); return nil }
                     catch { return error as? JavaScriptExecutionError }

@@ -28,19 +28,21 @@ final class HTTPPluginOutboundProbe: @unchecked Sendable {
     private let ids: [FileID], ownershipID: FileID
     private let completionIO: CompletionIO
     private var receiptFD: Int32, receiptID: FileID
-    // Confined to `queue`.
+    /// Confined to `queue`.
     private var events: [Event] = [], overflow = false, failed = false, closed = false, completed: Bool?
 
     /// Returns nil when the option, ownership or approved package does not match exactly.
     static func make(options: [String: NSObject]?, snapshot: PluginActivationSnapshot?, activationURL: URL,
-                     isCurrent: @escaping @Sendable () -> Bool) -> HTTPPluginOutboundProbe? {
+                     isCurrent: @escaping @Sendable () -> Bool) -> HTTPPluginOutboundProbe?
+    {
         guard let run = (options?[optionKey] as? NSString) as String?, let snapshot else { return nil }
         return try? open(runID: run, snapshot: snapshot, activationURL: activationURL, isCurrent: isCurrent)
     }
 
     static func open(runID: String, snapshot: PluginActivationSnapshot, activationURL: URL,
                      isCurrent: @escaping @Sendable () -> Bool,
-                     completionIO: CompletionIO = CompletionIO()) throws -> HTTPPluginOutboundProbe {
+                     completionIO: CompletionIO = CompletionIO()) throws -> HTTPPluginOutboundProbe
+    {
         guard UUID(uuidString: runID)?.uuidString.lowercased() == runID else { throw Failure.invalidRun }
         guard snapshot.revisions.count == 1, let package = snapshot.revisions.first?.package else { throw Failure.mismatch }
         var fds: [Int32] = []
@@ -69,9 +71,9 @@ final class HTTPPluginOutboundProbe: @unchecked Sendable {
             let receipt = openat(run, "receipt.json", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard receipt >= 0 else { throw Failure.io }
             fds.append(receipt)
-            let probeObject = HTTPPluginOutboundProbe(runID: runID, nonce: owner.nonce, sha: owner.sha, fds: fds, ids: ids,
-                                                      ownershipID: ownID, receiptID: try identity(receipt, directory: false, maxSize: 0),
-                                                      isCurrent: isCurrent, completionIO: completionIO)
+            let probeObject = try HTTPPluginOutboundProbe(runID: runID, nonce: owner.nonce, sha: owner.sha, fds: fds, ids: ids,
+                                                          ownershipID: ownID, receiptID: identity(receipt, directory: false, maxSize: 0),
+                                                          isCurrent: isCurrent, completionIO: completionIO)
             // Ownership moved to the object; a failed initial write must not close
             // these descriptors again after its deinitializer has already closed them.
             fds.removeAll()
@@ -84,7 +86,8 @@ final class HTTPPluginOutboundProbe: @unchecked Sendable {
     }
 
     private init(runID: String, nonce: String, sha: String, fds: [Int32], ids: [FileID], ownershipID: FileID,
-                 receiptID: FileID, isCurrent: @escaping @Sendable () -> Bool, completionIO: CompletionIO) {
+                 receiptID: FileID, isCurrent: @escaping @Sendable () -> Bool, completionIO: CompletionIO)
+    {
         self.runID = runID
         self.nonce = nonce
         packageSHA256 = sha
@@ -182,13 +185,13 @@ final class HTTPPluginOutboundProbe: @unchecked Sendable {
             overflow = true
         } else {
             switch outcome {
-            case .response(let status) where (100 ... 599).contains(status):
-                events.append(Event(binding: binding, outcome: "response", status: status))
-            case .response, .failed: events.append(Event(binding: binding, outcome: "failed", status: nil))
-            case .rejected: events.append(Event(binding: binding, outcome: "rejected", status: nil))
-            case .cancelled: events.append(Event(binding: binding, outcome: "cancelled", status: nil))
-            case .timedOut: events.append(Event(binding: binding, outcome: "timedOut", status: nil))
-            case .tooLarge: events.append(Event(binding: binding, outcome: "tooLarge", status: nil))
+                case let .response(status) where (100 ... 599).contains(status):
+                    events.append(Event(binding: binding, outcome: "response", status: status))
+                case .response, .failed: events.append(Event(binding: binding, outcome: "failed", status: nil))
+                case .rejected: events.append(Event(binding: binding, outcome: "rejected", status: nil))
+                case .cancelled: events.append(Event(binding: binding, outcome: "cancelled", status: nil))
+                case .timedOut: events.append(Event(binding: binding, outcome: "timedOut", status: nil))
+                case .tooLarge: events.append(Event(binding: binding, outcome: "tooLarge", status: nil))
             }
         }
         do { try persist() } catch { failed = true }
@@ -232,7 +235,7 @@ final class HTTPPluginOutboundProbe: @unchecked Sendable {
 
     private func persist() throws {
         try verifyAnchors()
-        try Self.writeLocked(receiptFD, try payload())
+        try Self.writeLocked(receiptFD, payload())
     }
 
     /// Publishes completion.json only after the staged payload is written, flushed and its one close succeeded.
@@ -323,7 +326,7 @@ final class HTTPPluginOutboundProbe: @unchecked Sendable {
               object["schemaVersion"] == .integer(1), object["runID"] == .string(runID),
               let nonce = object["nonce"]?.stringValue, (16 ... 64).contains(nonce.utf8.count),
               nonce.utf8.allSatisfy({ (65 ... 90).contains($0) || (97 ... 122).contains($0) ||
-                                    (48 ... 57).contains($0) || $0 == 45 || $0 == 95 }),
+                      (48 ... 57).contains($0) || $0 == 45 || $0 == 95 }),
               let sha = object["packageSHA256"]?.stringValue, sha.utf8.count == 64,
               sha.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else { throw Failure.ownership }
         return (nonce, sha)

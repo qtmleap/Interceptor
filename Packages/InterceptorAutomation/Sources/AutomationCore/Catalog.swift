@@ -32,14 +32,13 @@ public struct InstalledRevision: Equatable, Sendable {
 
     /// Stable unique key: source identity + plugin ID + revision digest.
     public var id: String {
-        let source: String
-        if case .repository(let url, _) = provenance.origin { source = url.canonical } else { source = "local" }
+        let source: String = if case let .repository(url, _) = provenance.origin { url.canonical } else { "local" }
         return "\(source)|\(package.manifest.id.uuidString)|\(package.revision)"
     }
 }
 
 public struct Catalog: Equatable, Sendable {
-    public internal(set) var repositories: [RepositoryRecord] = []   // includes hidden tombstones
+    public internal(set) var repositories: [RepositoryRecord] = [] // includes hidden tombstones
     public internal(set) var revisions: [InstalledRevision] = []
 
     public init() {}
@@ -67,25 +66,24 @@ enum TrustPlanner {
 
     static func plan(existing r: RepositoryRecord?, snapshot s: VerifiedSnapshot, now: Date) throws -> Plan {
         try RepositoryEnvelope.checkTime(s.index, now: now)
-        let incoming: TrustState
-        switch s.signature {
-        case .unsigned: incoming = .unsignedAcknowledged
-        case .signed(let k): incoming = .signedUnverified(k)
+        let incoming: TrustState = switch s.signature {
+            case .unsigned: .unsignedAcknowledged
+            case let .signed(k): .signedUnverified(k)
         }
         guard let r else { return Plan(trust: incoming, requiresAck: true) }
         guard r.repositoryID == s.index.id else { throw AutomationError.repositoryIdentityChanged }
 
         let trust: TrustState, ack: Bool
         switch (r.trust, s.signature) {
-        case (.pinned, .unsigned), (.signedUnverified, .unsigned): throw AutomationError.signatureRemoved
-        case (.pinned(let k), .signed(let n)):
-            guard k == n else { throw AutomationError.keyChanged }
-            trust = r.trust; ack = false
-        case (.signedUnverified(let k), .signed(let n)):
-            guard k == n else { throw AutomationError.keyChanged }
-            trust = r.trust; ack = !r.visible
-        case (.unsignedAcknowledged, .unsigned): trust = r.trust; ack = !r.visible
-        case (.unsignedAcknowledged, .signed): trust = incoming; ack = true
+            case (.pinned, .unsigned), (.signedUnverified, .unsigned): throw AutomationError.signatureRemoved
+            case let (.pinned(k), .signed(n)):
+                guard k == n else { throw AutomationError.keyChanged }
+                trust = r.trust; ack = false
+            case let (.signedUnverified(k), .signed(n)):
+                guard k == n else { throw AutomationError.keyChanged }
+                trust = r.trust; ack = !r.visible
+            case (.unsignedAcknowledged, .unsigned): trust = r.trust; ack = !r.visible
+            case (.unsignedAcknowledged, .signed): trust = incoming; ack = true
         }
         if s.index.sequence < r.sequence { throw AutomationError.rollback }
         if s.index.sequence == r.sequence, s.payloadDigest != r.payloadDigest { throw AutomationError.sameSequenceDifferentPayload }

@@ -62,8 +62,8 @@ bun run bundle   # wrangler deploy --dry-run --env test (デプロイしない)
 
 ## CI / デプロイの流用
 
-- `.github/workflows/integration.yaml`: 依存関係のインストール、テスト、型チェック、lint、Workers環境でのHTTPテスト、デプロイ用バンドルの確認を実行します。
-- `.github/workflows/deployment.yaml`: 手動のみ。`CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` secrets が必要。
+- `.github/workflows/integration.yaml`: 依存関係のインストール、テスト、型チェック、lint、Workers環境でのHTTPテスト、デプロイ用バンドルの確認を実行します（`Traffic Fixture`ジョブ、fixtureかworkflowを変更した場合のみ）。
+- `.github/workflows/deployment.yaml`の`Deploy Traffic Fixture`ジョブ: 手動のみ。`CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` secrets が必要。
   `env.test` (`interceptor-traffic-fixture`, workers.dev) へのみデプロイします。
 - デプロイは既定ブランチからの`workflow_dispatch`、または認証済みの環境で`wrangler deploy --env test`を実行します。
 

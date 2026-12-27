@@ -2,8 +2,8 @@ import AutomationCore
 import AutomationRepository
 import CryptoKit
 import Foundation
-import Observation
 @testable import Interceptor
+import Observation
 import XCTest
 
 @MainActor
@@ -25,7 +25,9 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let client = try FakeRepositoryClient(snapshot: AutomationFixtures.snapshot(packages: packages), packages: packages)
         let database = try database ?? PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
-                                              clock: { AutomationFixtures.now }, packageCatalog: database, automaticPackageBackfill: automaticPackageBackfill)
+                                              clock: { AutomationFixtures.now }, packageCatalog: database,
+                                              automaticPackageBackfill: automaticPackageBackfill,
+                                              hasCaptureConsent: { true })
         return (controller, store, client, database)
     }
 
@@ -34,7 +36,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let (controller, store, client, database) = try fixture(packages: [package])
         await controller.load()
         let accepted = try await controller.acceptRepository(client.snapshot, expecting: .absent,
-                                                               pinning: nil, acknowledgeUnverified: true)
+                                                             pinning: nil, acknowledgeUnverified: true)
         XCTAssertEqual(client.packageCount, 1)
         XCTAssertTrue(controller.scripts.isEmpty)
         let persisted = try await store.load()
@@ -46,7 +48,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         offline.packageError = URLError(.notConnectedToInternet)
         let reopened = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
         let restart = AutomationController(store: store, client: offline, executor: FakeScriptRunner(),
-                                          clock: { AutomationFixtures.now }, packageCatalog: reopened)
+                                           clock: { AutomationFixtures.now }, packageCatalog: reopened)
         await restart.load()
         let rows = try reopened.rows(visible: restart.repositories, installed: restart.scripts, query: "Durable",
                                      source: nil, category: .all)
@@ -86,10 +88,10 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let descriptor = DefaultRepository(url: snapshot.url, repositoryID: snapshot.index.id, fingerprint: fingerprint)
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
                                               clock: { AutomationFixtures.now }, defaultRepository: descriptor,
-                                              packageCatalog: database)
+                                              packageCatalog: database, hasCaptureConsent: { true })
         await controller.load()
         let record = try XCTUnwrap(controller.repositories.first)
-        guard case .pinned(let pinned) = record.trust else { return XCTFail("default source must retain the bundled pin") }
+        guard case let .pinned(pinned) = record.trust else { return XCTFail("default source must retain the bundled pin") }
         XCTAssertEqual(pinned.hex, fingerprint)
         XCTAssertTrue(try database.isComplete(snapshot))
         XCTAssertEqual(client.packageCount, 1)
@@ -97,7 +99,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
     }
 
     func testPreparationUsesAtMostThreeFetchesAndRefreshReusesExactDatabaseBytes() async throws {
-        let packages = try (0..<7).map { try AutomationFixtures.package(name: "Package \($0)") }
+        let packages = try (0 ..< 7).map { try AutomationFixtures.package(name: "Package \($0)") }
         let snapshot = try AutomationFixtures.snapshot(packages: packages)
         let client = BoundedLifecycleClient(snapshot: snapshot, packages: packages)
         let store = AutomationStore(fileURL: directory.appendingPathComponent("catalog.json"))
@@ -105,7 +107,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
                                               clock: { AutomationFixtures.now }, packageCatalog: database)
         let accepted = try await controller.acceptRepository(snapshot, expecting: .absent,
-                                                               pinning: nil, acknowledgeUnverified: true)
+                                                             pinning: nil, acknowledgeUnverified: true)
         let refreshed = try AutomationFixtures.snapshot(packages: packages, sequence: 2)
         _ = try await controller.refreshRepository(refreshed, expectedGeneration: accepted.generation)
         let counts = await client.counts()
@@ -121,7 +123,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let faulting = FailingLifecycleCatalog(base: backing)
         let (controller, store, client, _) = try fixture(packages: [old], database: faulting)
         let accepted = try await controller.acceptRepository(client.snapshot, expecting: .absent,
-                                                               pinning: nil, acknowledgeUnverified: true)
+                                                             pinning: nil, acknowledgeUnverified: true)
         let replacement = try AutomationFixtures.snapshot(packages: [old], sequence: 2)
         faulting.failStage = true
         do {
@@ -177,7 +179,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let (controller, _, client, _) = try fixture(packages: [package])
         do {
             _ = try await controller.acceptRepository(client.snapshot, expecting: .absent,
-                                                       pinning: nil, acknowledgeUnverified: false)
+                                                      pinning: nil, acknowledgeUnverified: false)
             XCTFail("acknowledgment is required")
         } catch { XCTAssertEqual(error as? AutomationError, .acknowledgmentRequired) }
         XCTAssertEqual(client.packageCount, 0)
@@ -201,6 +203,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         XCTAssertEqual(client.previewCount, 0)
         XCTAssertTrue(controller.scripts.isEmpty)
     }
+
     func testRemovingSourcePrunesItsUnreferencedStoredContent() async throws {
         let package = try AutomationFixtures.package(name: "Disposable metadata")
         let (controller, _, client, database) = try fixture(packages: [package])
@@ -353,7 +356,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let database = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
         let store = AutomationStore(fileURL: directory.appendingPathComponent("catalog.json"))
         let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now },
-                                              defaultRepository: descriptor, packageCatalog: database)
+                                              defaultRepository: descriptor, packageCatalog: database, hasCaptureConsent: { true })
         await controller.start()
         XCTAssertTrue(controller.repositories.isEmpty)
         XCTAssertEqual(client.previewCount, 1)
@@ -382,7 +385,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         let database = FailingLifecycleCatalog(base: base)
         database.synchronizeGate = syncGate
         database.gatedSynchronizeCall = 2
-        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database)
+        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database, hasCaptureConsent: { true })
         await controller.load()
         let started = await waitUntil { client.started.contains(old.manifest.id) }
         XCTAssertTrue(started)
@@ -424,7 +427,7 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         _ = try await store.accept(first, acknowledgeUnverified: true, now: AutomationFixtures.now)
         _ = try await store.accept(second, acknowledgeUnverified: true, now: AutomationFixtures.now)
         let database = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
-        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database)
+        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database, hasCaptureConsent: { true })
         await controller.load()
         let started = await waitUntil { client.started.contains(a.manifest.id) }
         XCTAssertTrue(started)
@@ -442,6 +445,25 @@ final class PackageCatalogLifecycleTests: XCTestCase {
         XCTAssertTrue(try database.isComplete(second))
     }
 
+    func testBackfillDoesNotStartWhenConsentIsWithdrawn() async throws {
+        let package = try AutomationFixtures.package(name: "Incomplete Repo")
+        let snapshot = try AutomationFixtures.snapshot(packages: [package])
+        let store = AutomationStore(fileURL: directory.appendingPathComponent("catalog.json"))
+        _ = try await store.accept(snapshot, acknowledgeUnverified: true, now: AutomationFixtures.now)
+        let client = FakeRepositoryClient(snapshot: snapshot, packages: [package])
+        let database = try PackageCatalogDatabase(url: directory.appendingPathComponent("PackageCatalog"))
+        XCTAssertFalse(try database.isComplete(snapshot))
+
+        let controller = AutomationController(store: store, client: client, executor: FakeScriptRunner(),
+                                              clock: { AutomationFixtures.now }, packageCatalog: database,
+                                              hasCaptureConsent: { false })
+        await controller.load()
+        await controller.refreshCatalog()
+        XCTAssertFalse(controller.isBackfillingPackages)
+        XCTAssertEqual(client.packageCount, 0)
+        XCTAssertFalse(try database.isComplete(snapshot))
+    }
+
     private func snapshot(packages: [PluginPackage], url: RepositoryURL) throws -> VerifiedSnapshot {
         let index: JSONValue = .object([
             "schemaVersion": .integer(1), "id": .string("11111111-1111-4111-8111-111111111111"), "name": .string("Example Repo"), "sequence": .integer(1),
@@ -449,10 +471,9 @@ final class PackageCatalogLifecycleTests: XCTestCase {
             "expiresAt": .string(AutomationFixtures.iso(AutomationFixtures.now.addingTimeInterval(86_400))),
             "plugins": .array(packages.map(AutomationFixtures.entry)),
         ])
-        let envelope: JSONValue = .object(["schemaVersion": .integer(1), "payload": .string(try index.data().base64EncodedString())])
+        let envelope: JSONValue = try .object(["schemaVersion": .integer(1), "payload": .string(index.data().base64EncodedString())])
         return try RepositoryEnvelope.verify(envelope: envelope.data(), url: url, now: AutomationFixtures.now)
     }
-
 }
 
 private enum LifecycleFailure: Error, Equatable { case stage }
@@ -471,19 +492,23 @@ private final class FailingLifecycleCatalog: PackageCatalogStoring {
         if failStage { throw LifecycleFailure.stage }
         try await base.stage(snapshot, packages: packages, leaseID: leaseID)
     }
+
     func synchronize(visible: [RepositoryRecord], installed: [InstalledRevision], receipt: UInt64) async throws {
         synchronizeCalls += 1
         if synchronizeCalls == gatedSynchronizeCall { await synchronizeGate?.wait() }
         if failSynchronize { throw LifecycleFailure.stage }
         try await base.synchronize(visible: visible, installed: installed, receipt: receipt)
     }
+
     func finish(leaseID: UUID, visible: [RepositoryRecord]) async throws {
         finishCalls.append(leaseID)
         try await base.finish(leaseID: leaseID, visible: visible)
     }
+
     func rows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?, category: PackageCatalogCategoryFilter) throws -> [PackageCatalogRow] {
         try base.rows(visible: visible, installed: installed, query: query, source: source, category: category)
     }
+
     func categories(in record: RepositoryRecord) throws -> [PackageCatalogCategory] { try base.categories(in: record) }
     func detail(in record: RepositoryRecord, entryID: UUID) throws -> PluginPackagePresentation? { try base.detail(in: record, entryID: entryID) }
     func packageBytes(in record: RepositoryRecord, entry: IndexEntry) throws -> Data? { try base.packageBytes(in: record, entry: entry) }
@@ -501,6 +526,7 @@ private actor BoundedLifecycleClient: RepositoryFetching {
         self.snapshot = snapshot
         self.packages = Dictionary(uniqueKeysWithValues: packages.map { ($0.manifest.id, $0) })
     }
+
     func preview(url: RepositoryURL, now: Date) async throws -> VerifiedSnapshot { snapshot }
     func fetchPackage(entry: IndexEntry, from snapshot: VerifiedSnapshot) async throws -> PluginPackage {
         total += 1; active += 1; maximum = max(maximum, active)
@@ -508,9 +534,9 @@ private actor BoundedLifecycleClient: RepositoryFetching {
         try await Task.sleep(nanoseconds: 10_000_000)
         return try XCTUnwrap(packages[entry.id])
     }
+
     func counts() -> (total: Int, maximum: Int) { (total, maximum) }
 }
-
 
 @MainActor
 private final class LifecycleGate {
@@ -519,6 +545,7 @@ private final class LifecycleGate {
     func wait() async {
         if !isOpen { await withCheckedContinuation { waiters.append($0) } }
     }
+
     func open() {
         isOpen = true
         let pending = waiters; waiters.removeAll()
@@ -546,6 +573,7 @@ private final class GatedLifecycleClient: RepositoryFetching, @unchecked Sendabl
         self.snapshot = snapshot; self.packages = Dictionary(uniqueKeysWithValues: packages.map { ($0.manifest.id, $0) })
         self.gate = gate; self.held = held; self.failing = failing
     }
+
     func preview(url: RepositoryURL, now: Date) async throws -> VerifiedSnapshot { snapshot }
     func fetchPackage(entry: IndexEntry, from snapshot: VerifiedSnapshot) async throws -> PluginPackage {
         lock.withLock { fetched.append(entry.id) }
@@ -567,12 +595,15 @@ private final class FailingLifecycleCoordinator: InstallationCoordinating, @unch
     func batch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID, now: Date) throws -> InstallationState {
         try base.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: now)
     }
+
     func importLocal(_ bytes: Data, operation: InstallationOperation, expectedSelectionGeneration: UUID) throws -> InstallationState {
         try base.importLocal(bytes, operation: operation, expectedSelectionGeneration: expectedSelectionGeneration)
     }
+
     func activate(revisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval, captureConsent: @Sendable () -> Bool) throws -> InstallationState {
         try base.activate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration, approval: approval, captureConsent: captureConsent)
     }
+
     func deactivate(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState { try base.deactivate(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration) }
     func delete(revisionID: String, expectedSelectionGeneration: UUID) throws -> InstallationState { try base.delete(revisionID: revisionID, expectedSelectionGeneration: expectedSelectionGeneration) }
     func update(_ request: InstallationRequest, baseRevisionID: String, expectedSelectionGeneration: UUID, approval: InstallationApproval?, now: Date, captureConsent: @Sendable () -> Bool) throws -> InstallationState {

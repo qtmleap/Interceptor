@@ -14,49 +14,49 @@ public enum JSONValue: Equatable, Sendable {
         return Data(out)
     }
 
-    public func jsonString() throws -> String { String(decoding: try data(), as: UTF8.self) }
+    public func jsonString() throws -> String { try String(decoding: data(), as: UTF8.self) }
 
-    public var objectValue: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }
-    public var stringValue: String? { if case .string(let s) = self { return s }; return nil }
-    public var arrayValue: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
+    public var objectValue: [String: JSONValue]? { if case let .object(o) = self { return o }; return nil }
+    public var stringValue: String? { if case let .string(s) = self { return s }; return nil }
+    public var arrayValue: [JSONValue]? { if case let .array(a) = self { return a }; return nil }
 
     /// Maximum container nesting (scalars 0, `{}` 1).
     var nesting: Int {
         switch self {
-        case .array(let a): return 1 + (a.map(\.nesting).max() ?? 0)
-        case .object(let o): return 1 + (o.values.map(\.nesting).max() ?? 0)
-        default: return 0
+            case let .array(a): 1 + (a.map(\.nesting).max() ?? 0)
+            case let .object(o): 1 + (o.values.map(\.nesting).max() ?? 0)
+            default: 0
         }
     }
 
     private func write(into out: inout [UInt8], depth: Int) throws {
         switch self {
-        case .null: out += Array("null".utf8)
-        case .bool(let b): out += Array((b ? "true" : "false").utf8)
-        case .integer(let n): out += Array(String(n).utf8)
-        case .double(let d):
-            guard d.isFinite else { throw AutomationError.invalidJSON }
-            out += Array(String(d).utf8)
-        case .string(let s): JSONValue.writeString(s, into: &out)
-        case .array(let a):
-            guard depth < Limits.depth else { throw AutomationError.limitExceeded }
-            out.append(UInt8(ascii: "["))
-            for (i, v) in a.enumerated() {
-                if i > 0 { out.append(UInt8(ascii: ",")) }
-                try v.write(into: &out, depth: depth + 1)
-            }
-            out.append(UInt8(ascii: "]"))
-        case .object(let o):
-            guard depth < Limits.depth else { throw AutomationError.limitExceeded }
-            out.append(UInt8(ascii: "{"))
-            let keys = o.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
-            for (i, k) in keys.enumerated() {
-                if i > 0 { out.append(UInt8(ascii: ",")) }
-                JSONValue.writeString(k, into: &out)
-                out.append(UInt8(ascii: ":"))
-                try o[k]!.write(into: &out, depth: depth + 1)
-            }
-            out.append(UInt8(ascii: "}"))
+            case .null: out += Array("null".utf8)
+            case let .bool(b): out += Array((b ? "true" : "false").utf8)
+            case let .integer(n): out += Array(String(n).utf8)
+            case let .double(d):
+                guard d.isFinite else { throw AutomationError.invalidJSON }
+                out += Array(String(d).utf8)
+            case let .string(s): JSONValue.writeString(s, into: &out)
+            case let .array(a):
+                guard depth < Limits.depth else { throw AutomationError.limitExceeded }
+                out.append(UInt8(ascii: "["))
+                for (i, v) in a.enumerated() {
+                    if i > 0 { out.append(UInt8(ascii: ",")) }
+                    try v.write(into: &out, depth: depth + 1)
+                }
+                out.append(UInt8(ascii: "]"))
+            case let .object(o):
+                guard depth < Limits.depth else { throw AutomationError.limitExceeded }
+                out.append(UInt8(ascii: "{"))
+                let keys = o.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                for (i, k) in keys.enumerated() {
+                    if i > 0 { out.append(UInt8(ascii: ",")) }
+                    JSONValue.writeString(k, into: &out)
+                    out.append(UInt8(ascii: ":"))
+                    try o[k]!.write(into: &out, depth: depth + 1)
+                }
+                out.append(UInt8(ascii: "}"))
         }
     }
 
@@ -64,15 +64,15 @@ public enum JSONValue: Equatable, Sendable {
         out.append(UInt8(ascii: "\""))
         for b in s.utf8 {
             switch b {
-            case UInt8(ascii: "\""): out += Array(#"\""#.utf8)
-            case UInt8(ascii: "\\"): out += Array(#"\\"#.utf8)
-            case 0x08: out += Array(#"\b"#.utf8)
-            case 0x09: out += Array(#"\t"#.utf8)
-            case 0x0A: out += Array(#"\n"#.utf8)
-            case 0x0C: out += Array(#"\f"#.utf8)
-            case 0x0D: out += Array(#"\r"#.utf8)
-            case 0..<0x20: out += Array(String(format: "\\u%04x", UInt32(b)).utf8)
-            default: out.append(b)
+                case UInt8(ascii: "\""): out += Array(#"\""#.utf8)
+                case UInt8(ascii: "\\"): out += Array(#"\\"#.utf8)
+                case 0x08: out += Array(#"\b"#.utf8)
+                case 0x09: out += Array(#"\t"#.utf8)
+                case 0x0A: out += Array(#"\n"#.utf8)
+                case 0x0C: out += Array(#"\f"#.utf8)
+                case 0x0D: out += Array(#"\r"#.utf8)
+                case 0 ..< 0x20: out += Array(String(format: "\\u%04x", UInt32(b)).utf8)
+                default: out.append(b)
             }
         }
         out.append(UInt8(ascii: "\""))

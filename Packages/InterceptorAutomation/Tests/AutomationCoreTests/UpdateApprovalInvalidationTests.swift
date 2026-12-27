@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class UpdateApprovalInvalidationTests: AutomationTestCase {
     private func package(_ source: String) throws -> PluginPackage {
@@ -11,6 +11,7 @@ final class UpdateApprovalInvalidationTests: AutomationTestCase {
         "write":{"requestBody":false,"responseBody":false},"endpointBindings":[],"settings":{}},"sourceFiles":{"a.js":"\(source)"}}
         """.utf8))
     }
+
     private func request(_ p: PluginPackage, file: URL, sequence: Int) async throws -> InstallationRequest {
         let snapshot = try snap(indexJSON(sequence: sequence, pkg: p.bytes))
         let repository = try await AutomationStore(fileURL: file).accept(snapshot, acknowledgeUnverified: true, now: now)
@@ -26,7 +27,7 @@ final class UpdateApprovalInvalidationTests: AutomationTestCase {
                 var state = try c.batch([initial], expectedSelectionGeneration: c.state().selectionGeneration, now: now)
                 let base = state.installed[0].id
                 state = try c.activate(revisionID: base, expectedSelectionGeneration: state.selectionGeneration,
-                    approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation), captureConsent: { true })
+                                       approval: .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation), captureConsent: { true })
                 let target = try (sameRevision ? p : package("// updated"))
                 let update = try await request(target, file: f, sequence: 2)
                 let approval = InstallationApproval(packageBytes: target.bytes, expectedGrantGeneration: state.activation.generation)
@@ -38,7 +39,8 @@ final class UpdateApprovalInvalidationTests: AutomationTestCase {
                 XCTAssertNotEqual(revoked.activation.generation, approval.expectedGrantGeneration)
                 XCTAssertTrue(revoked.activation.revisions.isEmpty)
                 XCTAssertThrowsError(try c.update(update, baseRevisionID: base, expectedSelectionGeneration: revoked.selectionGeneration,
-                    approval: approval, now: now, captureConsent: { XCTFail("Reject stale approval before consent"); return true })) {
+                                                  approval: approval, now: now, captureConsent: { XCTFail("Reject stale approval before consent"); return true }))
+                {
                     XCTAssertEqual($0 as? AutomationError, .staleSnapshot)
                 }
                 XCTAssertEqual(try Data(contentsOf: f), catalogBytes, "Rejected review must not stage bytes")
@@ -59,13 +61,14 @@ final class UpdateApprovalInvalidationTests: AutomationTestCase {
             let invalid = InstallationApproval(packageBytes: Data("not the reviewed package".utf8), expectedGrantGeneration: state.activation.generation)
             let catalogBytes = try Data(contentsOf: f), sharedBytes = try Data(contentsOf: activation)
             XCTAssertThrowsError(try c.update(update, baseRevisionID: state.installed[0].id,
-                expectedSelectionGeneration: state.selectionGeneration, approval: invalid, now: now, captureConsent: { false })) {
+                                              expectedSelectionGeneration: state.selectionGeneration, approval: invalid, now: now, captureConsent: { false }))
+            {
                 XCTAssertEqual($0 as? InstallationError, .approvalRequired)
             }
             XCTAssertEqual(try Data(contentsOf: f), catalogBytes)
             XCTAssertEqual(try Data(contentsOf: activation), sharedBytes)
             let result = try c.update(update, baseRevisionID: state.installed[0].id,
-                expectedSelectionGeneration: state.selectionGeneration, approval: nil, now: now, captureConsent: { false })
+                                      expectedSelectionGeneration: state.selectionGeneration, approval: nil, now: now, captureConsent: { false })
             XCTAssertEqual(result.installed.map(\.package.bytes), [target.bytes])
             XCTAssertEqual(result.activation, state.activation)
         }

@@ -1,6 +1,6 @@
-import XCTest
 import AutomationCore
 @testable import AutomationRuntime
+import XCTest
 
 /// Four dotted HTTP lifecycle phases through the real shared C runtime (`qjs_run_v2`).
 final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
@@ -14,21 +14,24 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
     /// Full strict schemaVersion 2 manifest (same shape as the SDK/CLI samples).
     private func manifest(matches: String? = nil, requestWrite: Bool = true, responseWrite: Bool = true,
                           metadata: String = #"["method","host","path","status"]"#, headers: String = #"["X-A"]"#,
-                          queryKeys: String = #"["q"]"#, bodyMode: String = "json", extra: String = "") -> Data {
+                          queryKeys: String = #"["q"]"#, bodyMode: String = "json", extra: String = "") -> Data
+    {
         Data(#"{"schemaVersion":2,"id":"\#(manifestID)","name":"Sample","version":"1.0.0","matches":[\#(matches ?? match)],"read":{"metadata":\#(metadata),"headers":\#(headers),"queryKeys":\#(queryKeys),"body":{"mode":"\#(bodyMode)"}},"write":{"requestBody":\#(requestWrite),"responseBody":\#(responseWrite)},"endpointBindings":[],"settings":{"limit":5}\#(extra)}"#.utf8)
     }
 
     /// Public envelope: no identity field; matching data is the unfiltered request/response.
     private func event(host: String = "api.example.com", method: String = "POST", path: String = "/search", status: Int = 200,
                        requestBody: String? = #"{"limit":10,"q":"x"}"#, responseBody: String? = #"{"ok":true}"#,
-                       envelope: String = "") -> Data {
+                       envelope: String = "") -> Data
+    {
         let rb = requestBody.map { #","body":\#($0)"# } ?? ""
         let sb = responseBody.map { #","body":\#($0)"# } ?? ""
         return Data(#"{\#(envelope)"request":{"method":"\#(method)","host":"\#(host)","path":"\#(path)","headers":{"x-a":"1","Authorization":"secret","X-Other":"o"},"query":{"q":"1","token":"t"}\#(rb)},"response":{"status":\#(status),"headers":{"X-A":"r","Set-Cookie":"c"}\#(sb)}}"#.utf8)
     }
 
     private func run(_ source: String, _ hook: JavaScriptHook, event: Data? = nil, manifest: Data? = nil,
-                     executor: JavaScriptExecutor = JavaScriptExecutor()) async throws -> [String: Any] {
+                     executor: JavaScriptExecutor = JavaScriptExecutor()) async throws -> [String: Any]
+    {
         let code = try JSONValue.string(source).jsonString()
         let manifestText = String(decoding: manifest ?? self.manifest(), as: UTF8.self)
         let packageText = "{\"manifest\":\(manifestText),\"sourceFiles\":{\"\(file)\":\(code)}}"
@@ -38,7 +41,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
     }
 
     private func expectError(_ expected: JavaScriptExecutionError, _ source: String, _ hook: JavaScriptHook = .requestEnter,
-                             event: Data? = nil, manifest: Data? = nil, line: UInt = #line) async {
+                             event: Data? = nil, manifest: Data? = nil, line: UInt = #line) async
+    {
         do {
             let r = try await run(source, hook, event: event, manifest: manifest)
             XCTFail("expected \(expected), got \(r)", line: line)
@@ -129,7 +133,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
         let src = attach("onEnter(){ throw new Error('must not run'); }")
         for ev in [event(host: "other.example.com"),
                    event(method: "GET"),
-                   event(path: "/search/x")] {
+                   event(path: "/search/x")]
+        {
             let r = try await run(src, .requestEnter, event: ev)
             XCTAssertEqual((r["actions"] as? [Any])?.count, 0)
         }
@@ -140,7 +145,7 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
             #"{"hosts":["api.example.com"],"methods":["POST"],"path":{"kind":"prefix","value":"/search"},"hooks":{"request":{"onEnter":"hooks/api.example.com/search/POST.js"}}}"#,
             #"{"hosts":["api.example.com"],"methods":["POST"],"path":{"kind":"exact","value":"/search"},"status":{"min":200,"max":299},"hooks":{"request":{"onEnter":"hooks/api.example.com/search/POST.js"}}}"#,
             #"{"hosts":["api.example.com","b.example.com"],"methods":["POST"],"path":{"kind":"exact","value":"/search"},"hooks":{"request":{"onEnter":"hooks/api.example.com/search/POST.js"}}}"#,
-            #"{"hosts":["api.example.com"],"methods":["POST","GET"],"path":{"kind":"exact","value":"/search"},"hooks":{"request":{"onEnter":"hooks/api.example.com/search/POST.js"}}}"#
+            #"{"hosts":["api.example.com"],"methods":["POST","GET"],"path":{"kind":"exact","value":"/search"},"hooks":{"request":{"onEnter":"hooks/api.example.com/search/POST.js"}}}"#,
         ] { await expectError(.invalidInput, attach("onEnter(){}"), manifest: manifest(matches: route)) }
     }
 
@@ -171,7 +176,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
                     "Interceptor.attach({other:{}})", "Interceptor.attach({request:null})",
                     "Interceptor.attach({get request(){throw new Error('getter');}})",
                     "Interceptor.attach(new Proxy({request:{onEnter(){}}},{ownKeys(){while(true){}}}))",
-                    "Interceptor.attach({request:{get onEnter(){while(true){}}}})"] {
+                    "Interceptor.attach({request:{get onEnter(){while(true){}}}})"]
+        {
             await expectError(.scriptError, bad)
         }
     }
@@ -210,7 +216,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(r["mutation"])
         XCTAssertEqual((r["actions"] as? [Any])?.count, 1)
         for edit in ["request.body = {}", "delete request.body.q", "request.body.nested = 1", "Object.defineProperty(request.body,'q',{value:1})",
-                     "Object.assign(request.body,{a:1})", "request.body.q = 'y'"] {
+                     "Object.assign(request.body,{a:1})", "request.body.q = 'y'"]
+        {
             await expectError(.scriptError, attach("onEnter(request) { \(edit); }"), manifest: manifest(requestWrite: false), line: #line)
         }
     }
@@ -245,7 +252,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
             for edit in ["response.request.method = 'GET'", "response.request.body.limit = 1", "response.request.headers['x-a'] = 'z'",
                          "response.request.query.q = '2'", "delete response.request.body", "response.request = null",
                          "response.status = 500", "response.headers['x-a'] = 'z'", "response.request.extra = 1",
-                         "Object.defineProperty(response.request, 'path', {value: '/x'})", "response.request.body.q += 'y'"] {
+                         "Object.defineProperty(response.request, 'path', {value: '/x'})", "response.request.body.q += 'y'"]
+            {
                 do {
                     let r = try await run(attach("", "\(phase)(response) { \(edit); }"), hook)
                     XCTFail("\(hook.rawValue): `\(edit)` accepted: \(r)")
@@ -258,7 +266,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
         for edit in ["request.method = 'GET'", "request.host = 'x'", "request.path = '/y'", "request.headers['x-a'] = '2'", "request.headers.n = '2'",
                      "delete request.headers['x-a']", "request.query.q = '2'", "request.query.n = '2'", "request.extra = 1", "config.limit = 9",
                      "config.n = 1", "delete config.limit", "Object.defineProperty(request, 'method', {value: 'GET'})",
-                     "Object.defineProperty(request.headers, 'x-a', {value: '2'})", "Object.setPrototypeOf(request, null)"] {
+                     "Object.defineProperty(request.headers, 'x-a', {value: '2'})", "Object.setPrototypeOf(request, null)"]
+        {
             do {
                 let r = try await run(attach("onEnter(request, config) { \(edit); }"), .requestEnter)
                 XCTFail("`\(edit)` accepted: \(r)")
@@ -305,7 +314,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
     func testInvalidMutatedBodiesFailClosed() async {
         for body in ["undefined", "() => 1", "Symbol('s')", "1n", "new Date(0)", "new Proxy({}, {})", "Promise.resolve(1)",
                      "(function(){ const o = {}; o.self = o; return o; })()", "{get x(){return 1;}}", "{[Symbol('k')]: 1}",
-                     "NaN", "Infinity", "'\\ud800'", "new Map()", "new String('x')"] {
+                     "NaN", "Infinity", "'\\ud800'", "new Map()", "new String('x')"]
+        {
             await expectError(.invalidResult, attach("onEnter(request) { request.body = \(body); }"))
         }
     }
@@ -314,7 +324,7 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
         await expectError(.invalidResult, attach("onEnter(request) { request.body = {a: 'x'.repeat(40000)}; }"))
     }
 
-    func testNonBodyChangesDoNotCreateMutation() async throws {
+    func testNonBodyChangesDoNotCreateMutation() async {
         for edit in ["request.method = 'GET'", "request.headers['x-b'] = '2'", "request.url = 'https://evil.example/'"] {
             await expectError(.scriptError, attach("onEnter(request) { \(edit); }"))
         }
@@ -327,7 +337,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
                     "{actions:[],mutation:{headers:{}}}", "{}", "[]", "1", "'s'", "Promise.resolve({actions:[]})", "new Proxy({actions:[]},{})",
                     "{get actions(){return [];}}", "{actions:[{type:'webhook',endpointId:'bad',json:{}}]}",
                     "{actions:[{type:'other',endpointId:'\(endpoint)',json:{}}]}", "{actions:new Proxy([],{})}", "{actions:[],[Symbol('x')]:1}",
-                    "{actions:[{type:'webhook',endpointId:'\(endpoint)',json:undefined}]}"] {
+                    "{actions:[{type:'webhook',endpointId:'\(endpoint)',json:undefined}]}"]
+        {
             await expectError(.invalidResult, attach("onEnter() { return \(ret); }"))
         }
     }
@@ -353,7 +364,7 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
         let src = "var counter = (typeof counter === 'undefined' ? 0 : counter) + 1; globalThis.leak = (globalThis.leak || 0) + 1;"
             + attach("onEnter(){ return {actions:[{type:'webhook',endpointId:'\(endpoint)',json:{counter:counter,leak:leak}}]}; }")
         let executor = JavaScriptExecutor()
-        for _ in 0..<3 {
+        for _ in 0 ..< 3 {
             let r = try await run(src, .requestEnter, executor: executor)
             let json = try XCTUnwrap(((r["actions"] as? [[String: Any]])?.first)?["json"] as? [String: Any])
             XCTAssertEqual(json["counter"] as? Int, 1)
@@ -556,17 +567,18 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
         await expectManifestRejected(Data(#"{"schemaVersion":1,"id":"\#(manifestID)","name":"x","version":"1.0.0","subscriptions":[],"read":{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"none"}},"endpointBindings":[],"settings":{}}"#.utf8))
     }
 
-    func testMissingRequiredManifestFieldsAreRejected() async {
+    func testMissingRequiredManifestFieldsAreRejected() async throws {
         let good = String(decoding: manifest(), as: UTF8.self)
         for key in ["schemaVersion", "id", "name", "version", "matches", "read", "write", "endpointBindings", "settings"] {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(good.utf8)) as? [String: Any] else { return XCTFail() }
             var copy = obj
             copy[key] = nil
-            await expectManifestRejected(try! JSONSerialization.data(withJSONObject: copy))
+            try await expectManifestRejected(JSONSerialization.data(withJSONObject: copy))
         }
         // Partial sub-objects.
         for (from, to) in [(#""queryKeys":["q"],"#, ""), (#""headers":["X-A"],"#, ""), (#""metadata":["method","host","path","status"],"#, ""),
-                           (#""body":{"mode":"json"}"#, #""body":{}"#), (#","responseBody":true"#, ""), (#""requestBody":true,"#, "")] {
+                           (#""body":{"mode":"json"}"#, #""body":{}"#), (#","responseBody":true"#, ""), (#""requestBody":true,"#, "")]
+        {
             await expectManifestRejected(Data(good.replacingOccurrences(of: from, with: to).utf8))
         }
     }
@@ -601,7 +613,8 @@ final class HTTPHooksRuntimeTests: XCTestCase, @unchecked Sendable {
                            (#""version":"1.0.0""#, #""version":"01.0.0""#), (#""name":"Sample""#, #""name":"""#),
                            (#""endpointBindings":[]"#, #""endpointBindings":["a","b","c","d","e"]"#),
                            (#""endpointBindings":[]"#, #""endpointBindings":["1bad"]"#), (#""endpointBindings":[]"#, #""endpointBindings":["a","a"]"#),
-                           (#""settings":{"limit":5}"#, #""settings":[]"#), (#""write":{"requestBody":true"#, #""write":{"requestBody":1"#)] {
+                           (#""settings":{"limit":5}"#, #""settings":[]"#), (#""write":{"requestBody":true"#, #""write":{"requestBody":1"#)]
+        {
             await expectManifestRejected(Data(good.replacingOccurrences(of: from, with: to).utf8))
         }
         // 17 registrations/matches.

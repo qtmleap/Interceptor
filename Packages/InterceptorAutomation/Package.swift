@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// Core-only QuickJS build; never compile its CLI, std/os library or module loader.
+/// Core-only QuickJS build; never compile its CLI, std/os library or module loader.
 let package = Package(
     name: "InterceptorAutomation",
     platforms: [.iOS(.v17), .macOS(.v14)],
@@ -15,7 +15,7 @@ let package = Package(
             sources: ["bridge.c", "Vendor/quickjs.c", "Vendor/dtoa.c", "Vendor/libregexp.c", "Vendor/libunicode.c", "Vendor/cutils.c"],
             publicHeadersPath: "include",
             cSettings: [.define("_GNU_SOURCE"), .define("CONFIG_VERSION", to: "\"2026-06-04\""), .headerSearchPath("Vendor"), .unsafeFlags(["-fwrapv", "-funsigned-char"])],
-            linkerSettings: [.linkedLibrary("m")]
+            linkerSettings: [.linkedLibrary("m")],
         ),
         .target(name: "AutomationRuntime", dependencies: ["CQuickJS", "AutomationCore"]),
         .target(name: "AutomationRepository", dependencies: ["AutomationCore"]),
@@ -23,5 +23,5 @@ let package = Package(
         .testTarget(name: "AutomationRuntimeTests", dependencies: ["AutomationRuntime", "AutomationCore", "CQuickJS"]),
         .testTarget(name: "AutomationCoreTests", dependencies: ["AutomationCore"]),
     ],
-    cLanguageStandard: .gnu11
+    cLanguageStandard: .gnu11,
 )

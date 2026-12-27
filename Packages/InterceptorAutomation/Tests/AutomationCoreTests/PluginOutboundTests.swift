@@ -1,5 +1,5 @@
-import XCTest
 @testable import AutomationCore
+import XCTest
 
 /// Optional schema-2 `outbound` declarations and exact HTTP intent validation (no networking).
 final class PluginOutboundTests: XCTestCase {
@@ -17,18 +17,23 @@ final class PluginOutboundTests: XCTestCase {
         if let outbound { fields.append(#""outbound":\#(outbound)"#) }
         return Data(#"{"manifest":{\#(fields.joined(separator: ","))},"sourceFiles":{"selected.js":"Interceptor.attach({response:{onEnter(){}}});"}}"#.utf8)
     }
+
     private func decl(url: String = "https://api.example.com/v1/profile", headers: String = #"["authorization"]"#, method: String = "GET", extra: String = "") -> String {
         #"{"profile":{"url":"\#(url)","method":"\#(method)","headers":\#(headers)\#(extra)}}"#
     }
+
     private func manifest(_ outbound: String? = nil) throws -> PluginManifest {
         try PluginPackage.validate(package(outbound: outbound ?? #"{"profile":\#(Self.profile)}"#)).manifest
     }
+
     private func rejects(_ outbound: String, line: UInt = #line) {
-        assertThrows(.invalidManifest, try PluginPackage.validate(package(outbound: outbound)), line: line)
+        try assertThrows(.invalidManifest, PluginPackage.validate(package(outbound: outbound)), line: line)
     }
+
     private func accepts(_ outbound: String, line: UInt = #line) {
         XCTAssertNoThrow(try PluginPackage.validate(package(outbound: outbound)), line: line)
     }
+
     private func action(binding: String = "profile", headers: String = #"{"authorization":"Bearer abc"}"#, extra: String = "") -> JSONValue {
         try! JSONValue(parsing: Data(#"{"type":"http","binding":"\#(binding)","headers":\#(headers)\#(extra)}"#.utf8))
     }
@@ -39,11 +44,37 @@ final class PluginOutboundTests: XCTestCase {
         XCTAssertTrue(try PluginPackage.validate(package(outbound: nil)).manifest.outbound.isEmpty)
         XCTAssertNoThrow(try PluginPackage.validate(package(outbound: "{}")))
         let v1 = Data(#"{"manifest":\#(manifestJSON(extra: #","outbound":{}"#)),"source":"function onRequest(){return {actions:[]}}"}"#.utf8)
-        assertThrows(.invalidManifest, try PluginPackage.validate(v1))
+        try assertThrows(.invalidManifest, PluginPackage.validate(v1))
+    }
+
+    func testFetchPermissionMatchesDeclaredSchemeHostPortAndMethod() throws {
+        let upload = #"{"url":"https://upload.example.com/v1","method":"POST","headers":[]}"#
+        let manifest = try manifest(#"{"profile":\#(Self.profile),"upload":\#(upload)}"#)
+        XCTAssertTrue(manifest.permitsFetch(method: "GET", url: "https://api.example.com/v1/profile"))
+        XCTAssertTrue(manifest.permitsFetch(method: "GET", url: "https://api.example.com/another/path"), "paths are not restricted")
+        XCTAssertTrue(manifest.permitsFetch(method: "POST", url: "https://upload.example.com/v1"))
+        for (method, url) in [
+            ("POST", "https://api.example.com/v1/profile"), ("GET", "https://upload.example.com/v1"),
+            ("PUT", "https://upload.example.com/v1"), ("GET", "https://evil.example.com/v1/profile"),
+            ("GET", "https://api.example.com.evil.example/v1/profile"), ("GET", "https://sub.api.example.com/v1/profile"),
+            ("GET", "http://api.example.com/v1/profile"), ("GET", "https://api.example.com:8443/v1/profile"),
+            ("GET", "https://api.example.com@evil.example.com/v1/profile"),
+        ] {
+            XCTAssertFalse(manifest.permitsFetch(method: method, url: url), "\(method) \(url)")
+        }
+        XCTAssertFalse(try PluginPackage.validate(package(outbound: nil)).manifest
+            .permitsFetch(method: "GET", url: "https://api.example.com/v1/profile"))
+    }
+
+    func testSendIntentsRequireAGetDeclaration() throws {
+        let manifest = try manifest(decl(method: "POST"))
+        XCTAssertThrowsError(try PluginOutboundIntent.validating(action(), manifest: manifest)) { error in
+            XCTAssertEqual(error as? PluginOutboundIntentError, .unsupportedMethod)
+        }
     }
 
     func testEndpointDerivedParts() throws {
-        let e = try manifest().outbound["profile"]!
+        let e = try XCTUnwrap(try manifest().outbound["profile"])
         XCTAssertEqual(e.host, "api.example.com")
         XCTAssertEqual(e.path, "/v1/profile")
     }
@@ -52,8 +83,11 @@ final class PluginOutboundTests: XCTestCase {
         accepts(decl())
         accepts(decl(headers: "[]"))
         rejects(decl(extra: #","body":""#))
-        rejects(decl(method: "POST"))
+        accepts(decl(method: "POST"))
+        accepts(decl(method: "PUT"))
+        rejects(decl(method: "DELETE"))
         rejects(decl(method: "get"))
+        rejects(decl(method: "post"))
         rejects(#"{"profile":{"url":"https://api.example.com/","method":"GET"}}"#)
         rejects(#"{"profile":{"url":"https://api.example.com/","headers":[]}}"#)
         rejects(#"{"profile":"https://api.example.com/"}"#)
@@ -93,7 +127,7 @@ final class PluginOutboundTests: XCTestCase {
         let prefix = "https://api.example.com"
         accepts(decl(url: prefix + "/" + String(repeating: "a", count: 1023)))
         rejects(decl(url: prefix + "/" + String(repeating: "a", count: 1024)))
-        let labels = (0..<4).map { _ in String(repeating: "a", count: 59) }.joined(separator: ".")
+        let labels = (0 ..< 4).map { _ in String(repeating: "a", count: 59) }.joined(separator: ".")
         accepts(decl(url: "https://\(labels).example.com/" + String(repeating: "a", count: 1023)))
     }
 
@@ -105,8 +139,8 @@ final class PluginOutboundTests: XCTestCase {
 
     func testHeaderNameRules() {
         accepts(decl(headers: #"["authorization","cookie","x-api-key","x_a","a1","!#$%&'*+-.^_`|~"]"#))
-        accepts(decl(headers: "[" + (0..<8).map { #""h\#($0)""# }.joined(separator: ",") + "]"))
-        rejects(decl(headers: "[" + (0..<9).map { #""h\#($0)""# }.joined(separator: ",") + "]"))
+        accepts(decl(headers: "[" + (0 ..< 8).map { #""h\#($0)""# }.joined(separator: ",") + "]"))
+        rejects(decl(headers: "[" + (0 ..< 9).map { #""h\#($0)""# }.joined(separator: ",") + "]"))
         rejects(decl(headers: #"["a","a"]"#))
         rejects(decl(headers: #"["Authorization"]"#))
         rejects(decl(headers: #"[""]"#))
@@ -117,7 +151,8 @@ final class PluginOutboundTests: XCTestCase {
         accepts(decl(headers: #"["\#(String(repeating: "a", count: 128))"]"#))
         rejects(decl(headers: "[1]"))
         for denied in ["host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "expect",
-                       "keep-alive", "set-cookie", "proxy-authorization", "proxy-x", "proxy-connection"] {
+                       "keep-alive", "set-cookie", "proxy-authorization", "proxy-x", "proxy-connection"]
+        {
             rejects(decl(headers: #"["\#(denied)"]"#))
         }
     }
@@ -157,12 +192,12 @@ final class PluginOutboundTests: XCTestCase {
         }
         bad(action(extra: #","method":"GET""#), .malformed)
         bad(action(extra: #","url":"https://evil.example/""#), .malformed)
-        bad(try JSONValue(parsing: Data(#"{"type":"http","binding":"profile"}"#.utf8)), .malformed)
-        bad(try JSONValue(parsing: Data(#"{"type":"http","headers":{}}"#.utf8)), .malformed)
-        bad(try JSONValue(parsing: Data(#"{"type":"webhook","binding":"profile","headers":{}}"#.utf8)), .malformed)
-        bad(try JSONValue(parsing: Data(#"{"type":"http","binding":1,"headers":{}}"#.utf8)), .malformed)
-        bad(try JSONValue(parsing: Data(#"{"type":"http","binding":"profile","headers":[]}"#.utf8)), .malformed)
-        bad(try JSONValue(parsing: Data(#"[]"#.utf8)), .malformed)
+        try bad(JSONValue(parsing: Data(#"{"type":"http","binding":"profile"}"#.utf8)), .malformed)
+        try bad(JSONValue(parsing: Data(#"{"type":"http","headers":{}}"#.utf8)), .malformed)
+        try bad(JSONValue(parsing: Data(#"{"type":"webhook","binding":"profile","headers":{}}"#.utf8)), .malformed)
+        try bad(JSONValue(parsing: Data(#"{"type":"http","binding":1,"headers":{}}"#.utf8)), .malformed)
+        try bad(JSONValue(parsing: Data(#"{"type":"http","binding":"profile","headers":[]}"#.utf8)), .malformed)
+        try bad(JSONValue(parsing: Data(#"[]"#.utf8)), .malformed)
         bad(action(binding: "other"), .unknownBinding)
         bad(action(binding: "alert"), .unknownBinding)
         bad(action(headers: #"{"x-other":"1"}"#), .undeclaredHeader)

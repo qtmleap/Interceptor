@@ -152,6 +152,7 @@ final class InterceptorTests: XCTestCase {
         CaptureAuthorization.revoke()
         XCTAssertThrowsError(try proxy.start())
         CaptureAuthorization.grant()
+        _ = await Mudmouth.default.reloadCAIdentityIfNeeded()
         try proxy.start()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 2
@@ -167,6 +168,7 @@ final class InterceptorTests: XCTestCase {
             XCTFail("Certificate listener must be closed after withdrawal")
         } catch { XCTAssertTrue(error is URLError) }
         CaptureAuthorization.grant()
+        _ = await Mudmouth.default.reloadCAIdentityIfNeeded()
         try proxy.start()
         let (_, restarted) = try await session.data(from: proxy.url)
         XCTAssertEqual((restarted as? HTTPURLResponse)?.statusCode, 200)

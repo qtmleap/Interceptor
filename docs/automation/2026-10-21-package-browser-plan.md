@@ -1,7 +1,7 @@
 # Package browser implementation
 
 > Implementation follows the user's current Sileo-style mocks and subsequent corrections.
-> Mock source: /Users/devonly/Developer/interceptor-live-scripts-20261018/Interceptor/docs/mock-diff/SPEC.md
+> Mock source: ~/Developer/interceptor-live-scripts-20261018/Interceptor/docs/mock-diff/SPEC.md
 > Native worktree: codex/http-hooks at f2a95a8c62aecda758bb79f22c11b1a4df019575, including preserved pre-existing working changes.
 > Evidence: build/http-hooks/live-completion/remaining-verification/native-browser-implementation/
 

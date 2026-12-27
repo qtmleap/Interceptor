@@ -4,6 +4,7 @@ import AutomationRuntime
 import Foundation
 import Mudmouth
 import Observation
+import os
 
 /// Shared app-owned automation state. Startup registers the default publisher when absent.
 /// Imports remain explicit disabled revisions; nothing executes except `ScriptSession.run`.
@@ -19,44 +20,60 @@ final class AutomationController {
 
     let packageCatalog: (any PackageCatalogStoring)?
     /// The display database is independent of authority, trust, and installation storage.
-    private(set) var packageCatalogError: Error?
+    var packageCatalogError: Error?
     /// Invalidates database presentation reads even when authority remains Equatable-equal.
     private(set) var packageCatalogRevision: UInt64 = 0
     @ObservationIgnored private var successfulPackageProjectionReceipt: UInt64?
     @ObservationIgnored private var pendingPackageLeaseIDs = Set<UUID>()
     @ObservationIgnored private var isDrainingPackageLeases = false
-    private(set) var packageCatalogBackfillErrors: [String: Error] = [:]
-    private(set) var isBackfillingPackages = false
-    @ObservationIgnored private let packageSynchronization: PackageCatalogSynchronization?
-    private let automaticPackageBackfill: Bool
+    var packageCatalogBackfillErrors: [String: Error] = [:]
+    var isBackfillingPackages = false
+    @ObservationIgnored let packageSynchronization: PackageCatalogSynchronization?
+    let automaticPackageBackfill: Bool
     @ObservationIgnored private var startupTask: Task<Void, Never>?
-    @ObservationIgnored private var packageBackfillTask: Task<Void, Never>?
-    @ObservationIgnored private var attemptedPackageBackfills = Set<String>()
+    @ObservationIgnored var packageBackfillTask: Task<Void, Never>?
+    /// Which backfill owns the handle and the loading state.
+    @ObservationIgnored var backfillGeneration: UInt64 = 0
+    let sourceRefresh = SourceRefresh()
+    @ObservationIgnored var attemptedPackageBackfills = Set<String>()
 
     let store: any AutomationStoring
     let client: any RepositoryFetching
     let executor: any ScriptRunning
-    let activationStore: PluginActivationStore?
-    let installationCoordinator: (any InstallationCoordinating)?
-    private let installationAvailable: Bool
+    private(set) var activationStore: PluginActivationStore?
+    private(set) var installationCoordinator: (any InstallationCoordinating)?
+    private var installationAvailable: Bool
+    /// Asked until the shared container can be reached; `nil` when the parts above are fixed.
+    private let sharedStorage: (@MainActor () -> SharedAutomationStorage?)?
     private(set) var installationState: InstallationState?
     private(set) var installationError: Error?
     private(set) var activationSnapshot: PluginActivationSnapshot?
     private(set) var activationError: Error?
     private(set) var pendingRevocations = Set<String>()
+    @ObservationIgnored private let pendingRevocationStore: PendingRevocationStore?
+    /// Which revisions were pending is not known: the list is unreadable or a write of it failed earlier.
+    @ObservationIgnored private var hasUnknownRevocations = false
+    /// The list could not be located, so it is still to be read. Unlike an unknown one, it has lost nothing.
+    @ObservationIgnored private var isRevocationListUnread = false
     private var activationErrorPreservesStore = false
-    private let hasCaptureConsent: @Sendable () -> Bool
+    let hasCaptureConsent: @Sendable () -> Bool
     private let stopCapture: @MainActor () -> Void
     private let clock: @Sendable () -> Date
     private let defaultRepository: DefaultRepository?
     /// Main-actor presentation order. Durable UUIDs are CAS tokens, never ordering tokens.
     @ObservationIgnored private var projectionReceipt: UInt64 = 0
     @ObservationIgnored private var projectionFailureReceipt: UInt64?
-    @ObservationIgnored private var revocationAttempts: [String: UInt64] = [:]
     @ObservationIgnored private var deletionAttempts: [String: UInt64] = [:]
     @ObservationIgnored private var revocationIntentReceipt: UInt64 = 0
-    /// Retained for the pending entry's lifetime, after its in-flight attempt has finished.
+    /// Taken with the intent and retained for the pending entry's lifetime, after its in-flight attempt has finished.
     @ObservationIgnored private var pendingRevocationReceipts: [String: UInt64] = [:]
+    private let backgroundTasks: BackgroundTaskSource
+    /// The presentation is still to be read after a change whose background time ran out.
+    @ObservationIgnored var isCatalogRefreshDeferred = false {
+        didSet { if isCatalogRefreshDeferred { catalogDeferralGeneration += 1 } }
+    }
+
+    @ObservationIgnored private var catalogDeferralGeneration: UInt64 = 0
 
     init(store: any AutomationStoring, client: any RepositoryFetching, executor: any ScriptRunning,
          clock: @escaping @Sendable () -> Date = { Date() }, defaultRepository: DefaultRepository? = nil,
@@ -64,8 +81,11 @@ final class AutomationController {
          automaticPackageBackfill: Bool = true,
          activationStore: PluginActivationStore? = nil,
          installationCoordinator: (any InstallationCoordinating)? = nil, installationAvailable: Bool = true,
+         pendingRevocationStore: PendingRevocationStore? = nil,
+         sharedStorage: (@MainActor () -> SharedAutomationStorage?)? = nil,
          hasCaptureConsent: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
-         stopCapture: @escaping @MainActor () -> Void = { Mudmouth.default.stopVPNTunnel() })
+         stopCapture: @escaping @MainActor () -> Void = { Tuberose.default.stopVPNTunnel() },
+         backgroundTasks: BackgroundTaskSource = .live)
     {
         self.packageCatalog = packageCatalog
         self.packageCatalogError = packageCatalogError
@@ -79,6 +99,49 @@ final class AutomationController {
         self.installationAvailable = installationAvailable
         self.hasCaptureConsent = hasCaptureConsent
         self.stopCapture = stopCapture
+        self.backgroundTasks = backgroundTasks
+        self.pendingRevocationStore = pendingRevocationStore
+        self.sharedStorage = sharedStorage
+        loadPersistedRevocations()
+        adoptSharedStorage()
+    }
+
+    private func loadPersistedRevocations() {
+        do {
+            try pendingRevocations.formUnion(pendingRevocationStore?.load() ?? [])
+            isRevocationListUnread = false
+        } catch is DecodingError {
+            // What was read is not a list, so what it named is lost.
+            isRevocationListUnread = false
+            hasUnknownRevocations = true
+        } catch {
+            // No container, or a read that failed: nothing is known to be lost, so it is read again.
+            isRevocationListUnread = true
+        }
+        // An earlier process may have lost an entry that never reached the list.
+        if pendingRevocationStore?.hasWriteFailure == true { hasUnknownRevocations = true }
+    }
+
+    /// Returns whether this call made the shared container available.
+    @discardableResult
+    private func adoptSharedStorage() -> Bool {
+        guard !installationAvailable, let shared = sharedStorage?() else { return false }
+        activationStore = shared.activationStore
+        installationCoordinator = shared.installationCoordinator
+        installationAvailable = true
+        // Neither a read still running without the container nor a failure for the lack of it says anything now.
+        _ = nextProjectionReceipt()
+        activationError = nil
+        activationErrorPreservesStore = false
+        loadPersistedRevocations()
+        return true
+    }
+
+    /// The container can be missing at launch and become reachable later, as when the history recovers. Reads again
+    /// what was read without it.
+    func refreshSharedStorageAvailability() async {
+        guard adoptSharedStorage(), isLoaded || startupTask != nil else { return }
+        await load()
     }
 
     var now: Date {
@@ -122,12 +185,22 @@ final class AutomationController {
 
     /// Startup work belongs to the app lifetime, independently of Plugins presentation.
     func start() async {
+        guard hasCaptureConsent() else { return }
         if startupTask == nil { startupTask = Task { await self.load() } }
         await startupTask?.value
     }
 
+    /// Cancels any in-flight catalog startup, package backfill or Refresh when consent is withdrawn.
+    func cancelStartup() {
+        startupTask?.cancel()
+        startupTask = nil
+        cancelPackageBackfill()
+        cancelSourceRefresh()
+    }
+
     func load() async {
         defer { isLoaded = true }
+        adoptSharedStorage()
         if installationCoordinator != nil {
             guard await refreshCatalog() else { return }
         } else {
@@ -135,6 +208,7 @@ final class AutomationController {
             guard await refreshCatalog() else { return }
             await reconcileActivation(approvals, catalog: catalog)
         }
+        await reconcilePersistedRevocations()
         do {
             try await bootstrapDefaultRepository()
         } catch is CancellationError {
@@ -150,17 +224,12 @@ final class AutomationController {
         }
     }
 
-    /// Explicit Sources refresh may retry an unavailable first-run publisher; tombstones remain final.
-    func retryDefaultRepository() async throws {
-        guard await refreshCatalog() else {
-            throw storeError ?? installationError ?? AutomationInputError.storeUnavailable
-        }
-        try await bootstrapDefaultRepository()
-    }
-
-    private func bootstrapDefaultRepository() async throws {
-        guard let source = defaultRepository, catalog.record(for: source.url) == nil else { return }
+    func bootstrapDefaultRepository() async throws {
+        try Task.checkCancellation()
+        guard hasCaptureConsent(), let source = defaultRepository, catalog.record(for: source.url) == nil else { return }
         let snapshot = try await client.preview(url: source.url, now: now)
+        try Task.checkCancellation()
+        guard hasCaptureConsent() else { return }
         _ = try await seedRepository(snapshot, descriptor: source)
         actionError = nil
     }
@@ -185,29 +254,32 @@ final class AutomationController {
         projectionFailureReceipt = nil
         if installationCoordinator != nil {
             do {
-                let observation = try await readInstallationReceipt(honorCancellation: false)
-                return observation.receipt == projectionReceipt
+                return try await readInstallationReceipt(honorCancellation: false).isCurrent
             } catch { return false } // The receipt-owning read publishes a current failure itself.
         }
         let synchronized = await synchronizePackageCatalog(visible: loaded.visibleRepositories, installed: loaded.revisions, receipt: receipt)
         guard receipt == projectionReceipt else { return false }
         publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
         catalog = loaded
-        schedulePackageBackfill()
         await drainPendingPackageLeases()
+        await schedulePackageBackfill()
+        // Asked after the last suspension: a later read that failed meanwhile has withdrawn what was published here.
         return receipt == projectionReceipt
     }
 
     var selectionGeneration: UUID? { installationState?.selectionGeneration }
 
     /// Cancellation is checked before admission, never after a confirmed durable publication.
-    private func withInstallation<T: Sendable>(honorCancellation: Bool = true,
-                                        _ body: @escaping @Sendable (any InstallationCoordinating) throws -> T) async throws -> T {
+    private func withInstallation<T: Sendable>(honorCancellation: Bool = true, expiration: GrantExpiration? = nil,
+                                               _ body: @escaping @Sendable (any InstallationCoordinating) throws -> T) async throws -> T
+    {
         guard installationAvailable, let coordinator = installationCoordinator else { throw InstallationError.activationUnavailable }
         let worker = Task.detached(priority: .userInitiated) {
             if honorCancellation { try Task.checkCancellation() }
-            return try body(coordinator)
+            guard let expiration else { return try body(coordinator) }
+            return try expiration.step { try body(coordinator) }
         }
+        expiration?.onExpiration { worker.cancel() }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: {
             if honorCancellation { worker.cancel() }
         }
@@ -228,12 +300,75 @@ final class AutomationController {
         return revocationIntentReceipt
     }
 
+    /// Whether no later revocation or deletion has taken over `id`: only then may one say how it ended.
+    private func ownsRevocationReceipt(_ id: String, _ receipt: UInt64?) -> Bool {
+        pendingRevocationReceipts[id] == receipt
+    }
+
     private func clearPendingRevocation(_ id: String) {
         pendingRevocations.remove(id)
         pendingRevocationReceipts.removeValue(forKey: id)
+        // A failed removal keeps the revision blocked, which is the safe direction.
+        try? pendingRevocationStore?.remove(id)
+        settleRevocationWriteFailure()
     }
 
-    private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, receipt: UInt64) {
+    /// Lifts the block left by a failed write once nothing remains to revoke and the list can be written again.
+    private func settleRevocationWriteFailure() {
+        // Writing an empty list over one not read yet would drop what it names.
+        guard let pendingRevocationStore, pendingRevocationStore.hasWriteFailure,
+              !isRevocationListUnread, !hasUnknownRevocations, pendingRevocations.isEmpty,
+              // Revocations still under way are listed already, and stay so.
+              (try? pendingRevocationStore.replace(intendedRevocations)) != nil else { return }
+        pendingRevocationStore.clearWriteFailure()
+    }
+
+    /// Listed ahead of a revocation or deletion that may still be under way. A superseded, fulfilled one has no receipt.
+    private var intendedRevocations: Set<String> {
+        Set(pendingRevocationReceipts.keys)
+    }
+
+    var needsRevocationReconciliation: Bool {
+        isRevocationListUnread || hasUnknownRevocations || !pendingRevocations.isEmpty
+            || pendingRevocationStore?.hasWriteFailure == true
+    }
+
+    /// Run again on each return to the app; Auto Connect and plugins stay blocked until it succeeds.
+    func retryPendingRevocations() async {
+        await runDeferredCatalogRefresh()
+        guard needsRevocationReconciliation else { return }
+        // The grants to revoke must be known first.
+        if hasUnknownRevocations, activationSnapshot == nil {
+            guard await refreshCatalog() else { return }
+            if installationCoordinator == nil { activationSnapshot = try? await activationStore?.snapshot() }
+        }
+        await reconcilePersistedRevocations()
+    }
+
+    /// Returns whether the revision was not already pending.
+    private func markRevocationPending(_ id: String) -> Bool {
+        try? pendingRevocationStore?.insert(id)
+        return pendingRevocations.insert(id).inserted
+    }
+
+    private func reconcilePersistedRevocations() async {
+        if isRevocationListUnread { loadPersistedRevocations() }
+        // Without the shared container the grants read as none, which settles nothing.
+        if hasUnknownRevocations, installationAvailable, let granted = activationSnapshot?.revisions.map(\.revisionID) {
+            // Which revisions were pending is unknown, so every grant is revoked and needs approval again.
+            pendingRevocations.formUnion(granted)
+            // Should this fail, the flag it leaves makes the next launch start over.
+            try? pendingRevocationStore?.replace(pendingRevocations.union(intendedRevocations))
+            hasUnknownRevocations = false
+        }
+        if !pendingRevocations.isEmpty {
+            await refreshActivation()
+        }
+        settleRevocationWriteFailure()
+    }
+
+    /// `isCurrent` says that no later read or change had started by the time this one returns.
+    private func readInstallationReceipt(honorCancellation: Bool) async throws -> (state: InstallationState, isCurrent: Bool) {
         let receipt = nextProjectionReceipt()
         do {
             let state = try await withInstallation(honorCancellation: honorCancellation) { try $0.state() }
@@ -242,11 +377,12 @@ final class AutomationController {
                 if receipt == projectionReceipt {
                     publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
                     applyInstallation(state)
-                    schedulePackageBackfill()
                     await drainPendingPackageLeases()
+                    await schedulePackageBackfill()
+                    return (state, receipt == projectionReceipt)
                 }
             }
-            return (state, receipt)
+            return (state, false)
         } catch is CancellationError {
             // Cancelling a request is not evidence that durable authority became unreadable.
             // Replace its invalidated observation once, without inheriting caller cancellation.
@@ -277,26 +413,61 @@ final class AutomationController {
     /// A mutation result is its durable receipt, not a current read. Delivery can lag another writer.
     /// Always re-read authority on success and failure; a refresh never retries an uncertain write.
     private func performInstallationMutation(
-        _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState
+        changesGrants: Bool = true,
+        background: GrantBackground? = nil,
+        onFailure: (Error) -> Void = { _ in },
+        _ body: @escaping @Sendable (any InstallationCoordinating) throws -> InstallationState,
     ) async throws -> InstallationState {
         _ = nextProjectionReceipt()
+        let background = background ?? beginGrantBackgroundTask()
+        defer { background.end() }
+        let expiration = background.expiration
+        let permits = changesGrants ? pendingRevocationStore : nil
+        // The publication a failure leaves under way, until `onFailure` has recorded what follows from it.
+        let unended = OSAllocatedUnfairLock<UUID?>(initialState: nil)
         do {
-            let receipt = try await withInstallation(body)
-            await refreshCatalog()
+            let receipt = try await withInstallation(expiration: expiration) { coordinator in
+                // In the worker, so no suspension separates either call from the publication.
+                guard let permits else { return try body(coordinator.publishing { try expiration.check() }) }
+                let publication = permits.beginGrantPublication()
+                do {
+                    let state = try body(coordinator.publishing {
+                        try permits.verifyGrantPublicationLease(publication)
+                        // Asked after the lease, which is persisted and can stall.
+                        try expiration.check()
+                    })
+                    permits.endGrantPublication(publication)
+                    return state
+                } catch {
+                    // Renewed for the way to the caller, unless it has lapsed already.
+                    try? permits.verifyGrantPublicationLease(publication)
+                    unended.withLock { $0 = publication }
+                    throw error
+                }
+            }
+            background.end()
+            await refreshCatalog(after: expiration)
             return receipt // No cancellation check after confirmed publication.
         } catch {
-            await refreshCatalog()
+            // The permits stay closed meanwhile, also after a failure that followed a publication that took effect.
+            onFailure(error)
+            permits?.endGrantPublication(unended.withLock { $0 })
+            background.end()
+            await refreshCatalog(after: expiration)
             throw error
         }
     }
 
     func commitInstallationBatch(_ requests: [InstallationRequest], expectedSelectionGeneration: UUID) async throws -> InstallationState {
         let clock = now
-        return try await performInstallationMutation { try $0.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: clock) }
+        return try await performInstallationMutation(changesGrants: false) {
+            try $0.batch(requests, expectedSelectionGeneration: expectedSelectionGeneration, now: clock)
+        }
     }
 
     func commitInstallationUpdate(_ request: InstallationRequest, baseRevisionID: String,
-                                  expectedSelectionGeneration: UUID, approval: InstallationApproval?) async throws -> InstallationState {
+                                  expectedSelectionGeneration: UUID, approval: InstallationApproval?) async throws -> InstallationState
+    {
         let (clock, consent) = (now, hasCaptureConsent)
         return try await performInstallationMutation {
             try $0.update(request, baseRevisionID: baseRevisionID, expectedSelectionGeneration: expectedSelectionGeneration,
@@ -331,7 +502,7 @@ final class AutomationController {
     @discardableResult
     func createExample(name: String) async -> InstalledRevision? {
         if installationCoordinator != nil {
-            do { return await importSelectedLocal(try AutomationTemplate.packageBytes(name: name)) }
+            do { return try await importSelectedLocal(AutomationTemplate.packageBytes(name: name)) }
             catch { actionError = error; return nil }
         }
         return await mutate { try await store.importLocal(AutomationTemplate.packageBytes(name: name)) }
@@ -356,7 +527,7 @@ final class AutomationController {
         guard storeError == nil else { actionError = AutomationInputError.storeUnavailable; return nil }
         do {
             let current = try await readInstallation()
-            let state = try await performInstallationMutation {
+            let state = try await performInstallationMutation(changesGrants: false) {
                 try $0.importLocal(bytes, operation: .add, expectedSelectionGeneration: current.selectionGeneration)
             }
             actionError = nil
@@ -368,40 +539,9 @@ final class AutomationController {
         } catch { actionError = error; return nil }
     }
 
-    private nonisolated static func readPackageBytes(at url: URL) throws -> Data {
-        let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard values.isRegularFile == true else { throw AutomationInputError.fileUnreadable }
-        if let size = values.fileSize, size > Limits.package {
-            throw AutomationInputError.fileTooLarge
-        }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var result = Data()
-        while let bytes = try handle.read(upToCount: min(65_536, Limits.package + 1 - result.count)), !bytes.isEmpty {
-            try Task.checkCancellation()
-            result.append(bytes)
-            guard result.count <= Limits.package else { throw AutomationInputError.fileTooLarge }
-        }
-        return result
-    }
-
     func deleteScript(id: String) async {
         if installationCoordinator != nil {
-            let attempt = nextRevocationIntentReceipt()
-            deletionAttempts[id] = attempt
-            let ownedPendingReceipt = pendingRevocationReceipts[id]
-            defer { if deletionAttempts[id] == attempt { deletionAttempts.removeValue(forKey: id) } }
-            do {
-                let current = try await readInstallation()
-                _ = try await performInstallationMutation { try $0.delete(revisionID: id, expectedSelectionGeneration: current.selectionGeneration) }
-                await prunePackageCatalog()
-                // The historical delete fulfilled only the pending intent it observed at admission.
-                // Identical bytes can have been reinstalled and revoked again before receipt delivery.
-                if pendingRevocationReceipts[id] == ownedPendingReceipt { clearPendingRevocation(id) }
-                if deletionAttempts[id] == attempt { actionError = nil }
-            } catch {
-                if deletionAttempts[id] == attempt { actionError = error }
-            }
+            await deleteSelection(id: id)
             return
         }
         // Only a known immutable v1 revision can skip revocation. Unknown IDs remain fail-closed.
@@ -418,15 +558,70 @@ final class AutomationController {
         await prunePackageCatalog()
     }
 
+    /// A revision that can be granted is revoked for as long as its deletion is not confirmed, as in
+    /// `revokeActivation`: listed before anything is awaited, and kept listed by a failure. Also one that reads as
+    /// disabled, as another window may enable it before the deletion gets the lock.
+    private func deleteSelection(id: String) async {
+        let attempt = nextRevocationIntentReceipt()
+        deletionAttempts[id] = attempt
+        defer { if deletionAttempts[id] == attempt { deletionAttempts.removeValue(forKey: id) } }
+        // Only a known v1 revision can never be granted. An unknown one counts as one that can.
+        let isListed = scripts.first { $0.id == id }?.package.manifest.schemaVersion != 1
+        let ownedPendingReceipt = isListed ? attempt : pendingRevocationReceipts[id]
+        if isListed {
+            pendingRevocationReceipts[id] = attempt
+            try? pendingRevocationStore?.insert(id)
+        }
+        let background = beginGrantBackgroundTask()
+        defer { background.end() }
+        var isRecorded = false
+        func recordFailure(_ error: Error) {
+            // A later intent for the revision has its own outcome to tell.
+            guard isListed, !isRecorded, ownsRevocationReceipt(id, attempt) else { return }
+            isRecorded = true
+            let newlyPending = markRevocationPending(id)
+            recordActivationFailure(error, preservesStore: true)
+            if newlyPending { stopCapture() }
+        }
+        // Read from the coordinator alone, which does not wait for the display database.
+        let current: InstallationState
+        do {
+            current = try await withInstallation(expiration: background.expiration) { try $0.state() }
+        } catch {
+            recordFailure(error)
+            if deletionAttempts[id] == attempt { actionError = error }
+            background.end()
+            await refreshCatalog(after: background.expiration)
+            return
+        }
+        do {
+            _ = try await performInstallationMutation(background: background, onFailure: recordFailure) {
+                try $0.delete(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
+            }
+            // The historical delete fulfilled only the pending intent it observed or listed at admission.
+            // Identical bytes can have been reinstalled and revoked again before receipt delivery.
+            if ownsRevocationReceipt(id, ownedPendingReceipt) {
+                clearPendingRevocation(id)
+                if isListed, pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
+            }
+            await prunePackageCatalog()
+            if deletionAttempts[id] == attempt { actionError = nil }
+        } catch {
+            recordFailure(error)
+            if deletionAttempts[id] == attempt { actionError = error }
+        }
+    }
+
     func refreshActivation() async {
         if installationCoordinator != nil {
             guard await refreshActivationProjection() else { return }
             for id in pendingRevocations.sorted() {
-                // A superseded read is not evidence that a pending revocation became orphaned.
-                guard await refreshActivationProjection() else { return }
+                // Neither a superseded read nor unknown authority is evidence that a pending revocation became orphaned.
+                guard await refreshActivationProjection(), let installed = installationState?.installed else { return }
                 guard pendingRevocations.contains(id) else { continue }
-                if installationState?.installed.contains(where: { $0.id == id }) == true {
-                    guard await revokeActivation(id: id) else { return }
+                if installed.contains(where: { $0.id == id }) {
+                    // Out of background time, reading for the next one would take the locks without it.
+                    guard await revokeActivation(id: id), !isCatalogRefreshDeferred else { return }
                 } else { clearPendingRevocation(id) }
             }
             if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
@@ -441,9 +636,13 @@ final class AutomationController {
     }
 
     private func refreshActivationProjection() async -> Bool {
+        let deferral = catalogDeferralGeneration
         let applied = await refreshCatalog()
+        // What was put off before this read began has now been read.
+        if applied, deferral == catalogDeferralGeneration { isCatalogRefreshDeferred = false }
         if !applied, projectionFailureReceipt == projectionReceipt,
-           let error = storeError ?? installationError {
+           let error = storeError ?? installationError
+        {
             recordActivationFailure(error, preservesStore: true)
         }
         return applied
@@ -463,8 +662,7 @@ final class AutomationController {
             let installed = Set(validatedCatalog.revisions.map(\.id))
             let orphaned = Set(earlier.revisions.map(\.revisionID).filter { !installed.contains($0) })
             for id in pendingRevocations.union(orphaned).sorted() {
-                guard storeError == nil else { return }
-                guard await revokeActivation(id: id) else { return }
+                guard storeError == nil, await revokeActivation(id: id) else { return }
             }
             if pendingRevocations.isEmpty {
                 activationError = nil
@@ -514,18 +712,30 @@ final class AutomationController {
                 guard receipt == projectionReceipt else { throw AutomationError.staleSnapshot }
                 publishPackageCatalogRevision(receipt: receipt, synchronized: synchronized)
                 catalog = current; storeError = nil
-                schedulePackageBackfill()
                 await drainPendingPackageLeases()
-            }
-            catch { storeError = error; throw error }
+                await schedulePackageBackfill()
+            } catch { storeError = error; throw error }
             guard current.revisions.contains(where: { $0.id == revision.id && $0.package.bytes == revision.package.bytes }) else {
                 throw AutomationError.staleSnapshot
             }
             await reconcileActivation(approvals, catalog: current)
             guard storeError == nil, activationError == nil, pendingRevocations.isEmpty else { return }
+            let background = beginGrantBackgroundTask()
+            defer { background.end() }
+            let expiration = background.expiration
+            let permits = pendingRevocationStore
+            let publication = permits?.beginGrantPublication()
+            defer { permits?.endGrantPublication(publication) }
             do {
-                activationSnapshot = try await activationStore.activate(revision.package, revisionID: revision.id,
-                                                                        expectedGeneration: expectedGeneration)
+                activationSnapshot = try await expiration.run {
+                    try await activationStore.activate(
+                        revision.package, revisionID: revision.id, expectedGeneration: expectedGeneration,
+                        beforePublish: {
+                            if let publication { try permits?.verifyGrantPublicationLease(publication) }
+                            try expiration.check()
+                        },
+                    )
+                }
                 activationError = nil
                 activationErrorPreservesStore = false
             } catch { recordActivationFailure(error, preservesStore: true) }
@@ -537,30 +747,60 @@ final class AutomationController {
 
     @discardableResult
     func revokeActivation(id: String) async -> Bool {
+        guard installationCoordinator != nil || activationStore != nil else { return true }
+        let attempt = nextRevocationIntentReceipt()
+        // Listed before anything is awaited, so that the revocation outlives an app suspended or quit meanwhile. A
+        // write that fails blocks everything until it is settled.
+        pendingRevocationReceipts[id] = attempt
+        try? pendingRevocationStore?.insert(id)
+        let background = beginGrantBackgroundTask()
+        defer { background.end() }
+        let expiration = background.expiration
         if installationCoordinator != nil {
-            let attempt = nextRevocationIntentReceipt()
-            revocationAttempts[id] = attempt
-            defer { if revocationAttempts[id] == attempt { revocationAttempts.removeValue(forKey: id) } }
+            var isRecorded = false
+            func recordFailure(_ error: Error) {
+                guard !isRecorded, ownsRevocationReceipt(id, attempt) else { return }
+                isRecorded = true
+                let newlyPending = markRevocationPending(id)
+                recordActivationFailure(error, preservesStore: true)
+                if newlyPending { stopCapture() }
+            }
+            // Read from the coordinator alone, which does not wait for the display database.
+            let current: InstallationState
             do {
-                let current = try await readInstallation()
-                _ = try await performInstallationMutation { try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration) }
-                if revocationAttempts[id] == attempt {
+                current = try await withInstallation(expiration: expiration) { try $0.state() }
+            } catch {
+                recordFailure(error) // The read failed, before any publication began.
+                background.end()
+                await refreshCatalog(after: expiration)
+                return false
+            }
+            do {
+                _ = try await performInstallationMutation(background: background, onFailure: recordFailure) {
+                    try $0.deactivate(revisionID: id, expectedSelectionGeneration: current.selectionGeneration)
+                }
+                if ownsRevocationReceipt(id, attempt) {
                     clearPendingRevocation(id)
                     if pendingRevocations.isEmpty { activationError = nil; activationErrorPreservesStore = false }
                 }
                 return true
             } catch {
-                guard revocationAttempts[id] == attempt else { return false }
-                let newlyPending = pendingRevocations.insert(id).inserted
-                pendingRevocationReceipts[id] = attempt
-                recordActivationFailure(error, preservesStore: true)
-                if newlyPending { stopCapture() }
+                recordFailure(error)
                 return false
             }
         }
         guard let activationStore else { return true }
+        let permits = pendingRevocationStore
+        let publication = permits?.beginGrantPublication()
+        defer { permits?.endGrantPublication(publication) }
         do {
-            activationSnapshot = try await activationStore.revoke(revisionID: id)
+            activationSnapshot = try await expiration.run {
+                try await activationStore.revoke(revisionID: id, beforePublish: {
+                    if let publication { try permits?.verifyGrantPublicationLease(publication) }
+                    try expiration.check()
+                })
+            }
+            guard ownsRevocationReceipt(id, attempt) else { return true }
             clearPendingRevocation(id)
             if pendingRevocations.isEmpty {
                 activationError = nil
@@ -568,7 +808,8 @@ final class AutomationController {
             }
             return true
         } catch {
-            let newlyPending = pendingRevocations.insert(id).inserted
+            guard ownsRevocationReceipt(id, attempt) else { return false }
+            let newlyPending = markRevocationPending(id)
             recordActivationFailure(error, preservesStore: true)
             // One shutdown request for this pending operation. Passive retries must not repeatedly
             // stop a manually reconnected tunnel. Persisted revocation has not succeeded.
@@ -577,6 +818,10 @@ final class AutomationController {
             }
             return false
         }
+    }
+
+    private func beginGrantBackgroundTask() -> GrantBackground {
+        GrantBackground(backgroundTasks)
     }
 
     private func recordActivationFailure(_ error: Error, preservesStore: Bool) {
@@ -600,17 +845,18 @@ final class AutomationController {
 
     /// All source publication paths stage package content before Core's authoritative transaction.
     func acceptRepository(_ snapshot: VerifiedSnapshot, expecting: RepositoryAcceptanceExpectation,
-                          pinning fingerprint: String?, acknowledgeUnverified: Bool) async throws -> RepositoryRecord {
+                          pinning fingerprint: String?, acknowledgeUnverified: Bool) async throws -> RepositoryRecord
+    {
         try await ingestRepository(snapshot, acknowledgeUnverified: acknowledgeUnverified, preflight: {
             let current = try await self.store.load().record(for: snapshot.url)
             switch expecting {
-            case .absent:
-                guard current == nil else { throw AutomationError.staleSnapshot }
-            case .generation(let generation):
-                guard current?.generation == generation else { throw AutomationError.staleSnapshot }
+                case .absent:
+                    guard current == nil else { throw AutomationError.staleSnapshot }
+                case let .generation(generation):
+                    guard current?.generation == generation else { throw AutomationError.staleSnapshot }
             }
             if let fingerprint {
-                guard case .signed(let key) = snapshot.signature, key.hex == fingerprint.lowercased() else {
+                guard case let .signed(key) = snapshot.signature, key.hex == fingerprint.lowercased() else {
                     throw AutomationError.fingerprintMismatch
                 }
             }
@@ -623,7 +869,8 @@ final class AutomationController {
     }
 
     func refreshRepository(_ snapshot: VerifiedSnapshot, expectedGeneration: UUID,
-                           acknowledgeUnverified: Bool = false) async throws -> RepositoryRecord {
+                           acknowledgeUnverified: Bool = false) async throws -> RepositoryRecord
+    {
         try await ingestRepository(snapshot, acknowledgeUnverified: acknowledgeUnverified, preflight: {
             let current = try await self.store.load().record(for: snapshot.url)
             guard current?.visible == true, current?.generation == expectedGeneration else {
@@ -638,7 +885,7 @@ final class AutomationController {
     private func seedRepository(_ snapshot: VerifiedSnapshot, descriptor: DefaultRepository) async throws -> RepositoryRecord {
         guard snapshot.url == descriptor.url else { throw AutomationError.invalidURL }
         guard snapshot.index.id == descriptor.repositoryID else { throw AutomationError.repositoryIdentityChanged }
-        guard case .signed(let key) = snapshot.signature, key.hex == descriptor.fingerprint else {
+        guard case let .signed(key) = snapshot.signature, key.hex == descriptor.fingerprint else {
             throw AutomationError.fingerprintMismatch
         }
         return try await ingestRepository(snapshot, acknowledgeUnverified: true) {
@@ -649,7 +896,8 @@ final class AutomationController {
 
     private func ingestRepository(_ snapshot: VerifiedSnapshot, acknowledgeUnverified: Bool,
                                   preflight: () async throws -> Void = {},
-                                  publish: () async throws -> RepositoryRecord) async throws -> RepositoryRecord {
+                                  publish: () async throws -> RepositoryRecord) async throws -> RepositoryRecord
+    {
         guard storeError == nil else { throw AutomationInputError.storeUnavailable }
         let leaseID = UUID()
         do {
@@ -674,12 +922,12 @@ final class AutomationController {
             await refreshCatalog()
             await finishPackageLease(leaseID)
             let failure = recordPackageFailure(error)
-            if !(error is CancellationError) { actionError = failure }
+            if !(error is CancellationError), !Task.isCancelled { actionError = failure }
             throw failure
         }
     }
 
-    private func recordPackageFailure(_ error: Error) -> Error {
+    func recordPackageFailure(_ error: Error) -> Error {
         if let failure = error as? PackageCatalogStorageFailure {
             packageCatalogError = failure.underlying
             return failure.underlying
@@ -707,7 +955,7 @@ final class AutomationController {
         packageCatalogRevision += 1
     }
 
-    private func finishPackageLease(_ leaseID: UUID) async {
+    func finishPackageLease(_ leaseID: UUID) async {
         guard packageCatalog != nil else { return }
         pendingPackageLeaseIDs.insert(leaseID)
         await drainPendingPackageLeases()
@@ -737,104 +985,9 @@ final class AutomationController {
         }
     }
 
-    private func isCurrentPackageSnapshot(_ snapshot: VerifiedSnapshot) -> Bool {
+    func isCurrentPackageSnapshot(_ snapshot: VerifiedSnapshot) -> Bool {
         catalog.record(for: snapshot.url).map {
             $0.visible && $0.payloadDigest == snapshot.payloadDigest && $0.repositoryID == snapshot.index.id
         } == true
-    }
-
-    private func schedulePackageBackfill() {
-        guard automaticPackageBackfill, let packageCatalog, let packageSynchronization, packageBackfillTask == nil else { return }
-        let pending: [VerifiedSnapshot]
-        do {
-            pending = try repositories.compactMap { record in
-                guard let snapshot = record.snapshot,
-                      !attemptedPackageBackfills.contains(packageBackfillIdentity(snapshot)),
-                      try !packageCatalog.isComplete(snapshot) else { return nil }
-                return snapshot
-            }
-        } catch { packageCatalogError = error; return }
-        guard !pending.isEmpty else { return }
-        isBackfillingPackages = true
-        packageBackfillTask = Task { [weak self] in
-            guard let self else { return }
-            for snapshot in pending {
-                let leaseID = UUID()
-                var failure: Error?
-                var didStart = false
-                do {
-                    try await packageSynchronization.stage(snapshot, installed: scripts, leaseID: leaseID) {
-                        let identity = self.packageBackfillIdentity(snapshot)
-                        guard self.isCurrentPackageSnapshot(snapshot), !self.attemptedPackageBackfills.contains(identity) else { return false }
-                        do { if try packageCatalog.isComplete(snapshot) { return false } }
-                        catch { throw PackageCatalogStorageFailure(underlying: error) }
-                        self.attemptedPackageBackfills.insert(identity)
-                        didStart = true
-                        return true
-                    }
-                } catch { failure = error }
-                guard didStart || failure != nil else { continue }
-                await refreshCatalog()
-                await finishPackageLease(leaseID)
-                guard isCurrentPackageSnapshot(snapshot) else { continue }
-                if let failure {
-                    do {
-                        if try !packageCatalog.isComplete(snapshot) {
-                            packageCatalogBackfillErrors[snapshot.url.canonical] = recordPackageFailure(failure)
-                        }
-                    } catch { packageCatalogError = error }
-                } else {
-                    packageCatalogBackfillErrors.removeValue(forKey: snapshot.url.canonical)
-                }
-            }
-            packageBackfillTask = nil
-            isBackfillingPackages = false
-            if !Task.isCancelled { schedulePackageBackfill() }
-        }
-    }
-
-    private func packageBackfillIdentity(_ snapshot: VerifiedSnapshot) -> String {
-        snapshot.url.canonical + "|" + snapshot.index.id.uuidString + "|" + snapshot.payloadDigest
-    }
-
-    // MARK: Stable file location
-
-    private static var testStoreName: String? {
-        #if DEBUG
-        if let name = ProcessInfo.processInfo.environment["INTERCEPTOR_TEST_AUTOMATION_STORE"], name.hasPrefix("Interceptor.UITests."),
-           name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" })
-        {
-            return name
-        }
-        #endif
-        return nil
-    }
-
-    /// `Application Support/Interceptor/Automation/catalog.json`; the store applies backup exclusion and file protection.
-    static func defaultStoreURL() -> URL {
-        var base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        if let name = testStoreName {
-            base.append(path: name, directoryHint: .isDirectory)
-        }
-        return base.appending(path: "Interceptor/Automation/catalog.json")
-    }
-
-    static func live() -> AutomationController {
-        let catalogURL = defaultStoreURL(), activationURL = AutomationSharedConfiguration.activationURL()
-        let database: PackageCatalogDatabase?
-        let databaseError: Error?
-        do {
-            database = try PackageCatalogDatabase(url: catalogURL.deletingLastPathComponent().appendingPathComponent("PackageCatalog"))
-            databaseError = nil
-        } catch {
-            database = nil
-            databaseError = error
-        }
-        return AutomationController(store: AutomationStore(fileURL: catalogURL), client: RepositoryClient(), executor: JavaScriptExecutor(),
-                             defaultRepository: testStoreName == nil ? .official : nil,
-                             packageCatalog: database, packageCatalogError: databaseError,
-                             activationStore: activationURL.map { PluginActivationStore(fileURL: $0, catalogURL: catalogURL) },
-                             installationCoordinator: InstallationCoordinator(catalogURL: catalogURL, activationURL: activationURL),
-                             installationAvailable: activationURL != nil)
     }
 }

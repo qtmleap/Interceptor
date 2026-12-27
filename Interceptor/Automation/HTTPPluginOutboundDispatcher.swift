@@ -8,27 +8,37 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
     private let lock = NSLock()
     private let transport: any HTTPPluginOutboundTransport
     private let observer: Observer?
+    private let diagnostics: PluginDiagnosticsRecorder?
     private var entries: [UUID: Entry] = [:]
     private var invalidated = false
     private var pendingCallbacks = 0
     private var drainWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private static let capacity = 4
 
-    init(transport: any HTTPPluginOutboundTransport = HTTPPluginDirectTransport(), observer: Observer? = nil) {
+    convenience init(transport: any HTTPPluginOutboundTransport = HTTPPluginDirectTransport(), observer: Observer? = nil) {
+        self.init(transport: transport, observer: observer, diagnostics: nil)
+    }
+
+    /// No defaults, so a trailing closure can only ever be the observer of the initializer above.
+    init(transport: any HTTPPluginOutboundTransport, observer: Observer?, diagnostics: PluginDiagnosticsRecorder?) {
         self.transport = transport
         self.observer = observer
+        self.diagnostics = diagnostics
     }
 
     var isActive: Bool { lock.withLock { !invalidated } }
 
     /// Reserves slots before creating tasks; suspended DNS/TLS work can never create an unbounded mailbox.
+    /// `isPermitted` is the synchronous part of the authorization, asked where the bytes leave.
     @discardableResult
-    func submit(_ intents: [PluginOutboundIntent], isAuthorized: @escaping @Sendable () async -> Bool) -> Int {
+    func submit(_ intents: [PluginOutboundIntent], isPermitted: @escaping @Sendable () -> Bool = { true },
+                isAuthorized: @escaping @Sendable () async -> Bool) -> Int
+    {
         var admitted = 0
         for intent in intents {
             let decision: (id: UUID?, notify: Bool) = lock.withLock {
-                // No new callbacks after shutdown can extend an already completed drain.
-                guard !invalidated else { return (nil, false) }
+                // No new callbacks after shutdown can extend an already completed drain. A cancelled caller's work is discarded.
+                guard !invalidated, !Task.isCancelled else { return (nil, false) }
                 guard entries.count < Self.capacity else {
                     pendingCallbacks += 1
                     return (nil, true)
@@ -39,6 +49,7 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
             }
             guard let id = decision.id else {
                 if decision.notify {
+                    diagnostics?(PluginDiagnosticSubject(host: intent.endpoint.host, pluginID: nil), .rejectedBusy)
                     observer?(intent.binding, .rejected)
                     callbackFinished()
                 }
@@ -50,15 +61,16 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
                     guard !Task.isCancelled, isLive(id), await isAuthorized() else { return false }
                     return !Task.isCancelled && isLive(id)
                 }
-                let outcome: HTTPPluginOutboundOutcome
-                if await authorization() {
-                    outcome = await transport.perform(
-                        HTTPPluginOutboundRequest(host: intent.endpoint.host, path: intent.endpoint.path, headers: intent.headers),
+                let outcome: HTTPPluginOutboundOutcome = if await authorization() {
+                    await transport.perform(
+                        HTTPPluginOutboundRequest(host: intent.endpoint.host, path: intent.endpoint.path, headers: intent.headers,
+                                                  isPermitted: isPermitted),
                         isAuthorized: authorization,
                     )
                 } else {
-                    outcome = Task.isCancelled || !isLive(id) ? .cancelled : .rejected
+                    Task.isCancelled || !isLive(id) ? .cancelled : .rejected
                 }
+                record(outcome, host: intent.endpoint.host, id: id)
                 finish(id, binding: intent.binding, outcome: outcome)
             }
             let retained = lock.withLock {
@@ -76,13 +88,25 @@ final class HTTPPluginOutboundDispatcher: @unchecked Sendable {
     func shutdown() {
         let tasks = lock.withLock {
             invalidated = true
-            let tasks = entries.values.compactMap(\.task)
-            return tasks
+            return entries.values.compactMap(\.task)
         }
         for task in tasks { task.cancel() }
     }
 
     private func isLive(_ id: UUID) -> Bool { lock.withLock { !invalidated && entries[id] != nil } }
+
+    /// Only failures are kept, and never for work a shutdown cancelled.
+    private func record(_ outcome: HTTPPluginOutboundOutcome, host: String, id: UUID) {
+        guard isLive(id) else { return }
+        let failure: PluginExecutionOutcome
+        switch outcome {
+            case .cancelled: return
+            case let .response(status) where status < 400: return
+            case .timedOut: failure = .timedOut
+            case .response, .rejected, .failed, .tooLarge: failure = .failed
+        }
+        diagnostics?(PluginDiagnosticSubject(host: host, pluginID: nil), failure)
+    }
 
     private func finish(_ id: UUID, binding: String, outcome: HTTPPluginOutboundOutcome) {
         let cancelled = lock.withLock {

@@ -115,8 +115,7 @@ final class SSLProxyingListStore: ObservableObject {
 
     /// Recovery from `loadError`: replaces the unreadable blob with the default list.
     func reset() {
-        guard loadError != nil else { return }
-        guard (try? persist(Self.defaultOptions)) != nil else { return }
+        guard loadError != nil, (try? persist(Self.defaultOptions)) != nil else { return }
         options = Self.defaultOptions
         loadError = nil
     }

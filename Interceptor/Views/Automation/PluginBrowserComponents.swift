@@ -109,7 +109,7 @@ struct PluginPackageHero: View {
     var actionTitle: LocalizedStringKey?
     var isActionEnabled = true
     var isWorking = false
-    var modifyActions: PluginPackageModifyActions? = nil
+    var modifyActions: PluginPackageModifyActions?
     var action: () -> Void = {}
     @State private var showModify = false
 

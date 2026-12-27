@@ -86,3 +86,17 @@ struct PluginPackagePresentation: Equatable, Sendable {
         return String(decoding: pretty, as: UTF8.self)
     }
 }
+
+extension PluginBrowserModel {
+    nonisolated static func targetHosts(_ manifest: PluginManifest) -> [String] {
+        Array(Set(manifest.matches.flatMap(\.hosts) + manifest.subscriptions.flatMap(\.hosts))).sorted()
+    }
+
+    nonisolated static func sourceFiles(in package: PluginPackage) -> [String] {
+        package.manifest.schemaVersion == 2 ? package.sourceFiles.keys.sorted() : ["script.js"]
+    }
+
+    nonisolated static func matchingRules(in manifest: PluginManifest, file: String) -> [PluginBrowserRule] {
+        PluginPackagePresentation.matchingRules(in: manifest, file: file)
+    }
+}

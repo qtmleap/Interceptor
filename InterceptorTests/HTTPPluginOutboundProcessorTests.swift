@@ -11,20 +11,24 @@ final class HTTPPluginOutboundProcessorTests: XCTestCase, @unchecked Sendable {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("OutboundProcessor-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
+
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
 
     private func harness(_ packages: [PluginPackage], transport: OutboundRecordingTransport,
                          consent: @escaping @Sendable () -> Bool = { true },
-                         observer: HTTPPluginOutboundDispatcher.Observer? = nil) async throws -> (HTTPPluginProcessor, PluginActivationStore) {
+                         observer: HTTPPluginOutboundDispatcher.Observer? = nil) async throws -> (HTTPPluginProcessor, PluginActivationStore)
+    {
         let (store, revisions) = try await AutomationFixtures.activationContext(packages: packages, activationURL: directory.appendingPathComponent("active.json"))
         var snapshot = try await store.snapshot()
         for revision in revisions { snapshot = try await store.activate(revision.package, revisionID: revision.id, expectedGeneration: snapshot.generation) }
         return (HTTPPluginProcessor(store: store, snapshot: snapshot, hasCaptureConsent: consent,
                                     outboundTransport: transport, outboundObserver: observer), store)
     }
+
     private var request: HTTPPluginRequest {
         HTTPPluginRequest(id: UUID(), method: "GET", host: "api.example.com", path: "/credentials", headers: [:], body: Data())
     }
+
     private var response: HTTPPluginResponse {
         HTTPPluginResponse(status: 200, headers: ["set-cookie": "fixture_session=session-token; Path=/; HttpOnly"], body: Data(#"{"accessToken":"token"}"#.utf8))
     }
@@ -48,9 +52,9 @@ final class HTTPPluginOutboundProcessorTests: XCTestCase, @unchecked Sendable {
 
     func testLaterRevisionErrorDiscardsEarlierIntentsAndMutation() async throws {
         let first = try OutboundAppFixtures.package(id: XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-00000000000A")),
-            callback: "r.body.changed=true;Interceptor.send('profile',{headers:{authorization:'Bearer token'}});", phase: "onEnter")
+                                                    callback: "r.body.changed=true;Interceptor.send('profile',{headers:{authorization:'Bearer token'}});", phase: "onEnter")
         let last = try OutboundAppFixtures.package(id: XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-00000000000B")),
-            callback: "throw new Error('later revision failed');", phase: "onEnter")
+                                                   callback: "throw new Error('later revision failed');", phase: "onEnter")
         let transport = OutboundRecordingTransport()
         let (processor, _) = try await harness([first, last], transport: transport)
         defer { processor.shutdown() }
@@ -64,7 +68,7 @@ final class HTTPPluginOutboundProcessorTests: XCTestCase, @unchecked Sendable {
     func testComposedPhaseLimitDiscardsAllIntents() async throws {
         let packages = try (1 ... 3).map { n in
             try OutboundAppFixtures.package(id: XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", n))),
-                callback: "Interceptor.send('profile',{headers:{authorization:'Bearer token'}});")
+                                            callback: "Interceptor.send('profile',{headers:{authorization:'Bearer token'}});")
         }
         let transport = OutboundRecordingTransport()
         let (processor, _) = try await harness(packages, transport: transport)
@@ -184,6 +188,7 @@ private actor OutboundWriteGate {
         if released { return }
         await withCheckedContinuation { waiter = $0 }
     }
+
     func release() {
         released = true
         waiter?.resume()

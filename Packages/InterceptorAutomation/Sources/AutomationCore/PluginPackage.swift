@@ -25,16 +25,16 @@ public struct PluginPackage: Equatable, Sendable {
         }
         let f = try JSONFields(value, required: ["manifest", "sourceFiles"], error: .invalidManifest)
         guard try manifest.json.data().count <= 32 * 1024 else { throw AutomationError.limitExceeded }
-        guard case .object(let rawFiles) = try f.value("sourceFiles"), (1...64).contains(rawFiles.count) else { throw AutomationError.invalidManifest }
+        guard case let .object(rawFiles) = try f.value("sourceFiles"), (1 ... 64).contains(rawFiles.count) else { throw AutomationError.invalidManifest }
         var files: [String: String] = [:]
         var total = 0
         for (path, value) in rawFiles {
-            guard isSourcePath(path), case .string(let code) = value, !code.utf8.contains(0) else { throw AutomationError.invalidManifest }
+            guard isSourcePath(path), case let .string(code) = value, !code.utf8.contains(0) else { throw AutomationError.invalidManifest }
             total += code.utf8.count
             guard total <= Limits.source else { throw AutomationError.limitExceeded }
             files[path] = code
         }
-        let referenced = Set(manifest.matches.flatMap { $0.hooks.values })
+        let referenced = Set(manifest.matches.flatMap(\.hooks.values))
         guard referenced == Set(files.keys) else { throw AutomationError.invalidManifest }
         return PluginPackage(manifest: manifest, source: nil, sourceFiles: files, bytes: bytes)
     }
@@ -56,7 +56,8 @@ public struct PluginPackage: Equatable, Sendable {
         guard p.manifest.id == entry.id, p.manifest.name == entry.name, p.manifest.version == entry.version,
               entry.author == nil || entry.author == p.manifest.author,
               entry.summary == nil || entry.summary == p.manifest.summary,
-              entry.category == nil || entry.category == p.manifest.category else {
+              entry.category == nil || entry.category == p.manifest.category
+        else {
             throw AutomationError.metadataMismatch
         }
         return p
@@ -94,6 +95,6 @@ public struct PluginPackage: Equatable, Sendable {
             "endpointBindings": .array([]), "settings": .object([:]),
         ])
         let source = "function onRequest(event, config) {\n  return { actions: [] };\n}\n"
-        return try validate(try JSONValue.object(["manifest": manifest, "source": .string(source)]).data())
+        return try validate(JSONValue.object(["manifest": manifest, "source": .string(source)]).data())
     }
 }

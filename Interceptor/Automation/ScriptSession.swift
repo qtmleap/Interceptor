@@ -45,7 +45,7 @@ final class ScriptSession {
 
     var hooks: [JavaScriptHook] {
         guard isV2 else { return [.request, .response] }
-        let declared = Set(revision.package.manifest.matches.flatMap { $0.hooks.keys })
+        let declared = Set(revision.package.manifest.matches.flatMap(\.hooks.keys))
         return [JavaScriptHook.requestEnter, .requestLeave, .responseEnter, .responseLeave].filter { declared.contains($0.rawValue) }
     }
 

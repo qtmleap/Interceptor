@@ -51,7 +51,8 @@ struct RepositoryScriptDetailView: View {
             if let package = model.package {
                 PluginSourceReader(fileNames: package.sourceFiles.keys.sorted(), selection: $selectedFile,
                                    source: { _ in source(of: package) }, sourceIdentifier: "repo.script.source",
-                                   pickerIdentifier: "repo.script.sourceFile", closeIdentifier: "repo.script.closeSource") {
+                                   pickerIdentifier: "repo.script.sourceFile", closeIdentifier: "repo.script.closeSource")
+                {
                     isSourcePresented = false
                 }
             }

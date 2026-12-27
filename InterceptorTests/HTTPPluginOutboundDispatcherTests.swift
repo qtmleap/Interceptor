@@ -38,7 +38,7 @@ final class HTTPPluginOutboundDispatcherTests: XCTestCase, @unchecked Sendable {
             observed.fulfill()
         }
         defer { dispatcher.shutdown() }
-        XCTAssertEqual(dispatcher.submit([try OutboundAppFixtures.intent()], isAuthorized: { false }), 1)
+        XCTAssertEqual(try dispatcher.submit([OutboundAppFixtures.intent()], isAuthorized: { false }), 1)
         await fulfillment(of: [observed], timeout: 2)
         XCTAssertTrue(transport.requests.isEmpty)
     }
@@ -79,7 +79,7 @@ final class HTTPPluginOutboundDispatcherTests: XCTestCase, @unchecked Sendable {
             entered.fulfill()
             callback.wait()
         }
-        XCTAssertEqual(dispatcher.submit([try OutboundAppFixtures.intent()], isAuthorized: { true }), 1)
+        XCTAssertEqual(try dispatcher.submit([OutboundAppFixtures.intent()], isAuthorized: { true }), 1)
         await fulfillment(of: [entered], timeout: 2)
         dispatcher.shutdown()
         let completed = OutboundCounter()
@@ -126,7 +126,7 @@ final class HTTPPluginOutboundDispatcherTests: XCTestCase, @unchecked Sendable {
         let dispatcher = HTTPPluginOutboundDispatcher(transport: OutboundRecordingTransport()) { _, _ in
             entered.fulfill(); callback.wait()
         }
-        _ = dispatcher.submit([try OutboundAppFixtures.intent()], isAuthorized: { true })
+        _ = try dispatcher.submit([OutboundAppFixtures.intent()], isAuthorized: { true })
         await fulfillment(of: [entered], timeout: 2)
         dispatcher.shutdown()
         let waiter = Task { await dispatcher.waitUntilStopped() }
@@ -162,9 +162,11 @@ final class OutboundRecordingTransport: HTTPPluginOutboundTransport, @unchecked 
     init(operation: @escaping Operation = { authorization in await authorization() ? .response(200) : .rejected }) {
         self.operation = operation
     }
+
     var requests: [HTTPPluginOutboundRequest] { lock.withLock { recorded } }
     func perform(_ request: HTTPPluginOutboundRequest,
-                 isAuthorized: @escaping @Sendable () async -> Bool) async -> HTTPPluginOutboundOutcome {
+                 isAuthorized: @escaping @Sendable () async -> Bool) async -> HTTPPluginOutboundOutcome
+    {
         lock.withLock { recorded.append(request) }
         return await operation(isAuthorized)
     }
@@ -172,7 +174,8 @@ final class OutboundRecordingTransport: HTTPPluginOutboundTransport, @unchecked 
 
 enum OutboundAppFixtures {
     static func package(id: UUID = UUID(), callback: String = "", phase: String = "onLeave",
-                        headers: [String] = ["authorization", "cookie"], readHeaders: [String] = []) throws -> PluginPackage {
+                        headers: [String] = ["authorization", "cookie"], readHeaders: [String] = []) throws -> PluginPackage
+    {
         let file = "hooks/api.example.com/credentials/GET.js"
         let manifest: JSONValue = .object([
             "schemaVersion": .integer(2), "id": .string(id.uuidString), "name": .string("Outbound test"), "version": .string("1.0.0"),

@@ -2,6 +2,7 @@ import Foundation
 
 /// Limits and grammar for schema-2 `outbound` declarations and HTTP intents. Pure validation; no networking.
 public enum PluginOutboundPolicy {
+    public static let methods: Set<String> = ["GET", "POST", "PUT"]
     public static let maxBindings = 4
     public static let maxURLBytes = 2048
     public static let maxPathBytes = 1024
@@ -101,7 +102,8 @@ public enum PluginOutboundPolicy {
     }
 }
 
-/// A validated fixed GET destination and the header names a hook may supply for it.
+/// A validated fixed destination. `Interceptor.send` uses the exact URL of a GET declaration with the declared headers;
+/// `fetch` is permitted only to a declared origin with the declared method.
 public struct PluginOutboundEndpoint: Equatable, Sendable {
     public let url: String
     public let method: String
@@ -120,21 +122,21 @@ public struct PluginOutboundEndpoint: Equatable, Sendable {
         let bad = AutomationError.invalidManifest
         let f = try JSONFields(v, required: ["url", "method", "headers"], error: bad)
         let url = try f.string("url"), method = try f.string("method"), headers = try f.strings("headers")
-        guard method == "GET", PluginOutboundPolicy.isAllowedURL(url),
+        guard PluginOutboundPolicy.methods.contains(method), PluginOutboundPolicy.isAllowedURL(url),
               headers.count <= PluginOutboundPolicy.maxDeclaredHeaders, Set(headers).count == headers.count,
               headers.allSatisfy(PluginOutboundPolicy.isAllowedHeaderName) else { throw bad }
         return PluginOutboundEndpoint(url: url, method: method, headers: headers)
     }
 
     static func validatingAll(_ v: JSONValue) throws -> [String: PluginOutboundEndpoint] {
-        guard case .object(let o) = v, o.count <= PluginOutboundPolicy.maxBindings,
+        guard case let .object(o) = v, o.count <= PluginOutboundPolicy.maxBindings,
               o.keys.allSatisfy(PluginOutboundPolicy.isBindingName) else { throw AutomationError.invalidManifest }
         return try o.mapValues(validating)
     }
 }
 
 public enum PluginOutboundIntentError: Error, Equatable, Sendable {
-    case malformed, unknownBinding, undeclaredHeader, invalidHeaderValue, limitExceeded
+    case malformed, unknownBinding, unsupportedMethod, undeclaredHeader, invalidHeaderValue, limitExceeded
 }
 
 /// An HTTP action `{type, binding, headers}` checked against a manifest. The URL comes only from the manifest.
@@ -144,14 +146,16 @@ public struct PluginOutboundIntent: Equatable, Sendable {
     public let headers: [String: String]
 
     public static func validating(_ action: JSONValue, manifest: PluginManifest) throws -> PluginOutboundIntent {
-        guard case .object(let o) = action, Set(o.keys) == ["type", "binding", "headers"],
-              case .string("http")? = o["type"], case .string(let binding)? = o["binding"],
-              case .object(let raw)? = o["headers"] else { throw PluginOutboundIntentError.malformed }
+        guard case let .object(o) = action, Set(o.keys) == ["type", "binding", "headers"],
+              case .string("http")? = o["type"], case let .string(binding)? = o["binding"],
+              case let .object(raw)? = o["headers"] else { throw PluginOutboundIntentError.malformed }
         guard let endpoint = manifest.outbound[binding] else { throw PluginOutboundIntentError.unknownBinding }
+        // `Interceptor.send` is always dispatched as GET; POST and PUT declarations only authorize `fetch`.
+        guard endpoint.method == "GET" else { throw PluginOutboundIntentError.unsupportedMethod }
         var headers: [String: String] = [:], total = 0
         for (name, value) in raw {
             guard endpoint.headers.contains(name) else { throw PluginOutboundIntentError.undeclaredHeader }
-            guard case .string(let s) = value else { throw PluginOutboundIntentError.malformed }
+            guard case let .string(s) = value else { throw PluginOutboundIntentError.malformed }
             guard PluginOutboundPolicy.isAllowedHeaderValue(s) else { throw PluginOutboundIntentError.invalidHeaderValue }
             guard s.utf8.count <= PluginOutboundPolicy.maxHeaderValueBytes else { throw PluginOutboundIntentError.limitExceeded }
             total += s.utf8.count
@@ -159,5 +163,16 @@ public struct PluginOutboundIntent: Equatable, Sendable {
         }
         guard total <= PluginOutboundPolicy.maxTotalHeaderValueBytes else { throw PluginOutboundIntentError.limitExceeded }
         return PluginOutboundIntent(binding: binding, endpoint: endpoint, headers: headers)
+    }
+}
+
+public extension PluginManifest {
+    /// Whether `fetch` may reach `url` with `method`: a declared outbound entry must have the same scheme, host, port
+    /// and method. Canonical URLs are HTTPS on the default port, so comparing the hosts byte for byte is sufficient.
+    /// Paths are not restricted.
+    func permitsFetch(method: String, url: String) -> Bool {
+        guard PluginOutboundPolicy.isAllowedURL(url),
+              let host = PluginOutboundPolicy.hostAndPath(of: url)?.host else { return false }
+        return outbound.values.contains { $0.method == method && $0.host.utf8.elementsEqual(host.utf8) }
     }
 }

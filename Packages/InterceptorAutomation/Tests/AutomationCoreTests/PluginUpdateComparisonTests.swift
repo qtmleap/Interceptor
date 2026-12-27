@@ -1,5 +1,5 @@
-import XCTest
 @testable import AutomationCore
+import XCTest
 
 final class PluginUpdateComparisonTests: XCTestCase {
     private let repo = try! RepositoryURL(parsing: "https://example.com/r/")
@@ -51,11 +51,11 @@ final class PluginUpdateComparisonTests: XCTestCase {
     }
 
     func testNotListedWhenVerifiedRepositoryHasNoEntry() throws {
-        XCTAssertEqual(compare(installed(try package()), nil), .notListed)
+        XCTAssertEqual(try compare(installed(package()), nil), .notListed)
     }
 
     func testProvenanceMismatchIsUnrelated() throws {
-        let p = try package(), e = published(try package("2.0.0"))
+        let p = try package(), e = try published(package("2.0.0"))
         XCTAssertEqual(compare(installed(p, origin: .localImport), e), .unrelated)
         XCTAssertEqual(compare(installed(p, origin: .localEdit(parent: "x")), e), .unrelated)
         XCTAssertEqual(compare(installed(p, origin: .localImport), nil), .unrelated)

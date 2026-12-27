@@ -1,5 +1,5 @@
-import XCTest
 @testable import AutomationCore
+import XCTest
 
 /// Optional display metadata (author, summary, category): manifest schema 1+2, strict Index entry fields and
 /// present-field cross-checks. Display text only; nothing here is a trust claim.
@@ -10,6 +10,7 @@ final class PackageMetadataContractTests: XCTestCase {
         let m = #"{"schemaVersion":2,"id":"\#(pluginID)","name":"P","version":"1.0.0","matches":[\#(Self.match)],"read":{"metadata":["method"],"headers":[],"queryKeys":[],"body":{"mode":"none"}},"write":{"requestBody":false,"responseBody":false},"settings":{},"endpointBindings":[]\#(extra)}"#
         return Data(#"{"manifest":\#(m),"sourceFiles":{"selected.js":"Interceptor.attach({request:{onEnter(){}}});"}}"#.utf8)
     }
+
     private func v1(extra: String = "") -> Data { packageBytes(manifest: manifestJSON(extra: extra)) }
     private func extra(_ value: String) -> String { #","category":\#(value)"# }
 
@@ -35,17 +36,17 @@ final class PackageMetadataContractTests: XCTestCase {
         func ok(_ s: String, _ bad: Bool = false, line: UInt = #line) throws {
             let json = try JSONValue.string(s).jsonString()
             for bytes in [v1(extra: extra(json)), v2(extra: extra(json))] {
-                if bad { assertThrows(.invalidManifest, try PluginPackage.validate(bytes), line: line) }
+                if bad { try assertThrows(.invalidManifest, PluginPackage.validate(bytes), line: line) }
                 else { XCTAssertNoThrow(try PluginPackage.validate(bytes), line: line) }
             }
         }
         try ok("a")
         try ok(String(repeating: "a", count: 80))
         try ok(String(repeating: "a", count: 81), true)
-        try ok(String(repeating: "あ", count: 80))          // 240 bytes
-        try ok(String(repeating: "😀", count: 64))          // 256 bytes, 64 scalars
-        try ok(String(repeating: "😀", count: 65), true)     // 260 bytes
-        try ok(String(repeating: "😀", count: 63) + "abcd")        // 256 bytes, 67 scalars
+        try ok(String(repeating: "あ", count: 80)) // 240 bytes
+        try ok(String(repeating: "😀", count: 64)) // 256 bytes, 64 scalars
+        try ok(String(repeating: "😀", count: 65), true) // 260 bytes
+        try ok(String(repeating: "😀", count: 63) + "abcd") // 256 bytes, 67 scalars
         try ok(String(repeating: "😀", count: 63) + "abcde", true) // 257 bytes
     }
 
@@ -54,8 +55,8 @@ final class PackageMetadataContractTests: XCTestCase {
         let s = String(repeating: "e\u{301}", count: 80)
         XCTAssertEqual(s.count, 80)
         let json = try JSONValue.string(s).jsonString()
-        assertThrows(.invalidManifest, try PluginPackage.validate(v2(extra: extra(json))))
-        assertThrows(.invalidManifest, try PluginPackage.validate(v1(extra: extra(json))))
+        try assertThrows(.invalidManifest, PluginPackage.validate(v2(extra: extra(json))))
+        try assertThrows(.invalidManifest, PluginPackage.validate(v1(extra: extra(json))))
         // 40 sequences = 80 scalars is accepted.
         let fits = try JSONValue.string(String(repeating: "e\u{301}", count: 40)).jsonString()
         XCTAssertNoThrow(try PluginPackage.validate(v2(extra: extra(fits))))
@@ -64,21 +65,22 @@ final class PackageMetadataContractTests: XCTestCase {
     func testCategoryInvalidValuesRejected() {
         for bad in [#""""#, #""   ""#, #"" ""#, #""　""#, #""a\nb""#, #""a\tb""#, #""a\u0000b""#, #""a\u007fb""#, #""a\u0085b""#,
                     #""a b""#, #""a b""#, #""a​b""#, #""a‮b""#, #""a⁦b""#, #""a﻿b""#, #""a­b""#,
-                    #""👩🏽‍💻""#, "null", "1", "true", "[]", "{}"] {
-            assertThrows(.invalidManifest, try PluginPackage.validate(v1(extra: extra(bad))))
-            assertThrows(.invalidManifest, try PluginPackage.validate(v2(extra: extra(bad))))
+                    #""👩🏽‍💻""#, "null", "1", "true", "[]", "{}"]
+        {
+            try assertThrows(.invalidManifest, PluginPackage.validate(v1(extra: extra(bad))))
+            try assertThrows(.invalidManifest, PluginPackage.validate(v2(extra: extra(bad))))
         }
     }
 
     func testCategoryRejectsEveryUnicodeForbiddenScalarInBothSchemas() throws {
-        for value in UInt32(0)...0x10FFFF {
+        for value in UInt32(0) ... 0x10FFFF {
             guard let scalar = UnicodeScalar(value) else { continue }
             switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator:
-                let json = try JSONValue.string("a" + String(scalar) + "b").jsonString()
-                assertThrows(.invalidManifest, try PluginPackage.validate(v1(extra: extra(json))))
-                assertThrows(.invalidManifest, try PluginPackage.validate(v2(extra: extra(json))))
-            default: continue
+                case .control, .format, .lineSeparator, .paragraphSeparator:
+                    let json = try JSONValue.string("a" + String(scalar) + "b").jsonString()
+                    try assertThrows(.invalidManifest, PluginPackage.validate(v1(extra: extra(json))))
+                    try assertThrows(.invalidManifest, PluginPackage.validate(v2(extra: extra(json))))
+                default: continue
             }
         }
     }
@@ -96,10 +98,12 @@ final class PackageMetadataContractTests: XCTestCase {
         let e = entry(for: bytes)
         return Data(#"{"schemaVersion":1,"id":"\#(repoID)","name":"R","sequence":1,"issuedAt":"\#(iso(now))","expiresAt":"\#(iso(now.addingTimeInterval(86_400)))","plugins":[{"id":"\#(e.id)","name":"P","version":"1.0.0","packagePath":"p.json","sha256":"\#(e.sha256)","size":\#(e.size)\#(entryExtra)}]}"#.utf8)
     }
+
     private func verify(entryExtra: String, bytes: Data = PackageMetadataContractTests.v1Bytes()) throws -> IndexEntry {
-        let snapshot = try RepositoryEnvelope.verify(envelope: try envelope(payload(entryExtra: entryExtra, bytes: bytes)), url: url(), now: now)
+        let snapshot = try RepositoryEnvelope.verify(envelope: envelope(payload(entryExtra: entryExtra, bytes: bytes)), url: url(), now: now)
         return snapshot.index.plugins[0]
     }
+
     private static func v1Bytes(_ extra: String = "") -> Data { packageBytes(manifest: manifestJSON(extra: extra)) }
 
     func testLegacyIndexEntryHasNoMetadata() throws {
@@ -142,12 +146,12 @@ final class PackageMetadataContractTests: XCTestCase {
         // Present-but-different (or manifest-absent) values are rejected.
         for extra in [#","category":"network""#, #","category":"Network ""#, #","author":"Bob""#, #","summary":"Other""#] {
             let entry = try verify(entryExtra: extra, bytes: bytes)
-            assertThrows(.metadataMismatch, try PluginPackage.validate(bytes, against: entry))
+            try assertThrows(.metadataMismatch, PluginPackage.validate(bytes, against: entry))
         }
         let plain = Self.v1Bytes()
         for extra in [#","category":"Network""#, #","author":"Ann""#, #","summary":"x""#] {
             let entry = try verify(entryExtra: extra, bytes: plain)
-            assertThrows(.metadataMismatch, try PluginPackage.validate(plain, against: entry))
+            try assertThrows(.metadataMismatch, PluginPackage.validate(plain, against: entry))
         }
     }
 

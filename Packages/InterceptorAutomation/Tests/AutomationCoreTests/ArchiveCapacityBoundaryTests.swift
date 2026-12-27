@@ -1,31 +1,31 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class ArchiveCapacityBoundaryTests: AutomationTestCase {
     private func revision(_ index: Int, id: UUID = UUID(), padded: Bool = false) throws -> InstalledRevision {
         var bytes = Data(String(decoding: packageBytes(source: "// revision \(index)"), as: UTF8.self)
             .replacingOccurrences(of: pluginID.uuidString, with: id.uuidString).utf8)
         if padded { bytes.append(Data(repeating: 32, count: Limits.package - bytes.count)) }
-        return InstalledRevision(package: try PluginPackage.validate(bytes),
-                                 provenance: .init(origin: .localImport, trustAtImport: nil), enabled: false)
+        return try InstalledRevision(package: PluginPackage.validate(bytes),
+                                     provenance: .init(origin: .localImport, trustAtImport: nil), enabled: false)
     }
 
     func testStrictArchiveDecoderAccepts33AndRejects34() throws {
         var catalog = Catalog()
-        catalog.revisions = try (0..<33).map { try revision($0) }
+        catalog.revisions = try (0 ..< 33).map { try revision($0) }
         XCTAssertEqual(try CatalogCodec.decode(CatalogCodec.encode(catalog)), catalog)
-        catalog.revisions.append(try revision(33))
-        assertThrows(.corruptStore, try CatalogCodec.decode(CatalogCodec.encode(catalog)))
+        try catalog.revisions.append(revision(33))
+        try assertThrows(.corruptStore, CatalogCodec.decode(CatalogCodec.encode(catalog)))
     }
 
     func testLegacyProjectionRejects33SelectedFamiliesWithoutRepair() throws {
         let f = tempFile(), shared = f.appendingPathExtension("activation")
         var catalog = Catalog()
-        catalog.revisions = try (0..<33).map { try revision($0) }
+        catalog.revisions = try (0 ..< 33).map { try revision($0) }
         let bytes = try CatalogCodec.encode(catalog)
         try CatalogFile(url: f).replace(with: bytes)
-        assertThrows(.limitExceeded, try InstallationCoordinator(catalogURL: f, activationURL: shared).state())
+        try assertThrows(.limitExceeded, InstallationCoordinator(catalogURL: f, activationURL: shared).state())
         XCTAssertEqual(try Data(contentsOf: f), bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: shared.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: shared.appendingPathExtension("initialized").path))
@@ -34,10 +34,10 @@ final class ArchiveCapacityBoundaryTests: AutomationTestCase {
     func testMaximumSelectedBytesAndReplacementArchiveHeadroomAreReadable() throws {
         var catalog = Catalog()
         let familyID = UUID()
-        catalog.revisions = try (0..<32).map { try revision($0, id: $0 == 0 ? familyID : UUID(), padded: true) }
+        catalog.revisions = try (0 ..< 32).map { try revision($0, id: $0 == 0 ? familyID : UUID(), padded: true) }
         let selections = Dictionary(uniqueKeysWithValues: catalog.revisions.map { (InstallationIdentity.family($0.id), $0.id) })
         XCTAssertEqual(catalog.revisions.reduce(0) { $0 + $1.package.bytes.count }, Limits.rawPackageBytes)
-        catalog.revisions.append(try revision(32, id: familyID, padded: true))
+        try catalog.revisions.append(revision(32, id: familyID, padded: true))
         XCTAssertEqual(catalog.revisions.reduce(0) { $0 + $1.package.bytes.count }, Limits.archiveRawPackageBytes)
         let decoded = try CatalogCodec.decode(CatalogCodec.encode(catalog))
         let document = ActivationDocument(activation: .empty, selectionGeneration: UUID(), selections: selections)
@@ -49,7 +49,7 @@ final class ArchiveCapacityBoundaryTests: AutomationTestCase {
     func testMetadataRefreshPreserves33EntryArchive() async throws {
         let f = tempFile()
         var catalog = Catalog()
-        catalog.revisions = try (0..<33).map { try revision($0) }
+        catalog.revisions = try (0 ..< 33).map { try revision($0) }
         try CatalogFile(url: f).replace(with: CatalogCodec.encode(catalog))
         let store = AutomationStore(fileURL: f)
         let first = try snap(indexJSON())

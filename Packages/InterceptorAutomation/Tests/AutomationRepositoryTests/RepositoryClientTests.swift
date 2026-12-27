@@ -1,8 +1,8 @@
+@testable import AutomationCore
+@testable import AutomationRepository
 import CryptoKit
 import Foundation
 import XCTest
-@testable import AutomationCore
-@testable import AutomationRepository
 
 // Transport-level fixtures only: `FixtureProtocol` supplies bytes/redirects/challenges/delays/resets underneath
 // the REAL RepositoryClient delegate, bounding and parsing code. Nothing here asserts the fixture itself
@@ -18,6 +18,7 @@ private let packageAbs = "https://example.com/r/p.json"
 private func iso(_ d: Date) -> String {
     let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f.string(from: d)
 }
+
 private func sha(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
 
 // MARK: valid full-v1 package/repository builders
@@ -47,11 +48,11 @@ private func envelope(_ payload: Data, key: Curve25519.Signing.PrivateKey? = nil
 
 private func validEnvelope() throws -> (envelope: Data, payload: Data, package: Data, entry: IndexEntry) {
     let pkg = packageBytes(); let e = entry(for: pkg); let p = indexPayload(e)
-    return (try envelope(p), p, pkg, e)
+    return try (envelope(p), p, pkg, e)
 }
 
 private func split(_ d: Data, into size: Int) -> [Data] {
-    stride(from: 0, to: d.count, by: size).map { d.subdata(in: $0..<min($0 + size, d.count)) }
+    stride(from: 0, to: d.count, by: size).map { d.subdata(in: $0 ..< min($0 + size, d.count)) }
 }
 
 // MARK: transport fixtures
@@ -73,7 +74,9 @@ final class FixtureStore: @unchecked Sendable {
     private var _stops = 0, _bytesSent = 0, _afterStop = 0, _credentialUses = 0, _challengeResolutions = 0
 
     func reset() { lock.lock(); defer { lock.unlock() }
-        routes = [:]; _requests = []; _stops = 0; _bytesSent = 0; _afterStop = 0; _credentialUses = 0; _challengeResolutions = 0 }
+        routes = [:]; _requests = []; _stops = 0; _bytesSent = 0; _afterStop = 0; _credentialUses = 0; _challengeResolutions = 0
+    }
+
     func route(_ url: String, _ b: Behavior) { lock.lock(); routes[url] = b; lock.unlock() }
     func behavior(_ url: String) -> Behavior? { lock.lock(); defer { lock.unlock() }; return routes[url] }
     func record(_ r: URLRequest) { lock.lock(); _requests.append(r); lock.unlock() }
@@ -119,25 +122,25 @@ final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist)); return
         }
         switch behavior {
-        case let .respond(status, headers, chunks, firstDelay, gap, finish, failAfter):
-            let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            send(chunks[...], delay: firstDelay, gap: gap, finish: finish, failAfter: failAfter)
-        case let .nonHTTP(data):
-            let resp = URLResponse(url: request.url!, mimeType: "application/json", expectedContentLength: data.count, textEncodingName: nil)
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            send([data][...], delay: 0, gap: 0, finish: true)
-        case let .redirect(status, to):
-            let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Location": to])!
-            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: to)!), redirectResponse: resp)
-        case let .challenge(method):
-            let space = URLProtectionSpace(host: request.url!.host!, port: 443, protocol: "https", realm: "r", authenticationMethod: method)
-            let s = ChallengeSender(); s.proto = self; sender = s
-            let ch = URLAuthenticationChallenge(protectionSpace: space, proposedCredential: nil, previousFailureCount: 0,
-                                                failureResponse: nil, error: nil, sender: s)
-            client?.urlProtocol(self, didReceive: ch)
-        case let .fail(code):
-            client?.urlProtocol(self, didFailWithError: URLError(code))
+            case let .respond(status, headers, chunks, firstDelay, gap, finish, failAfter):
+                let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                send(chunks[...], delay: firstDelay, gap: gap, finish: finish, failAfter: failAfter)
+            case let .nonHTTP(data):
+                let resp = URLResponse(url: request.url!, mimeType: "application/json", expectedContentLength: data.count, textEncodingName: nil)
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                send([data][...], delay: 0, gap: 0, finish: true)
+            case let .redirect(status, to):
+                let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Location": to])!
+                client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: to)!), redirectResponse: resp)
+            case let .challenge(method):
+                let space = URLProtectionSpace(host: request.url!.host!, port: 443, protocol: "https", realm: "r", authenticationMethod: method)
+                let s = ChallengeSender(); s.proto = self; sender = s
+                let ch = URLAuthenticationChallenge(protectionSpace: space, proposedCredential: nil, previousFailureCount: 0,
+                                                    failureResponse: nil, error: nil, sender: s)
+                client?.urlProtocol(self, didReceive: ch)
+            case let .fail(code):
+                client?.urlProtocol(self, didFailWithError: URLError(code))
         }
     }
 
@@ -247,7 +250,7 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
     private func fetch(served: Data, entry e: IndexEntry, indexEntry: IndexEntry? = nil) async throws -> PluginPackage {
         // Index lists `indexEntry` (defaults to e); the package route serves `served`.
         let ie = indexEntry ?? e
-        store.route(envelopeAbs, .respond(status: 200, chunks: [try envelope(indexPayload(ie))]))
+        try store.route(envelopeAbs, .respond(status: 200, chunks: [envelope(indexPayload(ie))]))
         store.route(packageAbs, .respond(status: 200, chunks: split(served, into: 128)))
         let c = makeClient()
         let snap = try await c.preview(url: repoURL, now: now)
@@ -276,7 +279,7 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testPackageIdentityMismatchIsRejected() async throws {
-        let other = UUID(uuidString: "05ff53a2-46bb-4bf1-9fd0-908b437f92cc")!
+        let other = try XCTUnwrap(UUID(uuidString: "05ff53a2-46bb-4bf1-9fd0-908b437f92cc"))
         let variants: [(Data, IndexEntry)] = [
             (packageBytes(id: other), entry(for: packageBytes(id: other), id: pluginID)),
             (packageBytes(name: "Different"), entry(for: packageBytes(name: "Different"), name: "Request alert")),
@@ -322,7 +325,7 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testNonHTTPResponseRejected() async throws {
-        store.route(envelopeAbs, .nonHTTP(try validEnvelope().envelope))
+        try store.route(envelopeAbs, .nonHTTP(validEnvelope().envelope))
         await assertPreviewFails(.nonHTTPResponse)
     }
 
@@ -330,7 +333,7 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
 
     func testOversizeWithoutContentLengthStopsEarly() async {
         let chunk = Data(repeating: 0x20, count: 64 * 1024)
-        let chunks = Array(repeating: chunk, count: 24)  // 1.5 MiB > 768 KiB cap
+        let chunks = Array(repeating: chunk, count: 24) // 1.5 MiB > 768 KiB cap
         store.route(envelopeAbs, .respond(status: 200, chunks: chunks, gap: 0.01))
         await assertPreviewFails(.responseTooLarge)
         _ = await waitUntil { self.store.stops >= 1 }
@@ -356,7 +359,7 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
         // Index claims the maximum package size; server streams far more.
         let big = Data(repeating: 0x20, count: Limits.package)
         let e = IndexEntry(id: pluginID, name: "Request alert", version: "1.0.0", packagePath: "p.json", sha256: sha(big), size: Limits.package)
-        store.route(envelopeAbs, .respond(status: 200, chunks: [try envelope(indexPayload(e))]))
+        try store.route(envelopeAbs, .respond(status: 200, chunks: [envelope(indexPayload(e))]))
         let chunk = Data(repeating: 0x20, count: 64 * 1024)
         store.route(packageAbs, .respond(status: 200, chunks: Array(repeating: chunk, count: 16), gap: 0.01))
         let c = makeClient(); let snap = try await c.preview(url: repoURL, now: now)
@@ -378,7 +381,6 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
         await assertPreviewFails(.transport)
         XCTAssertGreaterThan(store.bytesSent, 0, "fixture must fail after delivering body bytes")
     }
-
 
     func testStalledResponseHitsAbsoluteDeadline() async throws {
         store.route(envelopeAbs, .respond(status: 200, chunks: [Data("{".utf8)], finish: false))
@@ -423,7 +425,7 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testAlreadyCancelledTaskSendsNoRequest() async throws {
-        serveValid(try validEnvelope())
+        try serveValid(validEnvelope())
         let c = makeClient()
         let task = Task {
             while !Task.isCancelled { await Task.yield() }
@@ -452,8 +454,8 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
     // MARK: credentials / cookies / cache
 
     func testRequestShapeHasNoCookiesOrCredentials() async throws {
-        let url = URL(string: envelopeAbs)!
-        let cookie = HTTPCookie(properties: [.name: "interceptor-test-" + UUID().uuidString, .value: "secret", .domain: "example.com", .path: "/"])!
+        let url = try XCTUnwrap(URL(string: envelopeAbs))
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [.name: "interceptor-test-" + UUID().uuidString, .value: "secret", .domain: "example.com", .path: "/"]))
         HTTPCookieStorage.shared.setCookie(cookie)
         defer { HTTPCookieStorage.shared.deleteCookie(cookie) }
         let v = try validEnvelope()
@@ -472,7 +474,8 @@ final class RepositoryClientTests: XCTestCase, @unchecked Sendable {
 
     func testAuthenticationChallengesAreNeverAnswered() async {
         for method in [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest,
-                       NSURLAuthenticationMethodNTLM, NSURLAuthenticationMethodClientCertificate] {
+                       NSURLAuthenticationMethodNTLM, NSURLAuthenticationMethodClientCertificate]
+        {
             store.reset()
             store.route(envelopeAbs, .challenge(method: method))
             do { _ = try await makeClient(deadline: 2).preview(url: repoURL, now: now); XCTFail("succeeded under \(method)") }

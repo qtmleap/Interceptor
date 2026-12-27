@@ -25,9 +25,10 @@ final class AddRepositoryModel {
 
     var canPreview: Bool { phase == .idle && !urlText.isEmpty && controller.storeError == nil }
     var offeredFingerprint: String? {
-        if case .signed(let key)? = snapshot?.signature { return key.hex }
+        if case let .signed(key)? = snapshot?.signature { return key.hex }
         return nil
     }
+
     var typedFingerprint: String? { FingerprintInput.normalized(fingerprintText) }
     var canVerifyAndAdd: Bool { phase == .previewed && typedFingerprint != nil && typedFingerprint == offeredFingerprint }
 
@@ -93,7 +94,8 @@ final class AddRepositoryModel {
     }
 
     private func finishPreview(_ run: UUID, _ snap: VerifiedSnapshot, _ plan: AcceptancePreview,
-                               _ expected: RepositoryAcceptanceExpectation) {
+                               _ expected: RepositoryAcceptanceExpectation)
+    {
         guard run == token else { return }
         snapshot = snap; acceptance = plan; expectation = expected; phase = .previewed
     }

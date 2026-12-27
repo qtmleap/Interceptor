@@ -16,13 +16,13 @@ public struct PluginMatch: Equatable, Sendable {
         let hosts = try m.strings("hosts"), methods = try m.strings("methods")
         guard hosts.count == 1, hosts.allSatisfy(PluginManifest.isMatchHost), methods.count == 1,
               methods.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16 && $0.utf8.allSatisfy { $0 >= 0x41 && $0 <= 0x5A } }) else { throw bad }
-        let p = try JSONFields(try m.value("path"), required: ["kind", "value"], error: bad)
+        let p = try JSONFields(m.value("path"), required: ["kind", "value"], error: bad)
         let value = try p.string("value")
         guard try p.string("kind") == "exact", PluginManifest.isEncodedPath(value) else { throw bad }
-        let h = try JSONFields(try m.value("hooks"), required: [], optional: ["request", "response"], error: bad)
+        let h = try JSONFields(m.value("hooks"), required: [], optional: ["request", "response"], error: bad)
         var hooks: [String: String] = [:]
         for leg in ["request", "response"] where h.has(leg) {
-            let phases = try JSONFields(try h.value(leg), required: [], optional: ["onEnter", "onLeave"], error: bad)
+            let phases = try JSONFields(h.value(leg), required: [], optional: ["onEnter", "onLeave"], error: bad)
             var count = 0
             for phase in ["onEnter", "onLeave"] where phases.has(phase) {
                 let file = try phases.string(phase)
@@ -42,7 +42,7 @@ public struct PluginMatch: Equatable, Sendable {
     }
 
     public func matches(method: String, host: String, path requestPath: String, status code: Int?) -> Bool {
-        guard hosts.contains(host), methods?.contains(method) == true, case .exact(let value) = path else { return false }
+        guard hosts.contains(host), methods?.contains(method) == true, case let .exact(value) = path else { return false }
         return requestPath == value
     }
 }

@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import CryptoKit
 import XCTest
-@testable import AutomationCore
 
 final class ManifestTests: XCTestCase {
     func testOptionalAuthorAndSummaryAreAcceptedAndPreservedWhenEditing() throws {
@@ -38,7 +38,8 @@ final class ManifestTests: XCTestCase {
         for key in ["author", "summary"] {
             func extra(_ v: String) -> String { #","\#(key)":\#(v)"# }
             for bad in [#""""#, #""   ""#, #"" ""#, #""a\nb""#, #""a\u0000b""#, #""a b""#, #""a b""#,
-                        #""a‮b""#, #""a⁦b""#, "null", "1", "[]"] {
+                        #""a‮b""#, #""a⁦b""#, "null", "1", "[]"]
+            {
                 check(manifestJSON(extra: extra(bad)), .invalidManifest)
             }
         }
@@ -46,8 +47,9 @@ final class ManifestTests: XCTestCase {
 
     private func check(_ m: String, _ e: AutomationError? = nil, source: String = "x", line: UInt = #line) {
         let b = packageBytes(manifest: m, source: source)
-        if let e { assertThrows(e, try PluginPackage.validate(b), line: line) } else { XCTAssertNoThrow(try PluginPackage.validate(b), line: line) }
+        if let e { try assertThrows(e, PluginPackage.validate(b), line: line) } else { XCTAssertNoThrow(try PluginPackage.validate(b), line: line) }
     }
+
     func testFullManifestPreserved() throws {
         let p = try PluginPackage.validate(packageBytes())
         XCTAssertEqual(p.manifest.subscriptions.count, 1)
@@ -57,6 +59,7 @@ final class ManifestTests: XCTestCase {
         XCTAssertEqual(p.manifest.endpointBindings, ["alert"])
         XCTAssertEqual(p.manifest.json.objectValue?["schemaVersion"], .integer(1))
     }
+
     func testRequiredKeysAndUnknownRejected() {
         check(manifestJSON(extra: #","bogus":1"#), .invalidManifest)
         check(manifestJSON(schema: "2"), .invalidManifest)
@@ -66,6 +69,7 @@ final class ManifestTests: XCTestCase {
         check(manifestJSON(name: String(repeating: "n", count: 80)))
         check(manifestJSON(version: "1.0"), .invalidManifest)
     }
+
     func testSubscriptions() {
         check(manifestJSON(subscriptions: "[]"), .invalidManifest)
         let nine = "[" + Array(repeating: #"{"phase":"request.completed","match":{"hosts":["a.com"]}}"#, count: 9).joined(separator: ",") + "]"
@@ -82,6 +86,7 @@ final class ManifestTests: XCTestCase {
         check(manifestJSON(subscriptions: #"[{"phase":"request.completed","match":{"hosts":["a.com"],"path":{"kind":"prefix","value":"a"}}}]"#), .invalidManifest)
         check(manifestJSON(subscriptions: #"[{"phase":"request.completed","match":{"hosts":["a.com"],"path":{"kind":"prefix","value":"/a%2"}}}]"#), .invalidManifest)
     }
+
     func testReadDeclarations() {
         let hdr = #"[{"phase":"request.headers","match":{"hosts":["a.com"]}}]"#
         check(manifestJSON(subscriptions: hdr, read: #"{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"raw"}}"#), .invalidManifest)
@@ -94,10 +99,11 @@ final class ManifestTests: XCTestCase {
         check(manifestJSON(read: #"{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"jsonPointers","pointers":["/~2"]}}"#), .invalidManifest)
         check(manifestJSON(read: #"{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"jsonPointers","pointers":[]}}"#), .invalidManifest)
         check(manifestJSON(read: #"{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"none","pointers":["/a"]}}"#), .invalidManifest)
-        let many = Array((0..<33).map { "\"/p\($0)\"" }).joined(separator: ",")
+        let many = Array((0 ..< 33).map { "\"/p\($0)\"" }).joined(separator: ",")
         check(manifestJSON(read: #"{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"jsonPointers","pointers":[\#(many)]}}"#), .invalidManifest)
         check(manifestJSON(read: #"{"metadata":[],"headers":[],"queryKeys":[],"body":{"mode":"jsonPointers","pointers":["/\#(String(repeating: "a", count: 256))"]}}"#), .invalidManifest)
     }
+
     func testBindingsAndSettings() {
         check(manifestJSON(bindings: "[]"))
         check(manifestJSON(bindings: #"["a","b","c","d"]"#))
@@ -108,19 +114,21 @@ final class ManifestTests: XCTestCase {
         check(manifestJSON(settings: #"{"n":1.5,"b":[1,{"x":null}]}"#))
         check(manifestJSON(settings: #"{"n":1e999}"#), .invalidManifest)
         var deep = "1"
-        for _ in 0..<16 { deep = "{\"a\":\(deep)}" }       // nesting 16
+        for _ in 0 ..< 16 { deep = "{\"a\":\(deep)}" } // nesting 16
         check(manifestJSON(settings: deep))
-        check(manifestJSON(settings: "{\"a\":\(deep)}"), .invalidManifest)  // 17
+        check(manifestJSON(settings: "{\"a\":\(deep)}"), .invalidManifest) // 17
         check(manifestJSON(settings: #"{"k":"\#(String(repeating: "x", count: 8_192))"}"#), .invalidManifest)
     }
+
     func testSourceAndPackageCaps() {
         XCTAssertNoThrow(try PluginPackage.validate(packageBytes(source: String(repeating: "a", count: Limits.source))))
-        assertThrows(.limitExceeded, try PluginPackage.validate(packageBytes(source: String(repeating: "a", count: Limits.source + 1))))
-        assertThrows(.limitExceeded, try PluginPackage.validate(Data(count: Limits.package + 1)))
-        assertThrows(.limitExceeded, try PluginPackage.validate(Data()))
-        assertThrows(.invalidManifest, try PluginPackage.validate(Data(#"{"manifest":{},"source":"x","extra":1}"#.utf8)))
-        assertThrows(.invalidManifest, try PluginPackage.validate(Data("[]".utf8)))
+        try assertThrows(.limitExceeded, PluginPackage.validate(packageBytes(source: String(repeating: "a", count: Limits.source + 1))))
+        try assertThrows(.limitExceeded, PluginPackage.validate(Data(count: Limits.package + 1)))
+        try assertThrows(.limitExceeded, PluginPackage.validate(Data()))
+        try assertThrows(.invalidManifest, PluginPackage.validate(Data(#"{"manifest":{},"source":"x","extra":1}"#.utf8)))
+        try assertThrows(.invalidManifest, PluginPackage.validate(Data("[]".utf8)))
     }
+
     func testTemplateIsMetadataOnly() throws {
         let t = try PluginPackage.template()
         XCTAssertEqual(t.manifest.read.body, .none)
@@ -133,46 +141,51 @@ final class EnvelopeTests: XCTestCase {
     func testStrictBase64Payload() throws {
         let p = indexJSON()
         for bad in [p.base64EncodedString() + "\\n", p.base64EncodedString() + "A", "!!!!"] {
-            assertThrows(.invalidBase64, try RepositoryEnvelope.verify(envelope: envelope(p, payloadText: bad), url: url(), now: now))
+            try assertThrows(.invalidBase64, RepositoryEnvelope.verify(envelope: envelope(p, payloadText: bad), url: url(), now: now))
         }
     }
+
     func testSignatureDomainAndExactBytes() throws {
         let k = Curve25519.Signing.PrivateKey(), p = indexJSON()
         func env(_ msg: Data, pub: Data? = nil) throws -> Data {
             let s = try k.signature(for: msg)
             return Data(#"{"schemaVersion":1,"payload":"\#(p.base64EncodedString())","signature":{"algorithm":"ed25519","publicKey":"\#((pub ?? k.publicKey.rawRepresentation).base64EncodedString())","value":"\#(s.base64EncodedString())"}}"#.utf8)
         }
-        XCTAssertNoThrow(try RepositoryEnvelope.verify(envelope: try env(Data("InterceptorRepository/v1".utf8) + [0] + p), url: url(), now: now))
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: try env(p), url: url(), now: now))
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: try env(Data("InterceptorRepository/v1".utf8) + p), url: url(), now: now))
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: try env(Data("InterceptorRepository/v1".utf8) + [0] + p + [0x20]), url: url(), now: now))
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: try env(Data("InterceptorRepository/v1".utf8) + [0] + p, pub: Data(count: 31)), url: url(), now: now))
+        XCTAssertNoThrow(try RepositoryEnvelope.verify(envelope: env(Data("InterceptorRepository/v1".utf8) + [0] + p), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: env(p), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: env(Data("InterceptorRepository/v1".utf8) + p), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: env(Data("InterceptorRepository/v1".utf8) + [0] + p + [0x20]), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: env(Data("InterceptorRepository/v1".utf8) + [0] + p, pub: Data(count: 31)), url: url(), now: now))
     }
+
     func testSignatureObjectStrict() throws {
         let k = Curve25519.Signing.PrivateKey(), p = indexJSON()
         let good = try String(decoding: envelope(p, key: k), as: UTF8.self)
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: Data(good.replacingOccurrences(of: "ed25519", with: "rsa").utf8), url: url(), now: now))
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: Data(good.replacingOccurrences(of: #""value""#, with: #""extra":1,"value""#).utf8), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: Data(good.replacingOccurrences(of: "ed25519", with: "rsa").utf8), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: Data(good.replacingOccurrences(of: #""value""#, with: #""extra":1,"value""#).utf8), url: url(), now: now))
     }
+
     func testPayloadTamperingWithValidSignatureShapeFails() throws {
         let k = Curve25519.Signing.PrivateKey()
         let signed = try String(decoding: envelope(indexJSON(), key: k), as: UTF8.self)
         let other = indexJSON(sequence: 2).base64EncodedString()
-        let start = signed.range(of: #""payload":""#)!.upperBound, end = signed[start...].firstIndex(of: "\"")!
-        let tampered = signed.replacingCharacters(in: start..<end, with: other)
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: Data(tampered.utf8), url: url(), now: now))
+        let start = try XCTUnwrap(signed.range(of: #""payload":""#)?.upperBound), end = try XCTUnwrap(signed[start...].firstIndex(of: "\""))
+        let tampered = signed.replacingCharacters(in: start ..< end, with: other)
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: Data(tampered.utf8), url: url(), now: now))
     }
+
     func testClockBoundaries() throws {
         let e = now.addingTimeInterval(100)
         XCTAssertNoThrow(try snap(indexJSON(issued: now, expires: e), at: now))
-        assertThrows(.expired, try snap(indexJSON(issued: now, expires: e), at: e))             // expiresAt == now is expired
+        try assertThrows(.expired, snap(indexJSON(issued: now, expires: e), at: e)) // expiresAt == now is expired
         XCTAssertNoThrow(try snap(indexJSON(issued: now, expires: e), at: e.addingTimeInterval(-1)))
         XCTAssertNoThrow(try snap(indexJSON(issued: now.addingTimeInterval(300), expires: now.addingTimeInterval(900)), at: now))
-        assertThrows(.notYetValid, try snap(indexJSON(issued: now.addingTimeInterval(301), expires: now.addingTimeInterval(900)), at: now))
+        try assertThrows(.notYetValid, snap(indexJSON(issued: now.addingTimeInterval(301), expires: now.addingTimeInterval(900)), at: now))
         XCTAssertNoThrow(try snap(indexJSON(issued: now, expires: now.addingTimeInterval(90 * 86_400)), at: now))
-        assertThrows(.lifetimeTooLong, try snap(indexJSON(issued: now, expires: now.addingTimeInterval(90 * 86_400 + 1)), at: now))
-        assertThrows(.invalidJSON, try snap(indexJSON(issued: now.addingTimeInterval(10), expires: now.addingTimeInterval(5)), at: now.addingTimeInterval(-100)))
+        try assertThrows(.lifetimeTooLong, snap(indexJSON(issued: now, expires: now.addingTimeInterval(90 * 86_400 + 1)), at: now))
+        try assertThrows(.invalidJSON, snap(indexJSON(issued: now.addingTimeInterval(10), expires: now.addingTimeInterval(5)), at: now.addingTimeInterval(-100)))
     }
+
     func testIndexFieldRules() throws {
         let e = entry(for: packageBytes())
         func idx(plugins: String, sequence: String = "1") -> Data {
@@ -196,15 +209,16 @@ final class EnvelopeTests: XCTestCase {
         rejects(idx(plugins: "[\(plugin(size: Limits.package + 1))]"))
         rejects(idx(plugins: "[\(plugin(version: "latest"))]"))
         XCTAssertNoThrow(try RepositoryEnvelope.verify(envelope: envelope(idx(plugins: "[\(plugin(size: Limits.package))]")), url: url(), now: now))
-        let hundredOne = (0..<101).map { _ in plugin(id: UUID()) }.joined(separator: ",")
-        assertThrows(.limitExceeded, try RepositoryEnvelope.verify(envelope: envelope(idx(plugins: "[\(hundredOne)]")), url: url(), now: now))
-        let hundred = (0..<100).map { _ in plugin(id: UUID()) }.joined(separator: ",")
+        let hundredOne = (0 ..< 101).map { _ in plugin(id: UUID()) }.joined(separator: ",")
+        try assertThrows(.limitExceeded, RepositoryEnvelope.verify(envelope: envelope(idx(plugins: "[\(hundredOne)]")), url: url(), now: now))
+        let hundred = (0 ..< 100).map { _ in plugin(id: UUID()) }.joined(separator: ",")
         XCTAssertNoThrow(try RepositoryEnvelope.verify(envelope: envelope(idx(plugins: "[\(hundred)]")), url: url(), now: now))
     }
+
     func testPayloadAndEnvelopeLimits() throws {
         let big = Data(count: Limits.payload + 1)
-        assertThrows(.limitExceeded, try RepositoryEnvelope.verify(envelope: envelope(big), url: url(), now: now))
-        assertThrows(.invalidSignature, try RepositoryEnvelope.verify(envelope: Data(#"{"schemaVersion":1,"payload":"","signature":null}"#.utf8), url: url(), now: now))
-        assertThrows(.invalidJSON, try RepositoryEnvelope.verify(envelope: Data(#"{"schemaVersion":2,"payload":""}"#.utf8), url: url(), now: now))
+        try assertThrows(.limitExceeded, RepositoryEnvelope.verify(envelope: envelope(big), url: url(), now: now))
+        try assertThrows(.invalidSignature, RepositoryEnvelope.verify(envelope: Data(#"{"schemaVersion":1,"payload":"","signature":null}"#.utf8), url: url(), now: now))
+        try assertThrows(.invalidJSON, RepositoryEnvelope.verify(envelope: Data(#"{"schemaVersion":2,"payload":""}"#.utf8), url: url(), now: now))
     }
 }

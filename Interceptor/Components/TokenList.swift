@@ -2,7 +2,6 @@
 //  TokenList.swift
 //  Interceptor
 //
-//  Created by devonly on 2025/08/14.
 //  Copyright © 2025 QuantumLeap. All rights reserved.
 //
 
@@ -12,34 +11,9 @@ import SwiftUI
 @_spi(Advanced) import SwiftUIIntrospect
 
 struct ServiceTokenLink: View {
-    @EnvironmentObject private var client: Tuberose
-
     var body: some View {
         NavigationLink(destination: {
-            Form(content: {
-                Section(content: {
-                    ForEach(client.tokens, content: { token in
-                        NavigationLink(destination: {
-                            ServiceTokenView(token: token)
-                        }, label: {
-                            Text(token.host)
-                                .lineLimit(1)
-                        })
-                    })
-                }, header: {
-                    if !client.tokens.isEmpty {
-                        Text("HEADER_SERVICE_TOKENS")
-                    }
-                })
-            })
-            .overlay {
-                if client.tokens.isEmpty {
-                    ContentUnavailableView("EMPTY_TOKENS_TITLE", systemImage: "key.horizontal",
-                                           description: Text("EMPTY_TOKENS_DESCRIPTION"))
-                }
-            }
-            .navigationTitle(Text("TITLE_SERVICE_TOKENS"))
-            .navigationBarTitleDisplayMode(.inline)
+            ServiceTokenList()
         }, label: {
             Label(systemName: "lock.shield.fill", color: .teal, title: {
                 Text("LABEL_SERVICE_TOKENS")
@@ -48,18 +22,80 @@ struct ServiceTokenLink: View {
     }
 }
 
+/// The saved tokens. One that could not be refreshed stays listed, and an empty list is only shown as such after a
+/// refresh that did not fail.
+private struct ServiceTokenList: View {
+    @EnvironmentObject private var client: Tuberose
+
+    var body: some View {
+        Form(content: {
+            // With no tokens, the overlay says it instead.
+            if client.tokenRefreshError != nil, !client.tokens.isEmpty {
+                HStack {
+                    Label("Unable to Refresh Tokens", systemImage: "exclamationmark.triangle")
+                    Spacer(minLength: 8)
+                    Button("Retry", action: retry)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("tokens.retry")
+                }
+            }
+            Section(content: {
+                ForEach(client.tokens, content: { token in
+                    NavigationLink(destination: {
+                        ServiceTokenView(token: token)
+                    }, label: {
+                        Text(token.host)
+                            .lineLimit(1)
+                    })
+                })
+            }, header: {
+                if !client.tokens.isEmpty {
+                    Text("HEADER_SERVICE_TOKENS")
+                }
+            })
+        })
+        .overlay {
+            if client.tokens.isEmpty {
+                if let error = client.tokenRefreshError {
+                    LoadFailureView(title: "Unable to Refresh Tokens", message: error, retry: retry)
+                } else {
+                    ContentUnavailableView("EMPTY_TOKENS_TITLE", systemImage: "key.horizontal",
+                                           description: Text("EMPTY_TOKENS_DESCRIPTION"))
+                }
+            }
+        }
+        .navigationTitle(Text("TITLE_SERVICE_TOKENS"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func retry() {
+        client.scheduleTokenRefresh()
+    }
+}
+
 struct ServiceTokenView: View {
-    @State private var isTokenVisible = false
+    @EnvironmentObject private var client: Tuberose
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isCopied = false
-    @State private var copyGeneration = 0
+    @State private var isTokenVisible = false
+    @State private var isDeletePresented = false
+    @State private var toast: FeedbackToast?
     let token: AccessToken
 
     private func copyToken() {
-        UIPasteboard.general.string = token.accessToken
-        isCopied = true
-        copyGeneration += 1
-        AccessibilityNotification.Announcement(String(localized: "LABEL_TOKEN_COPIED")).post()
+        // The token grants account access: keep it off Universal Clipboard and let it expire.
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: token.accessToken]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)],
+        )
+        toast = FeedbackToast("Copied")
+    }
+
+    private func deleteToken() {
+        Task {
+            // A failure is kept by the client, which shows it even after this screen is gone.
+            if await client.deleteStoredToken(forHost: token.host) { dismiss() }
+        }
     }
 
     var body: some View {
@@ -75,12 +111,12 @@ struct ServiceTokenView: View {
                                 Text("LABEL_TOKEN_HIDDEN")
                                     .foregroundStyle(.secondary)
                             }
-                            Text(isCopied ? "LABEL_TOKEN_COPIED" : "LABEL_TOKEN_COPY_HINT")
+                            Text("LABEL_TOKEN_COPY_HINT")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        Image(systemName: "doc.on.doc")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
@@ -100,7 +136,7 @@ struct ServiceTokenView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text("LABEL_COPY_TOKEN"))
                 .accessibilityIdentifier("access-token-copy")
-                .accessibilityValue(isCopied ? Text("LABEL_TOKEN_COPIED") : (isTokenVisible ? Text(verbatim: token.accessToken) : Text("LABEL_TOKEN_HIDDEN")))
+                .accessibilityValue(isTokenVisible ? Text(verbatim: token.accessToken) : Text("LABEL_TOKEN_HIDDEN"))
                 .accessibilityHint(Text("LABEL_TOKEN_COPY_ACCESSIBILITY_HINT"))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction(named: Text(isTokenVisible ? "LABEL_HIDE_TOKEN" : "LABEL_SHOW_TOKEN")) {
@@ -155,26 +191,80 @@ struct ServiceTokenView: View {
             }, label: {
                 Text("LABEL_OPEN_APP")
             })
+            deleteSection
         })
-        .task(id: copyGeneration) {
-            guard isCopied else { return }
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            isCopied = false
-        }
+        .feedbackToast($toast)
         .onDisappear {
             isTokenVisible = false
-            isCopied = false
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 isTokenVisible = false
-                isCopied = false
             }
         }
         .monospacedDigit()
         .navigationTitle(Text(token.host))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var deleteSection: some View {
+        Section {
+            Button("Delete Token", role: .destructive) { isDeletePresented = true }
+                .accessibilityIdentifier("access-token-delete")
+                .confirmationDialog("Delete Token?", isPresented: $isDeletePresented, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive, action: deleteToken)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("DELETE_TOKEN_CONFIRMATION")
+                }
+        }
+    }
+}
+
+/// Short-lived feedback that floats above the content without changing its layout.
+struct FeedbackToast: Equatable {
+    /// Makes repeated messages distinct, so each one restarts the timer.
+    private let id = UUID()
+    let message: LocalizedStringResource
+    let systemImage: String
+
+    init(_ message: LocalizedStringResource, systemImage: String = "checkmark.circle.fill") {
+        self.message = message
+        self.systemImage = systemImage
+    }
+}
+
+extension View {
+    func feedbackToast(_ toast: Binding<FeedbackToast?>) -> some View {
+        modifier(FeedbackToastModifier(toast: toast))
+    }
+}
+
+private struct FeedbackToastModifier: ViewModifier {
+    @Binding var toast: FeedbackToast?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottom) {
+                if let toast {
+                    Label { Text(toast.message) } icon: { Image(systemName: toast.systemImage) }
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding()
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.default, value: toast)
+            .task(id: toast) {
+                guard let toast else { return }
+                AccessibilityNotification.Announcement(String(localized: toast.message)).post()
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                guard !Task.isCancelled, self.toast == toast else { return }
+                self.toast = nil
+            }
     }
 }
 

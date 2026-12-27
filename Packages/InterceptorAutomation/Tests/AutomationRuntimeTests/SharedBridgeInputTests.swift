@@ -19,11 +19,11 @@ final class SharedBridgeInputTests: XCTestCase {
         var result = package.withUnsafeBytes { src in
             event.withUnsafeBytes { ev in
                 config.withUnsafeBytes { cfg in
-                        "request.onEnter".withCString { phase in
-                            qjs_run_v2(token, &limits, src.baseAddress?.assumingMemoryBound(to: UInt8.self), src.count,
-                                       phase, ev.baseAddress?.assumingMemoryBound(to: UInt8.self), ev.count,
-                                       cfg.baseAddress?.assumingMemoryBound(to: UInt8.self), cfg.count)
-                        }
+                    "request.onEnter".withCString { phase in
+                        qjs_run_v2(token, &limits, src.baseAddress?.assumingMemoryBound(to: UInt8.self), src.count,
+                                   phase, ev.baseAddress?.assumingMemoryBound(to: UInt8.self), ev.count,
+                                   cfg.baseAddress?.assumingMemoryBound(to: UInt8.self), cfg.count)
+                    }
                 }
             }
         }

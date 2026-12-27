@@ -22,10 +22,10 @@ end
 
 check "release and verification use the same pinned Mudmouth revision" do
   root = File.expand_path("../..", __dir__)
-  simulator = YAML.safe_load(File.read(File.join(root, ".github/workflows/ios.yml")), aliases: false)
-  testflight = YAML.safe_load(File.read(File.join(root, ".github/workflows/testflight.yaml")), aliases: false)
+  integration = YAML.safe_load(File.read(File.join(root, ".github/workflows/integration.yaml")), aliases: false)
+  testflight = YAML.safe_load(File.read(File.join(root, ".github/workflows/deployment.yaml")), aliases: false)
   revision = ReleaseConfig::SIBLINGS.fetch("Mudmouth")
-  assert simulator.fetch("env").fetch("MUDMOUTH_REV") == revision, "simulator dependency differs from release configuration"
+  assert integration.fetch("env").fetch("MUDMOUTH_REV") == revision, "integration dependency differs from release configuration"
   siblings = testflight.fetch("jobs").fetch("deploy").fetch("steps").select do |step|
     step.dig("with", "repository") == "qtmleap/Mudmouth"
   end
@@ -38,7 +38,7 @@ check "the local deployment adapter retains credential-free independent cleanup"
   source = File.read(File.join(root, "fastlane/adapter.rb"))
   assert source.index('when "cleanup"') < source.index('when "authorize"')
   assert source.include?("SharedCI::Environment.child")
-  workflow = YAML.safe_load(File.read(File.join(root, ".github/workflows/testflight.yaml")), aliases: false)
+  workflow = YAML.safe_load(File.read(File.join(root, ".github/workflows/deployment.yaml")), aliases: false)
   steps = workflow.fetch("jobs").fetch("deploy").fetch("steps")
   cleanup = steps.find { |step| step.dig("with", "operation") == "cleanup" }
   record = steps.find { |step| step["uses"]&.include?("/release-record@") }
@@ -49,7 +49,7 @@ check "the local deployment adapter retains credential-free independent cleanup"
 end
 check "all shared steps resolve the app checkout root" do
   root = File.expand_path("../..", __dir__)
-  workflow = YAML.safe_load(File.read(File.join(root, ".github/workflows/testflight.yaml")), aliases: false)
+  workflow = YAML.safe_load(File.read(File.join(root, ".github/workflows/deployment.yaml")), aliases: false)
   workflow.fetch("jobs").each_value do |job|
     steps = job.fetch("steps")
     checkout = steps.find { |step| step["uses"]&.start_with?("actions/checkout@") }

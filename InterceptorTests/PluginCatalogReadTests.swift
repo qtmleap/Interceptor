@@ -55,7 +55,7 @@ final class PluginCatalogReadTests: XCTestCase {
             "expiresAt": .string(AutomationFixtures.iso(AutomationFixtures.now.addingTimeInterval(86_400))),
             "plugins": .array(entries),
         ])
-        let envelope: JSONValue = .object(["schemaVersion": .integer(1), "payload": .string(try index.data().base64EncodedString())])
+        let envelope: JSONValue = try .object(["schemaVersion": .integer(1), "payload": .string(index.data().base64EncodedString())])
         return try RepositoryEnvelope.verify(envelope: envelope.data(), url: url, now: AutomationFixtures.now)
     }
 
@@ -130,16 +130,16 @@ final class PluginCatalogReadTests: XCTestCase {
     func testRepeatedDetailReadsReuseDTOUntilPublishedDatabaseRevisionChanges() async throws {
         let package = try AutomationFixtures.multiFilePackage(name: "Cached detail")
         let record = try await stageAndAccept([package])
-        let client = FakeRepositoryClient(snapshot: try XCTUnwrap(record.snapshot), packages: [package])
+        let client = try FakeRepositoryClient(snapshot: XCTUnwrap(record.snapshot), packages: [package])
         client.packageError = URLError(.notConnectedToInternet)
         let database = try CountingReadCatalog(base: PackageCatalogDatabase(url: databaseURL))
         let controller = AutomationController(store: AutomationStore(fileURL: catalogURL), client: client,
-            executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database,
-            installationCoordinator: coordinator, hasCaptureConsent: { true }, stopCapture: {})
+                                              executor: FakeScriptRunner(), clock: { AutomationFixtures.now }, packageCatalog: database,
+                                              installationCoordinator: coordinator, hasCaptureConsent: { true }, stopCapture: {})
         await controller.load()
         let browser = PluginBrowserModel(controller: controller)
         let family = PluginBrowserFamilyID(repository: record.url, manifestID: package.manifest.id)
-        for _ in 0..<5 {
+        for _ in 0 ..< 5 {
             let detail = try XCTUnwrap(browser.packagePresentation(for: family, record: record))
             XCTAssertEqual(detail.sourceFiles, package.sourceFiles)
             XCTAssertEqual(detail.manifest.name, "Cached detail")
@@ -158,10 +158,10 @@ final class PluginCatalogReadTests: XCTestCase {
         let record = try await stageAndAccept([package])
         let state = try coordinator.state()
         _ = try coordinator.batch([InstallationRequest(package: package, snapshot: XCTUnwrap(record.snapshot),
-            expectedSourceGeneration: record.generation, operation: .add)],
-            expectedSelectionGeneration: state.selectionGeneration, now: AutomationFixtures.now)
-        for failure in 0..<3 {
-            let client = FakeRepositoryClient(snapshot: try XCTUnwrap(record.snapshot), packages: [package])
+                                                       expectedSourceGeneration: record.generation, operation: .add)],
+                                  expectedSelectionGeneration: state.selectionGeneration, now: AutomationFixtures.now)
+        for failure in 0 ..< 3 {
+            let client = try FakeRepositoryClient(snapshot: XCTUnwrap(record.snapshot), packages: [package])
             let database = try CountingReadCatalog(base: PackageCatalogDatabase(url: databaseURL))
             if failure == 2 {
                 try await database.base.synchronize(visible: [record], installed: [], receipt: 0)
@@ -169,9 +169,9 @@ final class PluginCatalogReadTests: XCTestCase {
             database.failReads = failure == 1
             database.failSynchronization = failure == 2
             let controller = AutomationController(store: AutomationStore(fileURL: catalogURL), client: client,
-                executor: FakeScriptRunner(), clock: { AutomationFixtures.now },
-                packageCatalog: failure == 0 ? nil : database, packageCatalogError: failure == 0 ? CatalogReadFailure.read : nil,
-                installationCoordinator: coordinator, hasCaptureConsent: { true }, stopCapture: {})
+                                                  executor: FakeScriptRunner(), clock: { AutomationFixtures.now },
+                                                  packageCatalog: failure == 0 ? nil : database, packageCatalogError: failure == 0 ? CatalogReadFailure.read : nil,
+                                                  installationCoordinator: coordinator, hasCaptureConsent: { true }, stopCapture: {})
             await controller.load()
             let browser = PluginBrowserModel(controller: controller)
             let family = PluginBrowserFamilyID(repository: record.url, manifestID: package.manifest.id)
@@ -209,7 +209,7 @@ final class PluginCatalogReadTests: XCTestCase {
         let original = try await stageAndAccept([local])
         let state = try coordinator.state()
         _ = try coordinator.batch([InstallationRequest(package: local, snapshot: XCTUnwrap(original.snapshot),
-                                                         expectedSourceGeneration: original.generation, operation: .add)],
+                                                       expectedSourceGeneration: original.generation, operation: .add)],
                                   expectedSelectionGeneration: state.selectionGeneration, now: AutomationFixtures.now)
         let published = try described(local, name: "Published replacement", version: "2.0.0",
                                       author: "Published author", summary: "Published summary", category: "Tools")
@@ -240,13 +240,13 @@ final class PluginCatalogReadTests: XCTestCase {
         let secondRecord = try await stageAndAccept([second], url: otherURL, receipt: 2)
         let state = try coordinator.state()
         _ = try coordinator.batch([InstallationRequest(package: first, snapshot: XCTUnwrap(firstRecord.snapshot),
-                                                         expectedSourceGeneration: firstRecord.generation, operation: .add)],
+                                                       expectedSourceGeneration: firstRecord.generation, operation: .add)],
                                   expectedSelectionGeneration: state.selectionGeneration, now: AutomationFixtures.now)
         try await AutomationStore(fileURL: catalogURL).remove(firstRecord.url)
         let (controller, browser, client) = try await offlineController(packages: [second], snapshot: XCTUnwrap(secondRecord.snapshot))
         let rows = browser.catalogPackages()
         XCTAssertEqual(Set(rows.map(\.id)), [PluginBrowserFamilyID(repository: firstRecord.url, manifestID: first.manifest.id),
-                                              PluginBrowserFamilyID(repository: secondRecord.url, manifestID: second.manifest.id)])
+                                             PluginBrowserFamilyID(repository: secondRecord.url, manifestID: second.manifest.id)])
         let orphan = try XCTUnwrap(rows.first { $0.id.source == firstRecord.url.canonical })
         XCTAssertNil(orphan.record)
         XCTAssertNil(orphan.entry)
@@ -271,25 +271,31 @@ private final class CountingReadCatalog: PackageCatalogStoring {
     func stage(_ snapshot: VerifiedSnapshot, packages: [PluginPackage], leaseID: UUID) async throws {
         try await base.stage(snapshot, packages: packages, leaseID: leaseID)
     }
+
     func synchronize(visible: [RepositoryRecord], installed: [InstalledRevision], receipt: UInt64) async throws {
         if failSynchronization { throw CatalogReadFailure.write }
         try await base.synchronize(visible: visible, installed: installed, receipt: receipt)
     }
+
     func finish(leaseID: UUID, visible: [RepositoryRecord]) async throws {
         try await base.finish(leaseID: leaseID, visible: visible)
     }
+
     func rows(visible: [RepositoryRecord], installed: [InstalledRevision], query: String, source: String?, category: PackageCatalogCategoryFilter) throws -> [PackageCatalogRow] {
         if failReads { throw CatalogReadFailure.read }
         return try base.rows(visible: visible, installed: installed, query: query, source: source, category: category)
     }
+
     func categories(in record: RepositoryRecord) throws -> [PackageCatalogCategory] { try base.categories(in: record) }
     func detail(in record: RepositoryRecord, entryID: UUID) throws -> PluginPackagePresentation? {
         detailReads += 1
         return try base.detail(in: record, entryID: entryID)
     }
+
     func packageBytes(in record: RepositoryRecord, entry: IndexEntry) throws -> Data? {
         try base.packageBytes(in: record, entry: entry)
     }
+
     func reusableBytes(sha256: String) throws -> Data? { try base.reusableBytes(sha256: sha256) }
     func isComplete(_ snapshot: VerifiedSnapshot) throws -> Bool { try base.isComplete(snapshot) }
 }

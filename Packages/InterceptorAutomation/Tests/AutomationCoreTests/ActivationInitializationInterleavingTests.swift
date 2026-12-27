@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class ActivationInitializationInterleavingTests: AutomationTestCase {
     private func package(_ id: UUID = UUID()) throws -> PluginPackage {

@@ -4,16 +4,16 @@ An iOS build is uploaded to TestFlight only after a genuine pull-request merge i
 `master` of `qtmleap/Interceptor`. There is no manual, tag, schedule, rerun, local or App Store path:
 `fastlane ios beta` refuses to run anywhere except the verified CI job.
 
-## Flow (`.github/workflows/testflight.yaml`)
+## Flow (`.github/workflows/deployment.yaml`)
 
-1. **Verify merge** (self-hosted Linux X64, Docker, Ruby 3.4.10, no secrets, read-only `GITHUB_TOKEN`).
+1. **Verify merge** (`ubuntu-latest`, Docker, no secrets, read-only `GITHUB_TOKEN`).
    Proves the push is one new, non-forced, same-repository PR merge: first parent equals the push's
    `before`; the second parent (or the squash's PR record) equals the PR head; the PR head is not the
-   merge commit itself; the SHA is the live tip; and the trusted `pull_request` runs of
-   `.github/workflows/ios-ci.yaml` succeeded on the PR head (`ReleasePolicy`).
-   `.github/workflows/ios.yml` succeeded on the PR head (`Validate TestFlight automation`, `Build and test (Xcode 27)`).
+   merge commit itself; the SHA is the live tip; and the trusted `pull_request` run of
+   `.github/workflows/integration.yaml` succeeded on the PR head (`Commit Lint`, `Workflow & Policy`,
+   `Unit Tests`). A documentation-only PR skips `Unit Tests`, so its merge is not uploaded.
    Only the SHA and PR number are passed on. Only `github.run_attempt == 1` may run.
-2. **Deploy** (self-hosted macOS ARM64 `macos-27`, Environment `testflight`). Verifies the real Xcode
+2. **Deploy** (`macos-15`, Environment `testflight`). Verifies the real Xcode
    major version, re-runs the policy, then mints two short-lived GitHub App tokens (pinned
    `actions/create-github-app-token`): `match` (contents: read) and `QuantumLeap` (contents: read).
    A token is never reused across repositories and nothing falls back to a PR or repository token.
@@ -42,10 +42,12 @@ The old organization/repository secret names are intentionally not read.
 * The GitHub App installation must include `qtmleap/match` **and** `qtmleap/QuantumLeap` (repository
   selection is a human step). Until then the second token step fails and nothing is uploaded.
 * Environment `testflight` restricts deployments to `develop` and `master`.
-* The `macos-27` runner has Xcode 27 (checked at run time), Ruby 3.4.10 under rbenv, and an ephemeral account.
+* **Unmet on GitHub-hosted runners, so nothing can be uploaded at present:** the pinned shared runtime
+  accepts only `RUNNER_ENVIRONMENT=self-hosted`, requires Xcode 27 on macOS 27, and expects Ruby 3.4.10
+  under rbenv. `macos-15` offers Xcode 26.3 at most, while QuantumLeap needs Swift tools 6.4.
 * `qtmleap/match` holds App Store profiles for `jp.qleap.intrcptr`, `jp.qleap.intrcptr.packet-tunnel` (match never creates them).
-* `.github/workflows/ios-ci.yaml`, `.github/workflows/ios.yml` must run on `pull_request` with the job names listed above.
-* `Mudmouth` is checked out at the pinned revision `dddd2cb92fc67e414517dd316de33f6f2c6a9f4c`; the build copy refuses any other state.
+* `.github/workflows/integration.yaml` must run on `pull_request` with the job names listed above.
+* `Mudmouth` is checked out at the pinned revision `dc8ede7a177727d3ae9b3b76ca54ae4a05fc315e`; the build copy refuses any other state.
 
 ## Local checks (Ruby only, no fastlane, Apple or network)
 

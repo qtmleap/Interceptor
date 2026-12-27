@@ -1,7 +1,7 @@
 import AutomationCore
+@testable import Interceptor
 import SwiftData
 import XCTest
-@testable import Interceptor
 
 @MainActor
 final class PackageCatalogDatabaseTests: XCTestCase {
@@ -57,7 +57,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
             "expiresAt": .string(AutomationFixtures.iso(now.addingTimeInterval(86_400))),
             "plugins": .array(entries),
         ])
-        let envelope = JSONValue.object(["schemaVersion": .integer(1), "payload": .string(try index.data().base64EncodedString())])
+        let envelope = try JSONValue.object(["schemaVersion": .integer(1), "payload": .string(index.data().base64EncodedString())])
         return try RepositoryEnvelope.verify(envelope: envelope.data(), url: RepositoryURL(parsing: urlString), now: now)
     }
 
@@ -90,15 +90,15 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let lease = UUID()
 
         var db: PackageCatalogDatabase? = try PackageCatalogDatabase(url: dir)
-        try await db!.stage(snap, packages: [a, multi], leaseID: lease)
-        try await db!.synchronize(visible: [record], installed: [], receipt: 1)
-        try await db!.finish(leaseID: lease, visible: [record])
+        try await db?.stage(snap, packages: [a, multi], leaseID: lease)
+        try await db?.synchronize(visible: [record], installed: [], receipt: 1)
+        try await db?.finish(leaseID: lease, visible: [record])
         db = nil
 
         let reopened = try PackageCatalogDatabase(url: dir)
         XCTAssertTrue(FileManager.default.fileExists(atPath: reopened.storeURL.path))
         XCTAssertTrue(try reopened.isComplete(snap))
-        XCTAssertEqual(names(try rows(reopened, [record])), ["Alpha", "Multi"])
+        XCTAssertEqual(try names(rows(reopened, [record])), ["Alpha", "Multi"])
         XCTAssertTrue(try rows(reopened, [record]).allSatisfy(\.complete))
 
         let detail = try XCTUnwrap(try reopened.detail(in: record, entryID: a.manifest.id))
@@ -158,19 +158,19 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let id = UUID()
         let one = try package("Shared One", id: id), two = try package("Shared Two", id: id)
         let snapA = try snapshot("https://a.example.com/repository.json",
-                                 repository: UUID(uuidString: "AAAAAAAA-1111-4111-8111-111111111111")!, packages: [one])
+                                 repository: XCTUnwrap(UUID(uuidString: "AAAAAAAA-1111-4111-8111-111111111111")), packages: [one])
         let snapB = try snapshot("https://b.example.com/repository.json",
-                                 repository: UUID(uuidString: "BBBBBBBB-1111-4111-8111-111111111111")!, packages: [two])
+                                 repository: XCTUnwrap(UUID(uuidString: "BBBBBBBB-1111-4111-8111-111111111111")), packages: [two])
         let store = authority()
         let a = try await accept(snapA, in: store), b = try await accept(snapB, in: store)
         try await staged(db, snapA, [one]); try await staged(db, snapB, [two])
         try await db.synchronize(visible: [a, b], installed: [], receipt: 1)
 
-        XCTAssertEqual(names(try rows(db, [a, b])), ["Shared One", "Shared Two"])
-        XCTAssertEqual(names(try rows(db, [a, b], source: snapB.url.canonical)), ["Shared Two"])
+        XCTAssertEqual(try names(rows(db, [a, b])), ["Shared One", "Shared Two"])
+        XCTAssertEqual(try names(rows(db, [a, b], source: snapB.url.canonical)), ["Shared Two"])
         XCTAssertEqual(try db.detail(in: a, entryID: id)?.manifest.name, "Shared One")
         XCTAssertEqual(try db.detail(in: b, entryID: id)?.manifest.name, "Shared Two")
-        XCTAssertEqual(names(try rows(db, [b])), ["Shared Two"], "A source that is not visible must not leak")
+        XCTAssertEqual(try names(rows(db, [b])), ["Shared Two"], "A source that is not visible must not leak")
     }
 
     func testStaleSnapshotIsNotQueryableAfterRefresh() async throws {
@@ -188,9 +188,9 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let r2 = try await sourceStore.refresh(second, expectedGeneration: r1.generation, acknowledgeUnverified: true, now: now)
         try await db.synchronize(visible: [r2], installed: [], receipt: 2)
 
-        XCTAssertEqual(names(try rows(db, [r2])), ["New"])
+        XCTAssertEqual(try names(rows(db, [r2])), ["New"])
         XCTAssertNil(try db.detail(in: r2, entryID: old.manifest.id))
-        XCTAssertEqual(names(try rows(db, [r1])), ["Old"], "The old accepted record still addresses its own snapshot")
+        XCTAssertEqual(try names(rows(db, [r1])), ["Old"], "The old accepted record still addresses its own snapshot")
         XCTAssertFalse(try rows(db, [r2]).contains { $0.name == "Old" })
     }
 
@@ -198,14 +198,14 @@ final class PackageCatalogDatabaseTests: XCTestCase {
 
     func testSearchMatchesCaseDiacriticWidthJapaneseAndLiteralWildcards() async throws {
         let db = try PackageCatalogDatabase(url: directory(), inMemory: true)
-        let packages = [try package("Café Tool", author: "Zoë"), try package("ＡＢＣ Wide"), try package("日本語プラグイン", summary: "テスト"),
-                        try package("100% Pure"), try package("snake_case"), try package("Plain")]
+        let packages = try [package("Café Tool", author: "Zoë"), package("ＡＢＣ Wide"), package("日本語プラグイン", summary: "テスト"),
+                            package("100% Pure"), package("snake_case"), package("Plain")]
         let snap = try snapshot(packages: packages)
         let record = try await accept(snap, in: authority())
         try await staged(db, snap, packages)
         try await db.synchronize(visible: [record], installed: [], receipt: 1)
 
-        func found(_ query: String) throws -> [String] { names(try rows(db, [record], query: query)).sorted() }
+        func found(_ query: String) throws -> [String] { try names(rows(db, [record], query: query)).sorted() }
         XCTAssertEqual(try found("CAFE"), ["Café Tool"])
         XCTAssertEqual(try found("café"), ["Café Tool"])
         XCTAssertEqual(try found("zoe"), ["Café Tool"])
@@ -238,20 +238,20 @@ final class PackageCatalogDatabaseTests: XCTestCase {
 
     func testNaturalNameOrderAndStableTieBreak() async throws {
         let db = try PackageCatalogDatabase(url: directory(), inMemory: true)
-        let packages = [try package("Plugin 10"), try package("Plugin 2"), try package("plugin 1"), try package("Beta"), try package("Alpha")]
+        let packages = try [package("Plugin 10"), package("Plugin 2"), package("plugin 1"), package("Beta"), package("Alpha")]
         let snap = try snapshot(packages: packages)
         let record = try await accept(snap, in: authority())
         try await staged(db, snap, packages)
         try await db.synchronize(visible: [record], installed: [], receipt: 1)
-        XCTAssertEqual(names(try rows(db, [record])), ["Alpha", "Beta", "plugin 1", "Plugin 2", "Plugin 10"])
+        XCTAssertEqual(try names(rows(db, [record])), ["Alpha", "Beta", "plugin 1", "Plugin 2", "Plugin 10"])
         let native = ["Alpha", "Beta", "plugin 1", "Plugin 2", "Plugin 10"].sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        XCTAssertEqual(names(try rows(db, [record])), native)
+        XCTAssertEqual(try names(rows(db, [record])), native)
     }
 
     func testCategoryMembershipCountsAndFilters() async throws {
         let db = try PackageCatalogDatabase(url: directory(), inMemory: true)
-        let packages = [try package("A", category: "Tools"), try package("B", category: "Tools"),
-                        try package("C", category: "Games"), try package("D")]
+        let packages = try [package("A", category: "Tools"), package("B", category: "Tools"),
+                            package("C", category: "Games"), package("D")]
         let snap = try snapshot(packages: packages)
         let record = try await accept(snap, in: authority())
         try await staged(db, snap, packages)
@@ -260,9 +260,9 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         XCTAssertEqual(try db.categories(in: record),
                        [PackageCatalogCategory(name: "Games", count: 1), PackageCatalogCategory(name: "Tools", count: 2),
                         PackageCatalogCategory(name: nil, count: 1)])
-        XCTAssertEqual(names(try rows(db, [record], source: snap.url.canonical, category: .category("Tools"))), ["A", "B"])
-        XCTAssertEqual(names(try rows(db, [record], category: .category(nil))), ["D"])
-        XCTAssertEqual(names(try rows(db, [record], query: "b", category: .category("Tools"))), ["B"])
+        XCTAssertEqual(try names(rows(db, [record], source: snap.url.canonical, category: .category("Tools"))), ["A", "B"])
+        XCTAssertEqual(try names(rows(db, [record], category: .category(nil))), ["D"])
+        XCTAssertEqual(try names(rows(db, [record], query: "b", category: .category("Tools"))), ["B"])
     }
 
     // MARK: Installed projection
@@ -279,7 +279,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         try await staged(db, snap, [p, plain])
 
         try await db.synchronize(visible: [record], installed: [], receipt: 1)
-        XCTAssertEqual(names(try rows(db, [record], query: "Local Author")), [], "Not installed: index metadata only")
+        XCTAssertEqual(try names(rows(db, [record], query: "Local Author")), [], "Not installed: index metadata only")
 
         try await db.synchronize(visible: [record], installed: [revision], receipt: 2)
         let hit = try rows(db, [record], installed: [revision], query: "local author")
@@ -298,7 +298,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         XCTAssertEqual(names(orphans), ["Beta Tool"])
         XCTAssertEqual(orphans.first?.source, snap.url.canonical)
         XCTAssertEqual(orphans.first?.manifestID, p.manifest.id)
-        XCTAssertEqual(names(try rows(db, [], installed: catalog.revisions, source: snap.url.canonical)), [], "Orphans are global only")
+        XCTAssertEqual(try names(rows(db, [], installed: catalog.revisions, source: snap.url.canonical)), [], "Orphans are global only")
     }
 
     func testStaleProjectionNeverLeaksOldInstalledSelection() async throws {
@@ -316,10 +316,10 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         XCTAssertEqual(names(list), [])
         XCTAssertTrue(try rows(db, [record], installed: []).isEmpty)
         try await db.synchronize(visible: [record], installed: [], receipt: 2)
-        XCTAssertEqual(names(try rows(db, [record], installed: [])), ["Beta Tool"])
+        XCTAssertEqual(try names(rows(db, [record], installed: [])), ["Beta Tool"])
         XCTAssertNil(try rows(db, [record], installed: []).first?.author)
         // A stale orphan row must not surface when its revision is no longer selected.
-        XCTAssertEqual(names(try rows(db, [], installed: [])), [])
+        XCTAssertEqual(try names(rows(db, [], installed: [])), [])
     }
 
     func testStaleSynchronizeReceiptIsIgnored() async throws {
@@ -331,11 +331,11 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let a = try await accept(first, in: store), b = try await accept(second, in: store)
 
         try await db.synchronize(visible: [a, b], installed: [], receipt: 5)
-        try await db.synchronize(visible: [a], installed: [], receipt: 4)   // older: ignored
+        try await db.synchronize(visible: [a], installed: [], receipt: 4) // older: ignored
         try await db.synchronize(visible: [a, b], installed: [], receipt: 5) // same receipt is applied
-        XCTAssertEqual(names(try rows(db, [a, b])), ["Other", "Receipts"])
+        XCTAssertEqual(try names(rows(db, [a, b])), ["Other", "Receipts"])
         try await db.finish(leaseID: UUID(), visible: [a, b])
-        XCTAssertEqual(names(try rows(db, [a, b])), ["Other", "Receipts"])
+        XCTAssertEqual(try names(rows(db, [a, b])), ["Other", "Receipts"])
     }
 
     // MARK: Staging, rollback and pruning
@@ -345,7 +345,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let good = try package("Good"), other = try package("Other")
         let snap = try snapshot(packages: [good, other])
         let record = try await accept(snap, in: authority())
-        let replaced = try package("Other", id: other.manifest.id, summary: "changed")   // different bytes, same id/name
+        let replaced = try package("Other", id: other.manifest.id, summary: "changed") // different bytes, same id/name
 
         for bad in [[good], [good, replaced], [good, good]] {
             do {
@@ -355,7 +355,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         }
         XCTAssertFalse(try db.isComplete(snap))
         XCTAssertNil(try db.reusableBytes(sha256: good.revision), "A rejected stage must not leave the valid sibling behind")
-        XCTAssertEqual(names(try rows(db, [record])), [])
+        XCTAssertEqual(try names(rows(db, [record])), [])
     }
 
     func testFinishPrunesUnreferencedSnapshotsButKeepsVisibleAndLeasedStages() async throws {
@@ -462,7 +462,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let db = try PackageCatalogDatabase(url: directory(), inMemory: true)
         let p = try package("Only")
         let snap = try snapshot(packages: [p])
-        let extra = try (0..<Limits.plugins).map { try package("Extra \($0)") }
+        let extra = try (0 ..< Limits.plugins).map { try package("Extra \($0)") }
         do {
             try await staged(db, snap, [p] + extra)
             XCTFail("Expected rejection")
@@ -478,11 +478,11 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let record = try await accept(snap, in: authority())
 
         var db: PackageCatalogDatabase? = try PackageCatalogDatabase(url: dir)
-        try await db!.synchronize(visible: [record], installed: [], receipt: 1)
+        try await db?.synchronize(visible: [record], installed: [], receipt: 1)
         db = nil
 
         let reopened = try PackageCatalogDatabase(url: dir)
-        XCTAssertEqual(names(try rows(reopened, [record])), ["Alpha", "Beta"])
+        XCTAssertEqual(try names(rows(reopened, [record])), ["Alpha", "Beta"])
         XCTAssertTrue(try rows(reopened, [record]).allSatisfy { !$0.complete })
         XCTAssertFalse(try reopened.isComplete(snap))
 
@@ -509,7 +509,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         let snap = try snapshot(packages: [p])
         let store = authority()
         let record = try await accept(snap, in: store)
-        let installed = usingInstalled ? [try await store.install(p, from: snap, expectedGeneration: record.generation, now: now)] : []
+        let installed = try await usingInstalled ? [store.install(p, from: snap, expectedGeneration: record.generation, now: now)] : []
         do {
             let db = try PackageCatalogDatabase(url: dir)
             try await staged(db, snap, [p])
@@ -518,7 +518,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
         do {
             let schema = Schema(versionedSchema: PackageCatalogSchemaV1.self)
             let config = ModelConfiguration("PackageCatalog", schema: schema,
-                url: dir.appendingPathComponent(PackageCatalogDatabase.storeName), cloudKitDatabase: .none)
+                                            url: dir.appendingPathComponent(PackageCatalogDatabase.storeName), cloudKitDatabase: .none)
             let container = try ModelContainer(for: schema, migrationPlan: PackageCatalogMigrationPlan.self, configurations: config)
             let context = ModelContext(container)
             context.autosaveEnabled = false
@@ -551,7 +551,7 @@ final class PackageCatalogDatabaseTests: XCTestCase {
             try await db.stage(snap, packages: [p], leaseID: UUID())
             XCTAssertEqual(db.storeURL.lastPathComponent, "packages.store")
         }
-        for _ in 0..<2 {
+        for _ in 0 ..< 2 {
             let db = try PackageCatalogDatabase(url: dir)
             XCTAssertTrue(try db.isComplete(snap))
             _ = try rows(db, [record])

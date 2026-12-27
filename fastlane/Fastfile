@@ -1,5 +1,5 @@
 # TestFlight release. The only upload entry point is `beta`, and it runs only in the verified CI
-# workflow (.github/workflows/testflight.yaml). There is no local, manual or App Store lane.
+# workflow (.github/workflows/deployment.yaml). There is no local, manual or App Store lane.
 require_relative "lib/release_pipeline"
 require_relative "lib/fastlane_adapter"
 

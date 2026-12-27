@@ -53,7 +53,7 @@
 
 ## Task 2: Runtime collection and SDK/Rust contract
 
-**Ownership:** runtime worker owns `Packages/InterceptorAutomation/Sources/CQuickJS/bridge.c` and `Tests/AutomationRuntimeTests`; SDK worker owns `/Users/devonly/Developer/interceptor-plugin-outbound-sdk` exclusively. Coordinate the public API ruling first.
+**Ownership:** runtime worker owns `Packages/InterceptorAutomation/Sources/CQuickJS/bridge.c` and `Tests/AutomationRuntimeTests`; SDK worker owns `~/Developer/interceptor-plugin-outbound-sdk` exclusively. Coordinate the public API ruling first.
 
 - [ ] Add failing shared positive/negative fixtures for declarations and HTTP intents, top-level calls, caught errors, action ordering/combined cap and legacy rejection.
 - [x] Implement C strict manifest parsing and bounded callback-only intent collection; keep all VM output side-effect free.

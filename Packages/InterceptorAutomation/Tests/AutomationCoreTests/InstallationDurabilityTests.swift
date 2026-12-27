@@ -1,16 +1,18 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class InstallationDurabilityTests: AutomationTestCase {
     private func coordinator(_ f: URL) -> InstallationCoordinator {
         .init(catalogURL: f, activationURL: f.appendingPathExtension("activation"))
     }
+
     private func request(_ p: PluginPackage, at source: RepositoryURL, file: URL, sequence: Int = 1) async throws -> InstallationRequest {
         let s = try RepositoryEnvelope.verify(envelope: envelope(indexJSON(sequence: sequence, pkg: p.bytes)), url: source, now: now)
         let record = try await AutomationStore(fileURL: file).accept(s, acknowledgeUnverified: true, now: now)
         return .init(package: p, snapshot: s, expectedSourceGeneration: record.generation, operation: .add)
     }
+
     private func routed(_ source: String = "// approved", requestBody: Bool = false) throws -> PluginPackage {
         try PluginPackage.validate(Data("""
         {"manifest":{"schemaVersion":2,"id":"\(pluginID.uuidString)","name":"P","version":"1.0.0",
@@ -42,7 +44,7 @@ final class InstallationDurabilityTests: AutomationTestCase {
         let b = try await request(next, at: url(), file: f, sequence: 2)
         XCTAssertThrowsError(try c.batch([a], expectedSelectionGeneration: old.selectionGeneration, now: now))
         XCTAssertThrowsError(try c.update(b, baseRevisionID: old.installed[0].id, expectedSelectionGeneration: old.selectionGeneration,
-                                        approval: nil, now: now.addingTimeInterval(3 * 86_400), captureConsent: { false }))
+                                          approval: nil, now: now.addingTimeInterval(3 * 86_400), captureConsent: { false }))
         XCTAssertThrowsError(try c.batch(Array(repeating: b, count: Limits.revisions + 1), expectedSelectionGeneration: old.selectionGeneration, now: now))
         let new = try c.update(b, baseRevisionID: old.installed[0].id, expectedSelectionGeneration: old.selectionGeneration,
                                approval: nil, now: now, captureConsent: { false })
@@ -53,9 +55,9 @@ final class InstallationDurabilityTests: AutomationTestCase {
     func testEnabledReplacementAtFourActiveAndFailedSharedWriteKeepExactOldGrant() async throws {
         let f = tempFile(), c = coordinator(f), p = try routed()
         var requests: [InstallationRequest] = []
-        for i in 0..<4 {
+        for i in 0 ..< 4 {
             let source = try RepositoryURL(parsing: "https://source\(i).example/repository.json")
-            requests.append(try await request(p, at: source, file: f))
+            try await requests.append(request(p, at: source, file: f))
         }
         var state = try c.batch(requests, expectedSelectionGeneration: c.state().selectionGeneration, now: now)
         for revision in state.installed {
@@ -67,18 +69,18 @@ final class InstallationDurabilityTests: AutomationTestCase {
         let updatedRequest = try await request(next, at: source, file: f, sequence: 2)
         let base = try XCTUnwrap(state.installed.first { $0.id.hasPrefix(source.canonical + "|") })
         XCTAssertThrowsError(try c.update(updatedRequest, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
-            approval: nil, now: now, captureConsent: { true }))
+                                          approval: nil, now: now, captureConsent: { true }))
         XCTAssertThrowsError(try c.update(updatedRequest, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
-            approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation), now: now, captureConsent: { false }))
+                                          approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation), now: now, captureConsent: { false }))
         XCTAssertEqual(try c.state().activation, state.activation)
         let failing = InstallationCoordinator(catalogURL: f, activationURL: f.appendingPathExtension("activation"),
-            catalogWriter: { try $0.replace(with: $1) }, activationWriter: { _, _ in throw AutomationError.saveFailed })
+                                              catalogWriter: { try $0.replace(with: $1) }, activationWriter: { _, _ in throw AutomationError.saveFailed })
         XCTAssertThrowsError(try failing.update(updatedRequest, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
-            approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation), now: now, captureConsent: { true }))
+                                                approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation), now: now, captureConsent: { true }))
         XCTAssertEqual(try c.state().installed, state.installed)
         XCTAssertEqual(try c.state().activation, state.activation)
         let updated = try c.update(updatedRequest, baseRevisionID: base.id, expectedSelectionGeneration: state.selectionGeneration,
-            approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation), now: now, captureConsent: { true })
+                                   approval: .init(packageBytes: next.bytes, expectedGrantGeneration: state.activation.generation), now: now, captureConsent: { true })
         XCTAssertEqual(updated.activation.revisions.count, 4)
         XCTAssertFalse(updated.activation.contains(revisionID: base.id))
         XCTAssertEqual(updated.installed.filter { $0.package.bytes == next.bytes }.count, 1)
@@ -93,10 +95,10 @@ final class InstallationDurabilityTests: AutomationTestCase {
             let before = try c.state()
             let sharedBefore = try Data(contentsOf: f.appendingPathExtension("activation"))
             let failing = InstallationCoordinator(catalogURL: f, activationURL: f.appendingPathExtension("activation"),
-                catalogWriter: { file, bytes in
-                    if failStage { throw AutomationError.saveFailed }
-                    try file.replace(with: bytes)
-                }, activationWriter: { _, _ in throw AutomationError.saveFailed })
+                                                  catalogWriter: { file, bytes in
+                                                      if failStage { throw AutomationError.saveFailed }
+                                                      try file.replace(with: bytes)
+                                                  }, activationWriter: { _, _ in throw AutomationError.saveFailed })
             XCTAssertThrowsError(try failing.batch([a, b], expectedSelectionGeneration: before.selectionGeneration, now: now))
             let restarted = try coordinator(f).state()
             XCTAssertEqual(restarted.installed, before.installed)

@@ -1,16 +1,17 @@
 import AutomationCore
+@testable import AutomationRuntime
 import Foundation
 import XCTest
-@testable import AutomationRuntime
 
 final class ManifestFileRoutingTests: XCTestCase, @unchecked Sendable {
     private let file = "hooks/api.example.com/search/POST.js"
     private let script = "Interceptor.attach({request:{onEnter(req,cfg){req.body.limit=5;}}});"
 
     private func package(_ source: String? = nil, host: String = "api.example.com", phase: String = "onEnter",
-                         extraFile: Bool = false) throws -> (Data, Data) {
+                         extraFile: Bool = false) throws -> (Data, Data)
+    {
         var matches: [[String: Any]] = [["hosts": [host], "methods": ["POST"], "path": ["kind": "exact", "value": "/search"],
-                                        "hooks": ["request": [phase: file]]]]
+                                         "hooks": ["request": [phase: file]]]]
         var files = [file: source ?? script]
         if extraFile {
             let other = "hooks/other.example.com/search/POST.js"
@@ -19,18 +20,19 @@ final class ManifestFileRoutingTests: XCTestCase, @unchecked Sendable {
             files[other] = "throw new Error('nonmatching source must never evaluate');"
         }
         let manifest: [String: Any] = ["schemaVersion": 2, "id": "00000000-0000-4000-8000-000000000001", "name": "Routes", "version": "2.0.0",
-            "matches": matches, "read": ["metadata": [], "headers": [], "queryKeys": [], "body": ["mode": "json"]],
-            "write": ["requestBody": true, "responseBody": true], "endpointBindings": [], "settings": [:]]
-        return (try JSONSerialization.data(withJSONObject: ["manifest": manifest, "sourceFiles": files]),
-                try JSONSerialization.data(withJSONObject: manifest))
+                                       "matches": matches, "read": ["metadata": [], "headers": [], "queryKeys": [], "body": ["mode": "json"]],
+                                       "write": ["requestBody": true, "responseBody": true], "endpointBindings": [], "settings": [:]]
+        return try (JSONSerialization.data(withJSONObject: ["manifest": manifest, "sourceFiles": files]),
+                    JSONSerialization.data(withJSONObject: manifest))
     }
 
     private func invoke(_ source: String? = nil, eventHost: String = "api.example.com", manifestHost: String = "api.example.com",
-                        hook: JavaScriptHook = .requestEnter, extraFile: Bool = false) async throws -> String {
+                        hook: JavaScriptHook = .requestEnter, extraFile: Bool = false) async throws -> String
+    {
         let (bytes, _) = try package(source, host: manifestHost, extraFile: extraFile)
         let event = try JSONSerialization.data(withJSONObject: ["request": ["method": "POST", "host": eventHost, "path": "/search", "body": ["limit": 50]]])
         let result = try await JavaScriptExecutor().runV2(packageJSON: bytes, hook: hook,
-            eventJSON: event, configJSON: Data("{}".utf8))
+                                                          eventJSON: event, configJSON: Data("{}".utf8))
         return String(decoding: result, as: UTF8.self)
     }
 
@@ -73,7 +75,8 @@ extension ManifestFileRoutingTests {
     }
 
     private func rejects(_ bytes: Data, error expected: JavaScriptExecutionError = .invalidInput,
-                         host: String = "api.example.com", line: UInt = #line) async {
+                         host: String = "api.example.com", line: UInt = #line) async
+    {
         do { _ = try await result(bytes, host: host); XCTFail("expected \(expected)", line: line) }
         catch { XCTAssertEqual(error as? JavaScriptExecutionError, expected, line: line) }
     }
@@ -100,10 +103,10 @@ extension ManifestFileRoutingTests {
     }
 
     func testFullPackageShapeAndDecodedSourceBudgetAreValidatedOnMiss() async throws {
-        await rejects(try editedPackage { $0["source"] = script }, host: "miss.example.com")
-        await rejects(try editedPackage { $0["extra"] = 1 }, host: "miss.example.com")
-        await rejects(try editedPackage { $0["sourceFiles"] = [:] }, host: "miss.example.com")
-        await rejects(try editedPackage { $0["sourceFiles"] = [file: String(repeating: "x", count: 131_073)] }, host: "miss.example.com")
+        try await rejects(editedPackage { $0["source"] = script }, host: "miss.example.com")
+        try await rejects(editedPackage { $0["extra"] = 1 }, host: "miss.example.com")
+        try await rejects(editedPackage { $0["sourceFiles"] = [:] }, host: "miss.example.com")
+        try await rejects(editedPackage { $0["sourceFiles"] = [file: String(repeating: "x", count: 131_073)] }, host: "miss.example.com")
         var oversized = try package().0
         oversized.append(Data(repeating: 0x20, count: 262_145 - oversized.count))
         await rejects(oversized, host: "miss.example.com")
@@ -125,8 +128,9 @@ extension ManifestFileRoutingTests {
 
     func testRegistrationRequiresExactSelectedFilePhaseUnion() async throws {
         for source in ["", "Interceptor.attach({});", "Interceptor.attach({request:{onLeave(){}}});",
-                       "Interceptor.attach({request:{onEnter(){},onLeave(){}}});", "Interceptor.attach({request:{onEnter(){}},response:{onEnter(){}}});"] {
-            await rejects(try package(source).0, error: .scriptError)
+                       "Interceptor.attach({request:{onEnter(){},onLeave(){}}});", "Interceptor.attach({request:{onEnter(){}},response:{onEnter(){}}});"]
+        {
+            try await rejects(package(source).0, error: .scriptError)
         }
         let bytes = try editedPackage { root in
             var manifest = root["manifest"] as! [String: Any]
@@ -171,7 +175,7 @@ extension ManifestFileRoutingTests {
             var manifest = root["manifest"] as! [String: Any]
             var routes: [[String: Any]] = []
             var files: [String: String] = [:]
-            for index in 0..<16 {
+            for index in 0 ..< 16 {
                 let prefix = "route\(index)"
                 let names = ["\(prefix)-request-enter.js", "\(prefix)-request-leave.js", "\(prefix)-response-enter.js", "\(prefix)-response-leave.js"]
                 routes.append(["hosts": [index == 0 ? "api.example.com" : "route\(index).example.com"], "methods": ["POST"], "path": ["kind": "exact", "value": "/search"],
@@ -186,16 +190,16 @@ extension ManifestFileRoutingTests {
         let output = try await result(bytes)
         XCTAssertEqual(output, #"{"actions":[]}"#)
         var root = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-        var files = root["sourceFiles"] as! [String: String]
+        var files = try XCTUnwrap(root["sourceFiles"] as? [String: String])
         files["surplus.js"] = ""; root["sourceFiles"] = files
-        await rejects(try JSONSerialization.data(withJSONObject: root), host: "miss.example.com")
+        try await rejects(JSONSerialization.data(withJSONObject: root), host: "miss.example.com")
     }
 
     func testCanonicalManifestCapIsIndependentOfPackageCap() async throws {
         let bytes = try editedPackage { root in
             var manifest = root["manifest"] as! [String: Any]
             let longFile = String(repeating: "s", count: 253) + ".js"
-            manifest["matches"] = (0..<16).map { index in
+            manifest["matches"] = (0 ..< 16).map { index in
                 ["hosts": ["api.example.com"], "methods": ["POST"], "path": ["kind": "exact", "value": "/" + String(repeating: "p", count: 1020) + String(index)],
                  "hooks": ["request": ["onEnter": longFile, "onLeave": longFile], "response": ["onEnter": longFile, "onLeave": longFile]]] as [String: Any]
             }

@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class PluginActivationStoreTests: XCTestCase {
     private var directory: URL!
@@ -8,6 +8,7 @@ final class PluginActivationStoreTests: XCTestCase {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("PluginActivation-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
+
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
     private var url: URL { directory.appendingPathComponent("active.json") }
     private var catalogURL: URL { directory.appendingPathComponent("catalog.json") }
@@ -30,6 +31,7 @@ final class PluginActivationStoreTests: XCTestCase {
         }
         return package
     }
+
     private func key(_ p: PluginPackage) -> String { "local|\(p.manifest.id.uuidString)|\(p.revision)" }
 
     func testApprovalPersistsExactBytesAndRevocationInvalidatesAnotherReader() async throws {
@@ -96,7 +98,7 @@ final class PluginActivationStoreTests: XCTestCase {
     func testActivationLimitFailurePreservesExistingApprovedSet() async throws {
         let store = PluginActivationStore(fileURL: url, catalogURL: catalogURL)
         var snapshot = try await store.snapshot()
-        for _ in 0..<4 {
+        for _ in 0 ..< 4 {
             let p = try package()
             snapshot = try await store.activate(p, revisionID: key(p), expectedGeneration: snapshot.generation)
         }
@@ -153,7 +155,6 @@ final class PluginActivationStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), bytes)
     }
 
-
     func testCachedSnapshotIsReusedOnlyForIdenticalBytes() async throws {
         let writer = PluginActivationStore(fileURL: url, catalogURL: catalogURL)
         let p = try package()
@@ -181,7 +182,7 @@ final class PluginActivationStoreTests: XCTestCase {
         let admitted = try await store.activate(p, revisionID: key(p), expectedGeneration: initial.generation)
         var root = try XCTUnwrap(JSONValue(parsing: Data(contentsOf: url)).objectValue)
         root["revisions"] = .array([.object(["revisionID": .string(key(changed)), "digest": .string(changed.revision),
-                                               "package": .string(changed.bytes.base64EncodedString())])])
+                                             "package": .string(changed.bytes.base64EncodedString())])])
         try CatalogFile(url: url).replace(with: JSONValue.object(root).data())
         let current = try await store.snapshot()
         XCTAssertEqual(current.generation, admitted.generation)
@@ -224,18 +225,17 @@ final class PluginActivationStoreTests: XCTestCase {
         let p = try package()
         let revisionID = key(p)
         let writing = Task {
-            for _ in 0..<30 {
+            for _ in 0 ..< 30 {
                 let current = try await writer.snapshot()
                 _ = try await writer.activate(p, revisionID: revisionID, expectedGeneration: current.generation)
                 _ = try await writer.revokeAll()
             }
         }
-        for _ in 0..<150 {
+        for _ in 0 ..< 150 {
             let snapshot = try await reader.snapshot()
             XCTAssertLessThanOrEqual(snapshot.revisions.count, 1)
             if let revision = snapshot.revisions.first { XCTAssertEqual(revision.package.bytes, p.bytes) }
         }
         try await writing.value
     }
-
 }

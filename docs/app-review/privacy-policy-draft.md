@@ -21,7 +21,7 @@ After you explicitly consent to capture, the app can process and save request an
 
 ### Storage and transmission
 
-New capture records are stored in local shared storage used by the app and its packet-tunnel extension. Newly saved tokens, certificates, and private keys use Keychain items with iCloud Keychain synchronization disabled. Interceptor does not upload captured data to a developer-operated server, sell it, use it for advertising, or automatically share it with third parties. The revised release has no Firebase or Firebase remote messaging integration and does not request advertising tracking permission.
+New capture records are stored in local shared storage used by the app and its packet-tunnel extension. Newly saved tokens, certificates, and private keys use Keychain items with iCloud Keychain synchronization disabled. Interceptor does not upload captured data to a developer-operated server, sell it, or use it for advertising. Optional plugins run on captured traffic only after you review and approve them; an approved plugin may read the data listed on its approval screen and send it, including sign-in information, to the external destinations declared there. Captured data is not otherwise shared automatically with third parties. You can revoke an approval in Settings → Plugins, and erase captured history and saved tokens with Delete Saved Data at any time, even without agreeing to the data-use notice. The revised release has no Firebase or Firebase remote messaging integration and does not request advertising tracking permission.
 
 This does not mean that every network request remains on the device. The inspected requests still reach their intended destination services, which process them under their own policies. Opening external support or policy links also connects to the selected website. If you copy data or share it outside Interceptor, the destination and its handling are your choice. Clipboard contents and subsequent sharing can expose sensitive information.
 
@@ -51,7 +51,7 @@ Interceptorは、iOSのVPN設定と端末内のプロキシを使い、自分の
 
 ### 保存先と送信
 
-新たな通信記録は、アプリとパケットトンネル拡張が使用する端末内の共有領域に保存します。新たに保存するトークン、証明書、秘密鍵には、iCloudキーチェーン同期を無効にしたKeychain項目を使用します。取得データを開発者のサーバーへアップロードしたり、販売したり、広告に利用したり、第三者へ自動共有したりしません。修正版ではFirebaseとFirebaseのリモート通知機能を使用せず、広告追跡の許可を求めません。
+新たな通信記録は、アプリとパケットトンネル拡張が使用する端末内の共有領域に保存します。新たに保存するトークン、証明書、秘密鍵には、iCloudキーチェーン同期を無効にしたKeychain項目を使用します。取得データを開発者のサーバーへアップロードしたり、販売したり、広告に利用したりしません。任意のプラグインは、内容を確認して承認した後にのみ、取得中の通信に対して実行されます。承認したプラグインは、承認画面に表示されたデータを読み取り、認証情報を含むそのデータを、画面で宣言された外部の宛先へ送信する場合があります。それ以外で取得データを第三者へ自動共有することはありません。承認は設定の「プラグイン」で取り消せます。取得した履歴と保存済みトークンは、データ利用の説明に同意していなくても「保存データを削除」でいつでも削除できます。修正版ではFirebaseとFirebaseのリモート通知機能を使用せず、広告追跡の許可を求めません。
 
 すべての通信が端末内で完結するという意味ではありません。解析対象の通信は、本来の送信先のサービスへ送られ、そのサービスの方針に従って処理されます。サポートやポリシーの外部リンクを開いた場合は、リンク先のウェブサイトへ接続します。利用者がデータをコピーしてアプリ外で使用・共有する場合、その送信先と取り扱いは利用者が選ぶものです。クリップボードやその後の共有により、機密情報が外部へ渡ることがあります。
 

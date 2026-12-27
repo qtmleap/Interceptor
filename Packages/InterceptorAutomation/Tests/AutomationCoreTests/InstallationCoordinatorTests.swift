@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 private final class InstallationWrites: @unchecked Sendable {
     private let lock = NSLock()
@@ -23,6 +23,7 @@ final class InstallationCoordinatorTests: AutomationTestCase {
                                 catalogWriter: { f, d in if let stage { try stage.write(f, d) } else { try f.replace(with: d) } },
                                 activationWriter: { f, d in if let shared { try shared.write(f, d) } else { try f.replace(with: d) } })
     }
+
     private func package(_ id: UUID = pluginID, source: String = "// original") throws -> PluginPackage {
         try PluginPackage.validate(Data("""
         {"manifest":{"schemaVersion":2,"id":"\(id.uuidString)","name":"P","version":"1.0.0",
@@ -31,12 +32,15 @@ final class InstallationCoordinatorTests: AutomationTestCase {
         "write":{"requestBody":false,"responseBody":false},"endpointBindings":[],"settings":{}},"sourceFiles":{"hooks/example.com/GET.js":"\(source)"}}
         """.utf8))
     }
+
     private func request(_ p: PluginPackage, file: URL, sequence: Int = 1,
-                         operation: InstallationOperation = .add) async throws -> InstallationRequest {
+                         operation: InstallationOperation = .add) async throws -> InstallationRequest
+    {
         let s = try snap(indexJSON(sequence: sequence, pkg: p.bytes))
         let r = try await AutomationStore(fileURL: file).accept(s, acknowledgeUnverified: true, now: now)
         return InstallationRequest(package: p, snapshot: s, expectedSourceGeneration: r.generation, operation: operation)
     }
+
     private func approved(_ state: InstallationState, _ p: PluginPackage) -> InstallationApproval {
         .init(packageBytes: p.bytes, expectedGrantGeneration: state.activation.generation)
     }
@@ -89,10 +93,10 @@ final class InstallationCoordinatorTests: AutomationTestCase {
             if failStage { stage.failing = true } else {
                 // The second shared write is publication; the first is the migration barrier.
                 let failing = InstallationCoordinator(catalogURL: f, activationURL: f.appendingPathExtension("activation"),
-                    catalogWriter: { try $0.replace(with: $1) }, activationWriter: { file, data in
-                        if FileManager.default.fileExists(atPath: file.url.path) { throw AutomationError.saveFailed }
-                        try file.replace(with: data)
-                    })
+                                                      catalogWriter: { try $0.replace(with: $1) }, activationWriter: { file, data in
+                                                          if FileManager.default.fileExists(atPath: file.url.path) { throw AutomationError.saveFailed }
+                                                          try file.replace(with: data)
+                                                      })
                 XCTAssertThrowsError(try failing.batch([req], expectedSelectionGeneration: empty.selectionGeneration, now: now))
                 XCTAssertTrue(try coordinator(f).state().installed.isEmpty)
                 _ = try await PluginActivationStore(fileURL: f.appendingPathExtension("activation")).revokeAll()
@@ -107,8 +111,8 @@ final class InstallationCoordinatorTests: AutomationTestCase {
     func testBatchLastInvalidAndStaleQueuePreserveBothAuthorities() async throws {
         let f = tempFile(), c = coordinator(f), p = try package()
         let req = try await request(p, file: f), before = try c.state()
-        let invalid = InstallationRequest(package: try package(UUID(), source: "// not in reviewed index"), snapshot: req.snapshot,
-                                          expectedSourceGeneration: req.expectedSourceGeneration, operation: .add)
+        let invalid = try InstallationRequest(package: package(UUID(), source: "// not in reviewed index"), snapshot: req.snapshot,
+                                              expectedSourceGeneration: req.expectedSourceGeneration, operation: .add)
         XCTAssertThrowsError(try c.batch([req, invalid], expectedSelectionGeneration: before.selectionGeneration, now: now))
         XCTAssertEqual(try c.state(), before)
         let installed = try c.batch([req], expectedSelectionGeneration: before.selectionGeneration, now: now)
@@ -146,7 +150,7 @@ final class InstallationCoordinatorTests: AutomationTestCase {
         let observer = AutomationStore(fileURL: f)
         _ = try await observer.load()
         _ = try c.delete(revisionID: installed.installed[0].id, expectedSelectionGeneration: installed.selectionGeneration)
-        _ = try await observer.importLocal(try package(source: "// legacy edit").bytes)
+        _ = try await observer.importLocal(package(source: "// legacy edit").bytes)
         XCTAssertTrue(try c.state().installed.isEmpty)
         let reloaded = try await observer.load()
         XCTAssertEqual(reloaded.revisions.count, 2)

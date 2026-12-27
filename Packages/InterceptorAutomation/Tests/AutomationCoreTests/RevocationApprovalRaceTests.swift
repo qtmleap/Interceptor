@@ -1,6 +1,6 @@
+@testable import AutomationCore
 import Foundation
 import XCTest
-@testable import AutomationCore
 
 final class RevocationApprovalRaceTests: AutomationTestCase {
     private func routedPackage() throws -> PluginPackage {
@@ -24,7 +24,7 @@ final class RevocationApprovalRaceTests: AutomationTestCase {
     func testDisabledDeleteAndIdenticalReinstallInvalidateTheOldApproval() throws {
         let catalogURL = tempFile()
         let coordinator = InstallationCoordinator(catalogURL: catalogURL,
-                                                 activationURL: catalogURL.appendingPathExtension("activation"))
+                                                  activationURL: catalogURL.appendingPathExtension("activation"))
         let package = try routedPackage()
         let first = try coordinator.importLocal(package.bytes, expectedSelectionGeneration: coordinator.state().selectionGeneration)
         let reviewed = InstallationApproval(packageBytes: package.bytes, expectedGrantGeneration: first.activation.generation)
@@ -34,7 +34,8 @@ final class RevocationApprovalRaceTests: AutomationTestCase {
         XCTAssertEqual(replacement.installed.first?.id, revisionID)
         XCTAssertNotEqual(replacement.activation.generation, reviewed.expectedGrantGeneration)
         XCTAssertThrowsError(try coordinator.activate(revisionID: revisionID,
-            expectedSelectionGeneration: replacement.selectionGeneration, approval: reviewed, captureConsent: { true })) {
+                                                      expectedSelectionGeneration: replacement.selectionGeneration, approval: reviewed, captureConsent: { true }))
+        {
             XCTAssertEqual($0 as? AutomationError, .staleSnapshot)
         }
         XCTAssertTrue(try coordinator.state().activation.revisions.isEmpty)
