@@ -84,6 +84,10 @@ struct ContentView: View {
         TabView(selection: $selectedTab, content: {
             NavigationView(content: {
                 HomeView()
+                ContentUnavailableView("EMPTY_HOME_DETAIL_TITLE", systemImage: "sidebar.left",
+                                       description: Text("EMPTY_HOME_DETAIL_DESCRIPTION"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .accessibilityIdentifier("home.detailPlaceholder")
             })
             .background {
                 if #available(iOS 27, *) {
@@ -127,12 +131,8 @@ struct ContentView: View {
             tabNavigationAlignment.configure(tabView)
         }
         .introspect(.tabView, on: .iOS(.v17, .v18, .v26, .v27)) { tabView in
-            // Change only selected tab items; the shared accent still colors primary buttons.
-            let selectedColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0.62, green: 0.79, blue: 1, alpha: 1)
-                    : (UIColor(named: "AccentColor", in: .main, compatibleWith: traits) ?? .systemBlue)
-            }
+            // One accent for selected tabs and content: the tab controller's tint also reaches the screens inside it.
+            let selectedColor = UIColor(named: "AccentColor") ?? .systemBlue
             func selectedAppearance(_ original: UITabBarAppearance) -> UITabBarAppearance {
                 let appearance = UITabBarAppearance(barAppearance: original)
                 for layout in [appearance.stackedLayoutAppearance, appearance.inlineLayoutAppearance,
@@ -145,10 +145,6 @@ struct ContentView: View {
             }
             // The iPad floating tab bar inherits the controller view's tint.
             tabView.view.tintColor = selectedColor
-            // Keep the content's original accent, including selected sidebar rows.
-            for controller in tabView.viewControllers ?? [] {
-                controller.view.tintColor = UIColor(named: "AccentColor") ?? .systemBlue
-            }
             tabView.tabBar.tintColor = selectedColor
             tabView.tabBar.standardAppearance = selectedAppearance(tabView.tabBar.standardAppearance)
             if let edge = tabView.tabBar.scrollEdgeAppearance {

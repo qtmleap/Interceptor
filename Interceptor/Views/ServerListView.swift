@@ -109,7 +109,7 @@ private struct SSLProxyingListView: View {
                     if #available(iOS 26.0, *), isEditing {
                         Label("SSL_LIST_DONE", systemImage: "checkmark")
                     } else {
-                        Text(isEditing ? "SSL_LIST_DONE" : "SSL_LIST_EDIT")
+                        Text(LocalizedStringKey(isEditing ? "SSL_LIST_DONE" : "SSL_LIST_EDIT"))
                     }
                 }
                 .accessibilityIdentifier("ssl.edit")
@@ -125,7 +125,6 @@ private struct SSLProxyingListView: View {
         } message: {
             Text("SSL_LIST_RESET_CONFIRMATION")
         }
-        .tint(Color(uiColor: .systemBlue))
         // Keep the list and toolbar actions on the same edit-mode binding.
         .environment(\.editMode, $editMode)
         // Return to viewing mode when leaving the list.
@@ -226,6 +225,7 @@ private struct HostEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("ssl.cancel")
                 }
                 ToolbarItem(placement: .confirmationAction) {

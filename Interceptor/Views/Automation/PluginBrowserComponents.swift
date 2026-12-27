@@ -1,13 +1,8 @@
 import SwiftUI
-import UIKit
 
-/// Shared browser colors follow the selected Sileo reference in both appearances.
+/// The browser shares the app's accent in both appearances.
 enum PluginBrowserColor {
-    static let accent = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 85 / 255, green: 172 / 255, blue: 185 / 255, alpha: 1)
-            : UIColor(red: 47 / 255, green: 143 / 255, blue: 157 / 255, alpha: 1)
-    })
+    static let accent = Color.accentColor
 }
 
 /// Label content only. The caller supplies NavigationLink, row insets and swipe actions.

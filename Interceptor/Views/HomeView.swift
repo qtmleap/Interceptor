@@ -86,7 +86,6 @@ struct HomeView: View {
         .sheet(isPresented: $showCaptureSetup) {
             FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
                             startCapture: { try await client.startCapture() })
-                .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
                 .pendingErrorAlert(.sheet)
@@ -248,6 +247,7 @@ struct HomeView: View {
         } actions: {
             Button("Set Up Capture") { showCaptureSetup = true }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .accessibilityIdentifier("home.captureSetup")
         }
     }

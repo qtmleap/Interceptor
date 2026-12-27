@@ -43,6 +43,6 @@ struct RepositoryDetailView: View {
         .navigationTitle(Text(verbatim: model.record.displayName))
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { model.close() }
-        .tint(Color("PluginAccent"))
+        .tint(Color.accentColor)
     }
 }

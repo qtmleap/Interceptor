@@ -32,7 +32,7 @@ struct PluginSourceReader: View {
     let pickerIdentifier: String
     let closeIdentifier: String
     var title: String?
-    var accentColor = Color("PluginAccent")
+    var accentColor = Color.accentColor
     let done: () -> Void
 
     var body: some View {
@@ -43,7 +43,9 @@ struct PluginSourceReader: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("AUTO_KEYBOARD_DONE", action: done).accessibilityIdentifier(closeIdentifier)
+                        Button("AUTO_KEYBOARD_DONE", action: done)
+                            .keyboardShortcut(.cancelAction)
+                            .accessibilityIdentifier(closeIdentifier)
                     }
                     if fileNames.count > 1 {
                         ToolbarItem(placement: .principal) {

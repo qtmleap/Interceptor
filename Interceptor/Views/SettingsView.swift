@@ -27,24 +27,36 @@ struct SettingsView: View {
             QuantumLeap.VPNSettingList()
             QuantumLeap.Tools()
             Section {
-                Button("AUTO_PLUGINS") { showPlugins = true }
-                    .foregroundStyle(.primary)
-                    .accessibilityIdentifier("settings.plugins")
+                Button { showPlugins = true } label: {
+                    SettingsRowLabel("AUTO_PLUGINS", symbol: "shippingbox.fill", color: .indigo, accessory: .disclosure)
+                }
+                .foregroundStyle(.primary)
+                .accessibilityIdentifier("settings.plugins")
             }
             Section {
-                Button("Data Use & Consent") { showDataUse = true }
-                    .foregroundStyle(.primary)
-                Link("Terms of Service", destination: URL(string: "https://qleap.jp/term/eula")!)
-                    .foregroundStyle(.primary)
-                Link("Privacy Policy", destination: URL(string: "https://qleap.jp/term/interceptor_privacy_policy")!)
-                    .foregroundStyle(.primary)
-                Link("Developers", destination: URL(string: "https://qleap.jp")!)
-                    .foregroundStyle(.primary)
-                NavigationLink("Licenses") {
+                Button { showDataUse = true } label: {
+                    SettingsRowLabel("Data Use & Consent", symbol: "hand.raised.fill", color: .blue, accessory: .disclosure)
+                }
+                .foregroundStyle(.primary)
+                Link(destination: URL(string: "https://qleap.jp/term/eula")!) {
+                    SettingsRowLabel("Terms of Service", symbol: "doc.text.fill", color: .gray, accessory: .externalLink)
+                }
+                .foregroundStyle(.primary)
+                Link(destination: URL(string: "https://qleap.jp/term/interceptor_privacy_policy")!) {
+                    SettingsRowLabel("Privacy Policy", symbol: "shield.lefthalf.filled", color: .cyan, accessory: .externalLink)
+                }
+                .foregroundStyle(.primary)
+                Link(destination: URL(string: "https://qleap.jp")!) {
+                    SettingsRowLabel("Developers", symbol: "person.fill", color: .orange, accessory: .externalLink)
+                }
+                .foregroundStyle(.primary)
+                NavigationLink {
                     LicenseListView().licenseListViewStyle(PluginLicenseListStyle())
                         .licenseViewStyle(InlineRepositoryLicenseViewStyle())
                         .navigationTitle("Licenses")
                         .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label(systemName: "checkmark.seal.fill", color: .mint, title: { Text("Licenses") })
                 }
             }
             QuantumLeap.Version()
@@ -52,7 +64,6 @@ struct SettingsView: View {
         .sheet(isPresented: $showCaptureSetup) {
             FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
                             startCapture: { try await client.startCapture() })
-                .tint(Color(uiColor: .systemBlue))
                 .presentationDetents([.large])
                 .modifier(CaptureSetupSheetSizing())
                 .pendingErrorAlert(.sheet)
@@ -63,6 +74,7 @@ struct SettingsView: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Close") { showDataUse = false }
+                                .keyboardShortcut(.cancelAction)
                         }
                     }
             }
@@ -81,14 +93,15 @@ struct SettingsView: View {
                     openURL(url)
                 }
             } label: {
-                Label(systemName: "pencil", color: .green, title: { Text("Rate This App") })
+                SettingsRowLabel("Rate This App", symbol: "pencil", color: .green, accessory: .externalLink)
             }
             .foregroundStyle(.primary)
+            .accessibilityAddTraits(.isLink)
             Button {
                 guard CaptureAuthorization.isGranted else { return }
                 showCaptureSetup = true
             } label: {
-                Label(systemName: "lightbulb.fill", color: .yellow, title: { Text("Capture Setup") })
+                SettingsRowLabel("Capture Setup", symbol: "lightbulb.fill", color: .yellow, accessory: .disclosure)
             }
             .foregroundStyle(.primary)
             .accessibilityIdentifier("settings.captureSetup")
@@ -99,6 +112,37 @@ struct SettingsView: View {
             }
         } header: {
             Text("Support")
+        }
+    }
+}
+
+/// A row that is not a `NavigationLink`, so it draws its own trailing indicator.
+private struct SettingsRowLabel: View {
+    enum Accessory: String {
+        case disclosure = "chevron.right"
+        case externalLink = "arrow.up.right"
+    }
+
+    private let title: LocalizedStringKey
+    private let symbol: String
+    private let color: Color
+    private let accessory: Accessory
+
+    init(_ title: LocalizedStringKey, symbol: String, color: Color, accessory: Accessory) {
+        self.title = title
+        self.symbol = symbol
+        self.color = color
+        self.accessory = accessory
+    }
+
+    var body: some View {
+        HStack {
+            Label(systemName: symbol, color: color, title: { Text(title) })
+            Spacer()
+            Image(systemName: accessory.rawValue)
+                .foregroundStyle(.tertiary)
+                .font(.footnote.weight(.semibold))
+                .accessibilityHidden(true)
         }
     }
 }
@@ -132,14 +176,7 @@ private struct ContactView: View {
         Button {
             page = Page(url: URL(string: url)!)
         } label: {
-            HStack {
-                Label(systemName: symbol, color: .red, title: { Text(title) })
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(.tertiary)
-                    .font(.footnote.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
+            SettingsRowLabel(title, symbol: symbol, color: .red, accessory: .disclosure)
         }
         .foregroundStyle(.primary)
         .accessibilityAddTraits(.isLink)

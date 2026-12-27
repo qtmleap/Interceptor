@@ -114,6 +114,7 @@ struct ScriptDetailView: View {
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("AUTO_KEYBOARD_DONE") { sampleJSON = nil }
+                                .keyboardShortcut(.cancelAction)
                                 .accessibilityIdentifier("script.closeJSON")
                         }
                     }
@@ -122,7 +123,7 @@ struct ScriptDetailView: View {
         // A full-screen cover may report this view as disappearing; that must not cancel a pending dry run.
         // The cover can only be closed by the reader itself, so a disappear while it is up is never a pop.
         .onDisappear { if !isSourcePresented, sampleJSON == nil { session.leave() } }
-        .tint(Color("PluginAccent"))
+        .tint(Color.accentColor)
     }
 
     private var activationSection: some View {
@@ -206,6 +207,7 @@ struct ScriptDetailView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { approvalReview = nil }
+                        .keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("script.cancelActivation")
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -215,7 +217,7 @@ struct ScriptDetailView: View {
             }
         }
         .presentationDetents([.large])
-        .tint(Color("PluginAccent"))
+        .tint(Color.accentColor)
     }
 
     private func approve(_ review: ApprovalReview) {

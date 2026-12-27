@@ -103,7 +103,9 @@ struct PluginManifestJSONView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("AUTO_KEYBOARD_DONE", action: done).accessibilityIdentifier("plugins.manifest.close")
+                        Button("AUTO_KEYBOARD_DONE", action: done)
+                            .keyboardShortcut(.cancelAction)
+                            .accessibilityIdentifier("plugins.manifest.close")
                     }
                 }
         }

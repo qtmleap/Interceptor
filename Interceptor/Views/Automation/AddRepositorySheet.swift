@@ -40,7 +40,10 @@ struct AddRepositorySheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { close() }.disabled(model.phase == .adding).accessibilityIdentifier("repo.cancel")
+                    Button("Cancel") { close() }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(model.phase == .adding)
+                        .accessibilityIdentifier("repo.cancel")
                 }
             }
             .onChange(of: model.phase) {
