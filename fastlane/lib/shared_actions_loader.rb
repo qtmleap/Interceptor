@@ -4,6 +4,7 @@ require "digest"
 require "fileutils"
 require "tmpdir"
 require "open3"
+require "find"
 
 module SharedActionsLoader
   module_function
@@ -51,7 +52,19 @@ module SharedActionsLoader
       raise "Runtime symlink" unless File.realpath(full) == full && File.file?(full)
       raise "Runtime content mismatch" unless Digest::SHA256.file(full).hexdigest == digest
     end
-    require File.join(root, "runtime/bootstrap")
-    SharedCI::Bootstrap.export!(root: root, app_root: app, revision: revision)
+    # Walk the whole tree, `runtime` itself included: no symlink (to a file or a directory), no
+    # special file and no unlisted file may sit next to the verified ones.
+    present = []
+    Find.find(File.join(root, "runtime"), ignore_error: false) do |path|
+      raise "Runtime symlink" if File.symlink?(path)
+      raise "Special runtime file" unless File.directory?(path) || File.file?(path)
+      present << path.delete_prefix(root + "/") if File.file?(path)
+    end
+    raise "Runtime file list mismatch" unless present.sort == files.keys.sort
+    # SharedCI::Bootstrap.export! is not used: it also requires a workflow to `uses:` qtmleap/actions,
+    # and TestFlight now deploys from a GitHub-hosted runner without those actions.
+    ENV["QTMLEAP_ACTIONS_ROOT"] = root
+    ENV["QTMLEAP_ACTIONS_REVISION"] = revision
+    root
   end
 end

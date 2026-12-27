@@ -1,17 +1,114 @@
-# TestFlight release. The only upload entry point is `beta`, and it runs only in the verified CI
-# workflow (.github/workflows/deployment.yaml). There is no local, manual or App Store lane.
-require_relative "lib/release_pipeline"
-require_relative "lib/fastlane_adapter"
+# TestFlight release. `beta` is the only upload entry point and is run by the `Deploy to TestFlight`
+# job in .github/workflows/deployment.yaml on pushes to develop / master.
+require "base64"
+require_relative "lib/testflight_ipa"
 
-REPO_ROOT = File.expand_path("..", __dir__)
+# fastlane runs the lane body inside fastlane/, so project files are read from this absolute root.
+repo_root = File.expand_path("..", __dir__)
 
 default_platform(:ios)
 
 platform :ios do
-  desc "CI only: build the verified merge commit from a clean copy and upload it to TestFlight"
+  desc "CI only: build the app and its packet tunnel and upload them to TestFlight"
   lane :beta do
-    # ReleasePipeline authorizes (CI context, exact live tip, clean checkout) before reading any
-    # credential, creating a keychain or building.
-    ReleasePipeline.run(adapter: FastlaneAdapter.new(self), repo_root: REPO_ROOT)
+    UI.user_error!("The beta lane runs only in GitHub Actions.") unless ENV["GITHUB_ACTIONS"] == "true"
+
+    setup_ci
+
+    key_content = ENV.fetch("TESTFLIGHT_ASC_KEY_CONTENT")
+    api_key = app_store_connect_api_key(
+      key_id: ENV.fetch("TESTFLIGHT_ASC_KEY_ID"),
+      issuer_id: ENV.fetch("TESTFLIGHT_ASC_ISSUER_ID"),
+      key_content: key_content,
+      is_key_content_base64: !key_content.include?("BEGIN PRIVATE KEY")
+    )
+
+    git_basic_authorization = Base64.strict_encode64("x-access-token:#{ENV.fetch('MATCH_GIT_TOKEN')}")
+    # GitHub masks the token itself but not this derived form of it.
+    puts("::add-mask::#{git_basic_authorization}")
+
+    match(
+      type: "appstore",
+      readonly: true,
+      git_url: "https://github.com/qtmleap/match.git",
+      git_basic_authorization: git_basic_authorization,
+      app_identifier: ["jp.qleap.intrcptr", "jp.qleap.intrcptr.packet-tunnel"],
+      team_id: "5Q94QJ7G98",
+      api_key: api_key
+    )
+    mapping = lane_context[SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING] || {}
+
+    # The project signs automatically for development. Switch each shipped target (not the Swift
+    # package targets) to the distribution profile in this disposable checkout.
+    profiles = {
+      "Interceptor" => "jp.qleap.intrcptr",
+      "PacketTunnel" => "jp.qleap.intrcptr.packet-tunnel"
+    }.to_h do |target, identifier|
+      profile = mapping[identifier] || "match AppStore #{identifier}"
+      update_code_signing_settings(
+        path: "Interceptor.xcodeproj",
+        targets: [target],
+        build_configurations: ["Release"],
+        use_automatic_signing: false,
+        team_id: "5Q94QJ7G98",
+        code_sign_identity: "Apple Distribution",
+        profile_name: profile
+      )
+      [identifier, profile]
+    end
+
+    # Never reuse a number: exceed TestFlight, the number committed in the project and 31, which was
+    # used before CI existed.
+    latest = latest_testflight_build_number(api_key: api_key, app_identifier: "jp.qleap.intrcptr", initial_build_number: 31)
+    project = File.read(File.join(repo_root, "Interceptor.xcodeproj/project.pbxproj"))
+    committed = project.scan(/\bCURRENT_PROJECT_VERSION = (\d+);/).flatten.map(&:to_i).max
+    UI.user_error!("CURRENT_PROJECT_VERSION was not found in the Xcode project.") unless committed
+    next_build = [latest.to_i, committed, 31].max + 1
+
+    # Xcode runs package build plug-ins, which must not inherit signing or upload secrets.
+    ENV.delete_if { |name, _| name.start_with?("TESTFLIGHT_", "MATCH_") }
+
+    build_dir = File.join(ENV.fetch("RUNNER_TEMP"), "testflight-build")
+    ipa_path = build_app(
+      project: "Interceptor.xcodeproj",
+      scheme: "Interceptor",
+      configuration: "Release",
+      export_method: "app-store",
+      clean: true,
+      # The workflow resolved the packages (one is private) and removed ~/.netrc before this lane, so
+      # no build script can read a credential. Nothing may be resolved or updated again here.
+      use_system_scm: true,
+      skip_package_dependencies_resolution: true,
+      disable_package_automatic_updates: true, # -disableAutomaticPackageResolution
+      # -clonedSourcePackagesDirPath. The directory must be called SourcePackages for the LicenseList
+      # build plug-in.
+      cloned_source_packages_path: File.join(ENV.fetch("RUNNER_TEMP"), "SourcePackages"),
+      derived_data_path: File.join(build_dir, "DerivedData"),
+      archive_path: File.join(build_dir, "Interceptor.xcarchive"),
+      output_directory: build_dir,
+      buildlog_path: File.join(build_dir, "logs"),
+      # The command-line setting overrides the build number of the app and the extension alike.
+      xcargs: "-onlyUsePackageVersionsFromResolvedFile -skipPackagePluginValidation -skipMacroValidation " \
+              "CURRENT_PROJECT_VERSION=#{next_build}",
+      export_options: {
+        signingStyle: "manual",
+        teamID: "5Q94QJ7G98",
+        provisioningProfiles: profiles
+      }
+    )
+
+    # Raises on any mismatch: an unverified IPA is never uploaded.
+    TestflightIpa.verify!(ipa_path, build_number: next_build)
+
+    # Waiting for processing (uploads are serialized) lets the next run see this build number.
+    upload_to_testflight(
+      api_key: api_key,
+      ipa: ipa_path,
+      skip_waiting_for_build_processing: false,
+      wait_processing_timeout_duration: 1800,
+      distribute_external: false,
+      notify_external_testers: false,
+      expire_previous_builds: false
+    )
   end
 end
