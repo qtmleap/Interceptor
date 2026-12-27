@@ -76,9 +76,9 @@ struct DataUseDetailsView: View {
         VStack(alignment: .leading, spacing: 16) {
             Image(systemName: "network")
                 .font(.system(size: 34, weight: .medium))
-                .foregroundStyle(.indigo)
+                .foregroundStyle(Color.accentColor)
                 .frame(width: 64, height: 64)
-                .background(.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 20))
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 20))
                 .accessibilityHidden(true)
             Text("CONSENT_INTRODUCTION")
                 .font(.subheadline).foregroundStyle(.secondary)
@@ -114,7 +114,7 @@ struct DataUseDetailsView: View {
     }
 
     private func disclosureIcon(_ symbol: String, emphasized: Bool) -> some View {
-        let tint: Color = emphasized ? .orange : .indigo
+        let tint: Color = emphasized ? .orange : .accentColor
         return Image(systemName: symbol)
             .font(.system(size: 20, weight: .medium))
             .foregroundStyle(tint)
@@ -140,7 +140,7 @@ private struct DeleteSavedDataButton: View {
             .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
-        // The consent screen's tint must not replace the destructive color.
+        // The app's accent must not replace the destructive color.
         .tint(.red)
         .disabled(client.isDeletingSavedData)
         .accessibilityIdentifier("consent.deleteSavedData")
@@ -166,7 +166,6 @@ struct DataUseConsentView: View {
 
     var body: some View {
         DataUseDetailsView()
-            .tint(.indigo)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Agree") {

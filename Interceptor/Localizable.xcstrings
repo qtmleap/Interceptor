@@ -354,6 +354,38 @@
         }
       }
     },
+    "EMPTY_HOME_DETAIL_TITLE": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a Host"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ホストを選択"
+          }
+        }
+      }
+    },
+    "EMPTY_HOME_DETAIL_DESCRIPTION": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Captured hosts appear in the sidebar. Select one to inspect its requests."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャプチャしたホストがサイドバーに表示されます。選択するとリクエストを確認できます。"
+          }
+        }
+      }
+    },
     "EMPTY_REQUESTS_TITLE": {
       "localizations": {
         "en": {

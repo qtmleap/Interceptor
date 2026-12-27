@@ -64,6 +64,7 @@ struct PluginPackageApprovalView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("AUTO_BROWSER_CANCEL", role: .cancel, action: onCancel)
+                        .keyboardShortcut(.cancelAction)
                         .disabled(isBusy).accessibilityIdentifier("plugins.approval.cancel")
                 }
                 ToolbarItem(placement: .confirmationAction) {

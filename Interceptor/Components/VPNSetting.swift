@@ -44,7 +44,6 @@ struct VPNSetting: View {
             .sheet(isPresented: $showCaptureSetup) {
                 FirstLaunchView(flow: .captureSetup, enabledHosts: client.enabledCaptureHosts,
                                 startCapture: { try await client.startCapture() })
-                    .tint(Color(uiColor: .systemBlue))
                     .presentationDetents([.large])
                     .modifier(CaptureSetupSheetSizing())
                     .pendingErrorAlert(.sheet)

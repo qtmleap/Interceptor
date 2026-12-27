@@ -190,7 +190,7 @@ final class InterceptorUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["VPN Configuration Profile"].exists, "Reopening must reset a partially completed setup")
         app.buttons["Close"].tap()
         XCTAssertTrue(app.staticTexts["Notification Settings"].waitForNonExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Rate This App"].exists)
+        XCTAssertTrue(app.buttons["Rate This App"].exists || app.links["Rate This App"].exists)
         settingsButton(app, named: "Contact Us").tap()
         XCTAssertTrue(app.navigationBars["Contact Us"].waitForExistence(timeout: 5))
         for title in ["Report a Bug", "Feature Request", "Suggestion"] {

@@ -59,7 +59,7 @@ struct RepositoryScriptDetailView: View {
         }
         // Presenting the reader may report this view as disappearing; only a real pop closes the model.
         .onDisappear { if !isSourcePresented { model.close() } }
-        .tint(Color("PluginAccent"))
+        .tint(Color.accentColor)
     }
 
     @ViewBuilder private func review(_ package: PluginPackage) -> some View {

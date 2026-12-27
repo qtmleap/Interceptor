@@ -105,9 +105,11 @@ struct PluginBrowserView: View {
     @ViewBuilder private var sidebarCloseButton: some View {
         if #available(iOS 26.0, *) {
             Button(role: .close) { dismiss() }
+                .keyboardShortcut(.cancelAction)
         } else {
             Button("AUTO_BROWSER_CLOSE", systemImage: "xmark") { dismiss() }
                 .labelStyle(.iconOnly)
+                .keyboardShortcut(.cancelAction)
         }
     }
 
@@ -125,8 +127,9 @@ struct PluginBrowserView: View {
             .modifier(PluginStableSearch(isEnabled: ownsSearch, text: stableSearchBinding(item)))
             .toolbar {
                 if sizeClass != .regular {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .topBarLeading) {
                         Button("AUTO_BROWSER_CLOSE") { dismiss() }
+                            .keyboardShortcut(.cancelAction)
                             .disabled(model.isProcessing)
                             .accessibilityIdentifier("plugins.close")
                     }
