@@ -187,9 +187,9 @@ final class TokenKeychainWorkerTests: XCTestCase {
             isDrained.withLock { $0 = true }
             return result
         }
-        let revoked = await waitUntil { !tuberose.isConsentGranted }
-        XCTAssertTrue(revoked)
-        try await Task.sleep(for: .milliseconds(100))
+        let isDraining = await waitUntil { tuberose.tokenKeychain.drainCount > 0 }
+        XCTAssertTrue(isDraining)
+        XCTAssertFalse(tuberose.isConsentGranted)
         XCTAssertFalse(isDrained.withLock { $0 }, "The withdrawal waits for the Keychain operation under way")
         read.release.signal()
         _ = await withdrawal.value
@@ -240,6 +240,73 @@ final class TokenKeychainWorkerTests: XCTestCase {
         XCTAssertNil(tuberose.lastProcessedRecordDate[splatoon2], "It is looked at again")
         try await tuberose.refreshTokensFromRecords()
         XCTAssertEqual(fixture.storage.local[splatoon2]?.accessToken, "one")
+    }
+
+    // MARK: - Withdrawal inside the Keychain storage
+
+    /// The reads of the host are the one of the load, the comparison of the refresh, and the one `KeychainTokenStorage`
+    /// makes before it writes, which is the one held.
+    func testAWithdrawalDuringTheExistenceReadOfARefreshChangesNothing() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let items = FakeTokenKeychainItems()
+        try items.seed(TokenFixture.token(host: splatoon2), forHost: splatoon2)
+        let tuberose = fixture.makeTuberose(tokenStorage: KeychainTokenStorage(items: items))
+        await tuberose.storedTokenLoad?.value
+        try fixture.insertSplatoon2Record(session: "one")
+        let read = hold(occurrence: 2) { items.onRead = $0 }
+        let refresh = Task { try await tuberose.refreshTokensFromRecords() }
+        await fulfillment(of: [read.entered], timeout: 5)
+
+        tuberose.revokeCaptureConsent()
+        read.release.signal()
+        _ = await refresh.result
+
+        XCTAssertEqual(items.changes, [])
+        XCTAssertNil(tuberose.lastProcessedRecordDate[splatoon2], "It is looked at again")
+
+        CaptureAuthorization.grant(in: fixture.consentStore)
+        try await tuberose.refreshTokensFromRecords()
+        XCTAssertEqual(items.changes, [.update], "The held read was on the way to a write")
+    }
+
+    /// The reads of the host are the one of the load, the one of the copy, and the one `KeychainTokenStorage` makes
+    /// before it writes, which is the one held.
+    func testAWithdrawalDuringTheExistenceReadOfAMigrationChangesNothing() async throws {
+        let fixture = try TuberoseFixture(testCase: self)
+        let items = FakeTokenKeychainItems()
+        try items.seed(TokenFixture.token(host: splatoon2), forHost: splatoon2, synchronized: true)
+        let read = hold(occurrence: 3) { items.onRead = $0 }
+        let tuberose = fixture.makeTuberose(tokenStorage: KeychainTokenStorage(items: items))
+        await fulfillment(of: [read.entered], timeout: 5)
+
+        tuberose.revokeCaptureConsent()
+        read.release.signal()
+        await tuberose.storedTokenLoad?.value
+        await tuberose.tokenKeychain.drain()
+
+        XCTAssertEqual(items.changes, [])
+
+        CaptureAuthorization.grant(in: fixture.consentStore)
+        try await tuberose.loadStoredTokens()
+        XCTAssertEqual(items.changes, [.add], "The held read was on the way to a write")
+    }
+
+    /// Against the real Keychain, which `add` and `update` call directly.
+    func testTheKeychainStorageAddsUpdatesAndRemovesThisDevicesItem() throws {
+        let storage = KeychainTokenStorage(service: "InterceptorTests.\(UUID().uuidString)")
+        addTeardownBlock { [splatoon2] in try storage.deleteToken(forHost: splatoon2) }
+        let first = try TokenFixture.token(host: splatoon2, accessToken: "first")
+        let second = try TokenFixture.token(host: splatoon2, accessToken: "second")
+
+        XCTAssertFalse(try storage.setToken(first, forHost: splatoon2) { false })
+        XCTAssertNil(try storage.token(forHost: splatoon2))
+        try storage.setToken(first, forHost: splatoon2)
+        XCTAssertEqual(try storage.token(forHost: splatoon2), first)
+        XCTAssertNil(try storage.legacyToken(forHost: splatoon2), "It is not synced")
+        try storage.setToken(second, forHost: splatoon2)
+        XCTAssertEqual(try storage.token(forHost: splatoon2), second)
+        try storage.deleteToken(forHost: splatoon2)
+        XCTAssertNil(try storage.token(forHost: splatoon2))
     }
 
     // MARK: - Failures

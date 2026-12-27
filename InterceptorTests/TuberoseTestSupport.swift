@@ -225,11 +225,12 @@ final class TuberoseFixture {
         isStorageRecoveryActive: @escaping @MainActor () -> Bool = { false }, vpnSource: VPNStatusSource? = nil,
         connect: VPNStart? = nil, notifications: NotificationCenter = .default,
         diagnostics: PluginExecutionDiagnosticsStore? = nil, captureFailures: CaptureFailureSource? = nil,
+        tokenStorage: (any TokenStorage)? = nil,
     ) -> Tuberose {
         let history = history
         let tuberose = Tuberose(
             store: SSLProxyingListStore(defaults: preferences),
-            storage: storage,
+            storage: tokenStorage ?? storage,
             consentStore: consentStore ?? self.consentStore,
             preferences: preferences,
             pendingRevocations: pendingRevocations,

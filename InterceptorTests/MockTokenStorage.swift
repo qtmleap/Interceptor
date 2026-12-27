@@ -62,7 +62,7 @@ final class MockTokenStorage: TokenStorage, @unchecked Sendable {
         set { self[\.writeErrorHosts] = newValue }
     }
 
-    /// Called by every write, before it takes effect.
+    /// Called by every permitted write, before it takes effect.
     var onWrite: (@Sendable (_ host: String) -> Void)? {
         get { self[\.onWrite] }
         set { self[\.onWrite] = newValue }
@@ -126,14 +126,16 @@ final class MockTokenStorage: TokenStorage, @unchecked Sendable {
         }
     }
 
-    func setToken(_ token: AccessToken, forHost host: String) throws {
+    func setToken(_ token: AccessToken, forHost host: String, shouldWrite: () -> Bool) throws -> Bool {
         noteThread()
+        guard shouldWrite() else { return false }
         onWrite?(host)
         try state.withLockUnchecked {
             if $0.writeErrorHosts.contains(host) { throw Failure.write }
             $0.writeCount += 1
             $0.local[host] = token
         }
+        return true
     }
 
     func deleteToken(forHost host: String) throws {
@@ -142,6 +144,67 @@ final class MockTokenStorage: TokenStorage, @unchecked Sendable {
         try state.withLockUnchecked {
             $0.deleteCount += 1
             if $0.deleteErrorHosts.contains(host) { throw Failure.delete }
+            $0.local[host] = nil
+        }
+    }
+}
+
+/// The Keychain beneath a real `KeychainTokenStorage`, in memory, which records every change asked of it.
+final class FakeTokenKeychainItems: TokenKeychainItems, @unchecked Sendable {
+    enum Change: Equatable { case add, update, remove }
+
+    private struct State {
+        var local: [String: Data] = [:]
+        var legacy: [String: Data] = [:]
+        var changes: [Change] = []
+        var onRead: (@Sendable (_ host: String) -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var changes: [Change] {
+        state.withLockUnchecked { $0.changes }
+    }
+
+    /// Called by every read of this device's item, once what it returns is settled.
+    var onRead: (@Sendable (_ host: String) -> Void)? {
+        get { state.withLockUnchecked { $0.onRead } }
+        set { state.withLockUnchecked { $0.onRead = newValue } }
+    }
+
+    /// Puts an item there without counting a change.
+    func seed(_ token: AccessToken, forHost host: String, synchronized: Bool = false) throws {
+        let data = try JSONEncoder().encode(token)
+        state.withLockUnchecked {
+            if synchronized { $0.legacy[host] = data } else { $0.local[host] = data }
+        }
+    }
+
+    func data(forHost host: String, synchronized: Bool) throws -> Data? {
+        let (data, onRead) = state.withLockUnchecked {
+            synchronized ? ($0.legacy[host], nil) : ($0.local[host], $0.onRead)
+        }
+        onRead?(host)
+        return data
+    }
+
+    func add(_ data: Data, forHost host: String) throws {
+        state.withLockUnchecked {
+            $0.changes.append(.add)
+            $0.local[host] = data
+        }
+    }
+
+    func update(_ data: Data, forHost host: String) throws {
+        state.withLockUnchecked {
+            $0.changes.append(.update)
+            $0.local[host] = data
+        }
+    }
+
+    func remove(forHost host: String) throws {
+        state.withLockUnchecked {
+            $0.changes.append(.remove)
             $0.local[host] = nil
         }
     }

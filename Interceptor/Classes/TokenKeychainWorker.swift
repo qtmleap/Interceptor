@@ -71,13 +71,18 @@ final class TokenKeychainWorker {
         withdrawals.withLock { $0 += 1 }
     }
 
+    /// The drains asked for so far, so that a test knows when one is waiting.
+    private(set) var drainCount = 0
+
     /// Returns once every operation asked for before this has ended.
     func drain() async {
+        // Seen by others only once the operation is queued, as nothing suspends in between.
+        drainCount += 1
         await perform { _ in }
     }
 
-    /// Whether what was found at these generations may still be stored. Asked right before each write, as a read ahead of
-    /// it may have blocked for long.
+    /// Whether what was found at these generations may still be stored. The storage asks right before each change, as a
+    /// read ahead of it may have blocked for long.
     private func writeAuthorization(
         after deletion: Int, consent: Int, ledger: TokenDeletionLedger,
     ) -> @Sendable () -> Bool {
@@ -149,7 +154,9 @@ final class TokenKeychainWorker {
                 guard !deleted.contains(host) else { continue }
                 // A token stored since the read is newer than the synced one.
                 do {
-                    if try storage.token(forHost: host) == nil, isAuthorized() { try storage.setToken(token, forHost: host) }
+                    if try storage.token(forHost: host) == nil {
+                        _ = try storage.setToken(token, forHost: host, shouldWrite: isAuthorized)
+                    }
                 } catch {
                     SwiftyLogger.error("Failed to copy the synced token of \(host): \(error)")
                 }
@@ -183,9 +190,10 @@ final class TokenKeychainWorker {
                         continue
                     }
                     if stored != token {
-                        // Withdrawn or deleted while the read blocked.
-                        guard isAuthorized() else { break }
-                        do { try storage.setToken(token, forHost: result.host) } catch {
+                        do {
+                            // Not written, so not handled: withdrawn or deleted while a read blocked.
+                            guard try storage.setToken(token, forHost: result.host, shouldWrite: isAuthorized) else { break }
+                        } catch {
                             return (handled, readFailure ?? error)
                         }
                     }
