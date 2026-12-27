@@ -34,8 +34,8 @@ struct StoredTokenRead: Sendable {
 }
 
 /// The only way to the stored tokens. The Keychain blocks, so it is used off the main actor, one operation at a time, in
-/// the order asked for. A write checks inside its operation that no deletion was asked for since what it stores was
-/// found, so that it never brings a deleted token back.
+/// the order asked for. A write checks inside its operation that no deletion was asked for and consent was not withdrawn
+/// since what it stores was found, so that it never brings a deleted token back or outlives the consent.
 @MainActor
 final class TokenKeychainWorker {
     private let storage: any TokenStorage
@@ -44,8 +44,15 @@ final class TokenKeychainWorker {
     /// that nothing found before or during one is stored or shown.
     private let deletions = OSAllocatedUnfairLock(initialState: 0)
 
+    /// Advanced by every withdrawal of consent, so that nothing found before one is stored, even once granted again.
+    private let withdrawals = OSAllocatedUnfairLock(initialState: 0)
+
     var deletionGeneration: Int {
         deletions.withLock { $0 }
+    }
+
+    var consentGeneration: Int {
+        withdrawals.withLock { $0 }
     }
 
     init(storage: any TokenStorage) {
@@ -56,6 +63,27 @@ final class TokenKeychainWorker {
     func perform<Value: Sendable>(_ operation: @escaping @Sendable (any TokenStorage) -> Value) async -> Value {
         await withCheckedContinuation { continuation in
             queue.async { [storage] in continuation.resume(returning: operation(storage)) }
+        }
+    }
+
+    /// Takes effect at once, also for an operation already running.
+    func invalidateConsent() {
+        withdrawals.withLock { $0 += 1 }
+    }
+
+    /// Returns once every operation asked for before this has ended.
+    func drain() async {
+        await perform { _ in }
+    }
+
+    /// Whether what was found at these generations may still be stored. Asked right before each write, as a read ahead of
+    /// it may have blocked for long.
+    private func writeAuthorization(
+        after deletion: Int, consent: Int, ledger: TokenDeletionLedger,
+    ) -> @Sendable () -> Bool {
+        { [deletions, withdrawals] in
+            deletions.withLock { $0 } == deletion && withdrawals.withLock { $0 } == consent
+                && CaptureAuthorization.isGranted(in: ledger.defaults)
         }
     }
 
@@ -109,16 +137,19 @@ final class TokenKeychainWorker {
     }
 
     /// Copies tokens synced by an old version to this device, without deleting the cloud/other-device copy.
-    func migrate(_ legacy: [String: AccessToken], after generation: Int, ledger: TokenDeletionLedger) async {
-        await perform { [deletions] storage in
+    func migrate(
+        _ legacy: [String: AccessToken], after generation: Int, consent: Int, ledger: TokenDeletionLedger,
+    ) async {
+        let isAuthorized = writeAuthorization(after: generation, consent: consent, ledger: ledger)
+        await perform { storage in
             // Copied by a later load, should what was deleted not be readable now.
             guard let deleted = try? ledger.snapshot().deletedHosts else { return }
             for (host, token) in legacy {
-                guard deletions.withLock({ $0 }) == generation, CaptureAuthorization.isGranted(in: ledger.defaults) else { return }
+                guard isAuthorized() else { return }
                 guard !deleted.contains(host) else { continue }
                 // A token stored since the read is newer than the synced one.
                 do {
-                    if try storage.token(forHost: host) == nil { try storage.setToken(token, forHost: host) }
+                    if try storage.token(forHost: host) == nil, isAuthorized() { try storage.setToken(token, forHost: host) }
                 } catch {
                     SwiftyLogger.error("Failed to copy the synced token of \(host): \(error)")
                 }
@@ -126,28 +157,42 @@ final class TokenKeychainWorker {
         }
     }
 
-    /// Stores what a scan found. Returns the hosts dealt with, and why it stopped if a write failed.
+    /// Stores what a scan found. Returns the hosts dealt with, and the first failure. A host whose stored token cannot be
+    /// read is left as it is, and the others are still stored; a failed write stops there.
     func store(
-        _ results: [TokenRecordScanner.Result], after generation: Int, ledger: TokenDeletionLedger,
+        _ results: [TokenRecordScanner.Result], after generation: Int, consent: Int, ledger: TokenDeletionLedger,
     ) async -> (handled: Set<String>, failure: (any Error)?) {
-        await perform { [deletions] storage in
+        let isAuthorized = writeAuthorization(after: generation, consent: consent, ledger: ledger)
+        return await perform { storage in
             let snapshot: TokenDeletionLedger.Snapshot
             // Nothing is stored without knowing what was deleted, and what is not handled is looked at again.
             do { snapshot = try ledger.snapshot() } catch { return ([], error) }
             var handled: Set<String> = []
+            var readFailure: (any Error)?
             for result in results {
-                guard deletions.withLock({ $0 }) == generation, CaptureAuthorization.isGranted(in: ledger.defaults) else { break }
+                guard isAuthorized() else { break }
                 // Not settled yet, so it is looked at again.
                 guard !snapshot.pendingDeletions.contains(result.host) else { continue }
                 // The scan left out what was deleted, whenever the clock says it was captured. Asked again before storing.
-                if let token = result.match?.token, !snapshot.isDeleted(token, forHost: result.host),
-                   (try? storage.token(forHost: result.host)) != token
-                {
-                    do { try storage.setToken(token, forHost: result.host) } catch { return (handled, error) }
+                if let token = result.match?.token, !snapshot.isDeleted(token, forHost: result.host) {
+                    let stored: AccessToken?
+                    do { stored = try storage.token(forHost: result.host) } catch {
+                        // Not known to be missing or older, so it is not replaced.
+                        SwiftyLogger.error("Failed to read the token of \(result.host): \(error)")
+                        readFailure = readFailure ?? error
+                        continue
+                    }
+                    if stored != token {
+                        // Withdrawn or deleted while the read blocked.
+                        guard isAuthorized() else { break }
+                        do { try storage.setToken(token, forHost: result.host) } catch {
+                            return (handled, readFailure ?? error)
+                        }
+                    }
                 }
                 handled.insert(result.host)
             }
-            return (handled, nil)
+            return (handled, readFailure)
         }
     }
 

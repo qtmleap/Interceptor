@@ -31,7 +31,9 @@ final class TokenDeletionIntentTests: XCTestCase {
     func testNeitherDisplayNorMigrationRestoresATokenAfterARemovalThatWasNeverNoted() async throws {
         let (fixture, synced) = try interrupted()
         let worker = TokenKeychainWorker(storage: fixture.storage)
-        await worker.migrate([splatoon2: synced], after: worker.deletionGeneration, ledger: ledger(fixture))
+        await worker.migrate(
+            [splatoon2: synced], after: worker.deletionGeneration, consent: worker.consentGeneration, ledger: ledger(fixture),
+        )
         XCTAssertEqual(fixture.storage.writeCount, 0)
 
         let relaunched = await fixture.makeLoadedTuberose()
@@ -228,7 +230,8 @@ extension TokenDeletionIntentTests {
         XCTAssertEqual(ledger(fixture).pendingDeletions, [])
         XCTAssertNotEqual(worker.deletionGeneration, before)
         let outcome = try await worker.store(
-            [result(host: splatoon2, accessToken: "old")], after: before, ledger: ledger(fixture),
+            [result(host: splatoon2, accessToken: "old")], after: before, consent: worker.consentGeneration,
+            ledger: ledger(fixture),
         )
         XCTAssertEqual(outcome.handled, [])
         XCTAssertEqual(fixture.storage.writeCount, 0)

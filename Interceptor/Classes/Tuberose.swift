@@ -163,8 +163,6 @@ public final class Tuberose: ObservableObject {
     let tokenKeychain: TokenKeychainWorker
     let consentStore: UserDefaults
     private var wasConsentGranted: Bool
-    /// Advanced by every withdrawal, so that a start waiting across one does not go on.
-    private(set) var consentGeneration = 0
     private var consentObservation: AnyCancellable?
     let diagnostics: PluginExecutionDiagnosticsStore
     let vpn: VPNStatusSource
@@ -189,6 +187,11 @@ public final class Tuberose: ObservableObject {
 
     var isConsentGranted: Bool {
         CaptureAuthorization.isGranted(in: consentStore)
+    }
+
+    /// Advanced by every withdrawal, so that a start or a write waiting across one does not go on.
+    var consentGeneration: Int {
+        tokenKeychain.consentGeneration
     }
 
     /// Tests should inject every dependency; the defaults are the production stores.
@@ -263,7 +266,7 @@ public final class Tuberose: ObservableObject {
     func revokeCaptureConsent() {
         CaptureAuthorization.revoke(in: consentStore)
         wasConsentGranted = false
-        consentGeneration += 1
+        tokenKeychain.invalidateConsent()
         cancelTokenRefresh()
         activateOnForeground = false
         setAutoConnectSuppressed(false)
@@ -311,6 +314,8 @@ public final class Tuberose: ObservableObject {
         let since = lastProcessedRecordDate
         // Taken before the reads, so that a deletion made during them discards what they find.
         let deletions = tokenDeletionGeneration
+        // Likewise for a withdrawal, also one followed by a new consent.
+        let consent = consentGeneration
         // The defaults are used because the user may have removed or renamed a host since the capture.
         let paths = Dictionary(uniqueKeysWithValues: SSLProxyingListStore.defaultOptions.map { ($0.host, $0.paths.map(\.path)) })
         latestTokenRefresh += 1
@@ -324,7 +329,7 @@ public final class Tuberose: ObservableObject {
             }
             // Nothing is stored for a refresh that was given up on while it read.
             try Task.checkCancellation()
-            try await applyScanResults(results, from: generation, deletions: deletions)
+            try await applyScanResults(results, from: generation, deletions: deletions, consent: consent)
             // What was read from a history that is gone by now says nothing about the current one.
             if refresh == latestTokenRefresh, historyStorage.isCurrent(generation) { tokenRefreshError = nil }
         } catch {
@@ -338,7 +343,7 @@ public final class Tuberose: ObservableObject {
         guard isGranted != wasConsentGranted else { return }
         wasConsentGranted = isGranted
         guard isGranted else {
-            consentGeneration += 1
+            tokenKeychain.invalidateConsent()
             setAutoConnectSuppressed(false)
             cancelTokenRefresh()
             tokens = []

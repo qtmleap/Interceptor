@@ -22,7 +22,9 @@ extension Tuberose {
             // It may hold the deleted one, but the others are still to be shown.
             guard deletions == tokenDeletionGeneration else { continue }
             show(read)
-            if !read.legacy.isEmpty { await tokenKeychain.migrate(read.legacy, after: deletions, ledger: tokenLedger) }
+            if !read.legacy.isEmpty {
+                await tokenKeychain.migrate(read.legacy, after: deletions, consent: consent, ledger: tokenLedger)
+            }
             // Thrown, so that it is asked again: a synced copy may still be missing.
             if !read.unreadable.isEmpty || read.isDeletionUnknown { throw TokenStorageUnreadable() }
             return
@@ -43,8 +45,13 @@ extension Tuberose {
     }
 
     /// Stores what a scan found, unless the history it read has been reset or closed for recovery meanwhile, or a token
-    /// was deleted since `deletions`, the `tokenDeletionGeneration` of when it started.
-    func applyScanResults(_ results: [TokenRecordScanner.Result], from generation: Int, deletions: Int? = nil) async throws {
+    /// was deleted since `deletions`, the `tokenDeletionGeneration` of when it started, or consent withdrawn since
+    /// `consent`, the `consentGeneration` of then.
+    func applyScanResults(
+        _ results: [TokenRecordScanner.Result], from generation: Int, deletions: Int? = nil, consent: Int? = nil,
+    ) async throws {
+        // Before anything suspends.
+        let consent = consent ?? consentGeneration
         // One at a time, so that each is compared with what the one before it managed to store.
         let previous = tokenApplication
         let (turn, finished) = AsyncStream.makeStream(of: Void.self)
@@ -54,7 +61,8 @@ extension Tuberose {
         try Task.checkCancellation()
         // Consent and deletions may have changed while parsing or waiting.
         try requireConsent()
-        guard historyStorage.isCurrent(generation), deletions == nil || deletions == tokenDeletionGeneration else { return }
+        guard consent == consentGeneration, historyStorage.isCurrent(generation),
+              deletions == nil || deletions == tokenDeletionGeneration else { return }
         // An overlapping refresh already handled something at least as new.
         let newer = results.filter { $0.newest > (lastProcessedRecordDate[$0.host] ?? .distantPast) }
         let processed = lastProcessedRecordDate
@@ -62,8 +70,9 @@ extension Tuberose {
         for result in newer {
             lastProcessedRecordDate[result.host] = result.newest
         }
-        let consent = consentGeneration
-        let outcome = await tokenKeychain.store(newer, after: deletions ?? tokenDeletionGeneration, ledger: tokenLedger)
+        let outcome = await tokenKeychain.store(
+            newer, after: deletions ?? tokenDeletionGeneration, consent: consent, ledger: tokenLedger,
+        )
         let isCurrent = historyStorage.isCurrent(generation)
         // What was not stored is looked at again.
         for result in newer where !isCurrent || !outcome.handled.contains(result.host) {

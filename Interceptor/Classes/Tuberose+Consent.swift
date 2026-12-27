@@ -64,6 +64,8 @@ extension Tuberose {
             do { try await stopVPNTunnelAndWait(following: stop) } catch { result.captureStopError = error }
         }
         do { try await erasure.value } catch { result.diagnosticsError = error }
+        // A token write allowed before the revocation may still be running. Nothing asked for later writes.
+        await tokenKeychain.drain()
         // Last, and also when the tunnel already is down: a stop left behind would end a session started after a new
         // consent.
         await waitForStops()
