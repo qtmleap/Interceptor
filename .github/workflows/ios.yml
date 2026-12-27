@@ -109,16 +109,21 @@ jobs:
           xcodebuild -version
           echo "PLL_SOURCE_PACKAGES_PATH=$RUNNER_TEMP/SourcePackages" >> "$GITHUB_ENV"
           xcrun simctl list runtimes --json > "$RUNNER_TEMP/runtimes.json"
-          runtime=$(python3 - "$RUNNER_TEMP/runtimes.json" <<'PY'
+          read -r runtime device_type < <(python3 - "$RUNNER_TEMP/runtimes.json" <<'PY'
           import json, sys
           runtimes = json.load(open(sys.argv[1]))["runtimes"]
           available = [r for r in runtimes if r.get("isAvailable") and ".iOS-" in r["identifier"] and tuple(map(int, r["version"].split("."))) >= (18, 5)]
           if not available:
               raise SystemExit("No available iOS 18.5+ simulator runtime")
-          print(max(available, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])
+          rt = max(available, key=lambda r: tuple(map(int, r["version"].split("."))))
+          iphones = [d for d in rt.get("supportedDeviceTypes", []) if "iPhone" in d.get("name", "")]
+          if not iphones:
+              raise SystemExit("No supported iPhone device type for runtime " + rt["identifier"])
+          preferred = [d for d in iphones if "Pro" in d["name"] and "Max" not in d["name"]] or iphones
+          print(rt["identifier"], preferred[-1]["identifier"])
           PY
           )
-          device=$(xcrun simctl create "Interceptor CI" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+          device=$(xcrun simctl create "Interceptor CI" "$device_type" "$runtime")
           echo "SIMULATOR_UUID=$device" >> "$GITHUB_ENV"
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
