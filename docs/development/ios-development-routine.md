@@ -10,9 +10,9 @@ rules. Adoption does not install tools or grant additional release authority.
 
 Native iOS app in `Interceptor.xcodeproj`, with pure-Swift automation under `Packages/InterceptorAutomation`. Use the existing design/automation entry points.
 
-`ios.yml` contains automation-package tests and native simulator checks; `ios-ci.yaml` covers release policy. Inspect their actual results and selected destinations before reusing evidence.
+`integration.yaml` runs commit lint, workflow/release policy and the unit tests (automation package and `InterceptorTests`); UI tests run locally, not on pull requests. Inspect the actual results and selected destinations before reusing evidence.
 
-Uploads use `.github/workflows/testflight.yaml` after a verified merge. Existing release and signing gates remain authoritative.
+Uploads use `.github/workflows/deployment.yaml` after a verified merge. Existing release and signing gates remain authoritative.
 
 ## Applying the routine
 

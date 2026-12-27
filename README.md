@@ -2,13 +2,14 @@
 
 ### Automatic TestFlight deployment
 
-`.github/workflows/testflight.yaml` uploads only after a genuine same-repository
-pull request is merged into `develop` or `master`. A secret-free self-hosted Linux
+`.github/workflows/deployment.yaml` uploads only after a genuine same-repository
+pull request is merged into `develop` or `master`. A secret-free Linux
 verifier requires the exact merge SHA, trusted PR checks, first run attempt and
 current branch tip. Direct pushes, tags, manual runs, reruns and obsolete merges
 cannot upload. The guarded lane repeats source checks immediately before upload.
 
-The deployment job uses `[self-hosted, macOS, ARM64, macos-27]` in a disposable VM.
+The deployment job runs on `macos-15`. The pinned release runtime still requires a
+self-hosted Xcode 27 runner, so uploads are currently refused (see SETUP.md).
 It uses the protected `testflight` Environment's `TESTFLIGHT_` ASC, match password
 and shared GitHub App credentials. The App issues separate Contents-read tokens
 limited to `match` and `QuantumLeap`; neither token is stored in the repository.
@@ -21,7 +22,7 @@ exceeds the applicable remote/project/CI floor; successful uploads preserve a
 `testflight-shipped-<merge SHA>` record artifact. CI never commits source changes.
 See [SETUP.md](SETUP.md) for configuration, checks and upload-record handling.
 
-Simulator PR checks remain in `.github/workflows/ios.yml`; their existing
+PR checks are in `.github/workflows/integration.yaml`; its
 `QUANTUMLEAP_READ_TOKEN` resolves only the private package before compilation.
 Native code uses the latest stable QuantumLeap 1.0.1 at immutable revision
 `4070b8707b824c3264f2cd1bb672a81aea8318a3`.
@@ -49,7 +50,7 @@ xcodebuild -resolvePackageDependencies -project Interceptor.xcodeproj -scheme In
 open Interceptor.xcodeproj
 ```
 
-The revision above matches simulator CI and TestFlight. It hardens certificate
+The revision above matches PR CI and TestFlight. It hardens certificate
 authority storage and leaf certificates and requires SwiftNIO 2.101 or later, while keeping
 QuantumLeap 1.0.1 compatible with Introspect 27.x. Keep the checkout on its development branch when editing Mudmouth;
 record any dependency revision changes alongside the application changes.
@@ -99,33 +100,24 @@ remain device-only checks.
 
 ### Continuous integration
 
-GitHub Actions runs the simulator build and the complete unit/UI test suite on
-pull requests to `master` and pushes to `master`. It checks out the pinned
-Mudmouth revision beside Interceptor, honors `Package.resolved`, and creates a
-fresh iPhone simulator for each run. Test results and logs are uploaded to the
-`simulator-results` artifact only when the simulator job fails, and are kept
-for one day.
+`.github/workflows/integration.yaml` runs on pull requests, pushes to `develop` and
+`master`, and manual dispatch:
+
+- `Commit Lint` and `Workflow & Policy` (actionlint, release contract tests, plist
+  and AppIcon checks, SwiftLint, SwiftFormat) on `ubuntu-latest`.
+- `Unit Tests` on `macos-15`: the automation package tests and `InterceptorTests`,
+  with the pinned Mudmouth revision beside Interceptor and `Package.resolved`
+  honored. It is skipped for documentation-only changes and fork pull requests.
+  Test results and the log are uploaded only on failure and kept for one day.
+- `Traffic Fixture` when `tools/traffic-fixture` or a workflow changes.
+
+`InterceptorUITests` do not run in CI; run them locally.
 
 CI requires the repository secret `QUANTUMLEAP_READ_TOKEN`, a GitHub token with
 read access to `qtmleap/QuantumLeap`. For a dedicated CI credential, prefer a
 fine-grained token limited to that repository with **Contents: read-only**.
-Fork pull requests cannot access this secret; the self-hosted simulator job
-is skipped for them. A maintainer must review and run the changes on a trusted
-repository branch. Deploy keys are disabled for QuantumLeap.
-
-CI uses one signed `xcodebuild test` invocation, which builds the app and test
-targets for its selected simulator and runs the full suite. This avoids a
-separate unsigned build of both simulator architectures. Build/test output and
-periodic process samples are saved to help diagnose waits. Automatic simulator
-sysdiagnose collection is disabled (`-collect-test-diagnostics never`) to avoid
-the hosted Simulator's post-test collection hang; normal test results and
-screenshots remain in the result bundle.
-
-The simulator and TestFlight jobs use `[self-hosted, macOS, ARM64, macos-27]`; the
-`self-hosted` label prevents routing them to GitHub-hosted runners. The
-Mac Studio supervisor starts its Xcode 27 VM profile when jobs are queued.
-Local validation and the VM's selected Xcode/runtime are recorded separately
-in their build logs. Release configuration checks remain on `ubuntu-latest`.
+Deploy keys are disabled for QuantumLeap. Fork pull requests cannot access the
+secret; a maintainer must review and run their changes on a trusted branch.
 
 ## Contributors
 

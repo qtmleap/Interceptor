@@ -2,7 +2,7 @@
 module ReleaseConfig
   APP_NAME = "Interceptor"
   REPOSITORY = "qtmleap/Interceptor"
-  WORKFLOW = ".github/workflows/testflight.yaml"
+  WORKFLOW = ".github/workflows/deployment.yaml"
   VERIFIED_SHA_ENV = "INTERCEPTOR_VERIFIED_SHA"
   VERIFIED_PR_ENV = "INTERCEPTOR_VERIFIED_PR"
 
@@ -45,7 +45,6 @@ module ReleaseConfig
   # Trusted pull_request workflow runs and the job names that must succeed on the PR head.
   # Workflow paths and job names must match the workflows that actually run on pull_request.
   REQUIRED = {
-    ".github/workflows/ios-ci.yaml" => ["Release Policy"],
-    ".github/workflows/ios.yml" => ["Validate TestFlight automation", "Build and test (Xcode 27)"]
+    ".github/workflows/integration.yaml" => ["Commit Lint", "Workflow & Policy", "Unit Tests"]
   }.freeze
 end

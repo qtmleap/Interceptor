@@ -12,7 +12,7 @@ bundle exec fastlane ios beta
 ```
 
 CI only: build the verified merge commit from a clean copy and upload it to TestFlight.
-It refuses to run outside `.github/workflows/testflight.yaml`; see `SETUP.md`.
+It refuses to run outside `.github/workflows/deployment.yaml`; see `SETUP.md`.
 
 ----
 
