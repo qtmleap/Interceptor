@@ -380,7 +380,7 @@ jobs:
           import json, sys
           summary = json.load(sys.stdin)
           print(json.dumps({key: summary.get(key) for key in ("totalTestCount", "passedTests", "failedTests", "skippedTests")}))
-          if (summary.get("totalTestCount") or 0) <= 0 or (summary.get("failedTests") or 0) != 0:
+          if (summary.get("totalTestCount") or 0) <= 0 or (summary.get("passedTests") or 0) <= 0 or (summary.get("failedTests") or 0) != 0:
               sys.exit("Unit test summary check failed")
           '
 
