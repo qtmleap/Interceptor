@@ -145,12 +145,13 @@ class TestflightMergeVerifier
     end
   end
 
-  # GitHub can leave `pull_requests` empty; when it names any, this pull request must be one of them.
+  # Require an explicit pull request association so a run for another PR sharing the same head SHA
+  # cannot be accepted.
   def latest_run(runs, workflow_path, head, number)
     matches = runs.select do |run|
       pulls = run["pull_requests"].to_a
       run["path"] == workflow_path && run["event"] == "pull_request" && run["head_sha"] == head &&
-        (pulls.empty? || pulls.any? { |pr| pr["number"] == number })
+        pulls.any? { |pr| pr["number"] == number }
     end
     matches.max_by { |run| [run.fetch("run_number"), run.fetch("run_attempt"), run.fetch("id")] }
   end

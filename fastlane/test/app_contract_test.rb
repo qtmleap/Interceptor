@@ -394,11 +394,10 @@ check "a push or workflow_dispatch run of the required workflow does not count" 
   end
 end
 
-check "a run for another head or pull request does not count, but an unlisted pull request is allowed" do
-  [{ "head_sha" => OTHER }, { "pull_requests" => [{ "number" => 8 }] }].each do |change|
+check "a run for another head, another pull request, or an unlisted pull request does not count" do
+  [{ "head_sha" => OTHER }, { "pull_requests" => [{ "number" => 8 }] }, { "pull_requests" => [] }].each do |change|
     assert rejected?(FakeGithub.new.tap { |g| g.runs[0].merge!(change) }), "accepted #{change}"
   end
-  assert verify_merge(api: FakeGithub.new.tap { |g| g.runs[0]["pull_requests"] = [] })
 end
 
 check "the newest matching run decides, by run number, then attempt, then id" do
