@@ -47,7 +47,7 @@ The old organization/repository secret names are intentionally not read.
   under rbenv. `macos-15` offers Xcode 26.3 at most, while QuantumLeap needs Swift tools 6.4.
 * `qtmleap/match` holds App Store profiles for `jp.qleap.intrcptr`, `jp.qleap.intrcptr.packet-tunnel` (match never creates them).
 * `.github/workflows/integration.yaml` must run on `pull_request` with the job names listed above.
-* `Mudmouth` is checked out at the pinned revision `dc8ede7a177727d3ae9b3b76ca54ae4a05fc315e`; the build copy refuses any other state.
+* `Mudmouth` is checked out at the pinned revision `6f080477a774d46150b26922c51896308db4ccfe`; the build copy refuses any other state.
 
 ## Local checks (Ruby only, no fastlane, Apple or network)
 

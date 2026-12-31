@@ -10,7 +10,7 @@ on:
 
 env:
   # Keep unit-test verification and the signing build on the same package commit.
-  MUDMOUTH_REV: dc8ede7a177727d3ae9b3b76ca54ae4a05fc315e
+  MUDMOUTH_REV: 6f080477a774d46150b26922c51896308db4ccfe
 
 concurrency:
   # Pushes are keyed by SHA so a docs-only push cannot cancel the tests of the code push before it.

@@ -72,7 +72,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: qtmleap/Mudmouth
-          ref: dc8ede7a177727d3ae9b3b76ca54ae4a05fc315e
+          ref: 6f080477a774d46150b26922c51896308db4ccfe
           path: Mudmouth
           persist-credentials: false
 
